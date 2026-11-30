@@ -22,7 +22,8 @@ export async function GET(request: Request) {
       mainBusy: Boolean(job && (job.status === "running" || job.status === "waiting")),
       nextHeartbeatAt: profile.settings.enabled ? profile.nextHeartbeatAt ?? null : null, lastHeartbeatAt: profile.lastHeartbeatAt ?? null,
       activeRuns: listAgentRuns(user.id, { status: "active", limit: 50 }).runs,
-      reminders: schedules.filter(item => item.kind === "once" && item.enabled),
+      // A paused one-time wakeup still has its time and stays listed so it can be resumed; one that already ran does not.
+      reminders: schedules.filter(item => item.kind === "once" && (item.enabled || item.nextRunAt)),
       recurring: schedules.filter(item => item.kind === "recurring"),
       counts: { memories: listAgentItems(user.id, "memory").length, events: listAgentItems(user.id, "event").length, todos: listAgentItems(user.id, "todo").filter(item => item.status !== "done").length },
       push: { publicKey: vapidPublicKey(), devices: pushDeviceCount(user.id) },

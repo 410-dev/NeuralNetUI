@@ -6,7 +6,11 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 function guard(request: Request) { const user = requireUser(request); const access = agentAccess(user.id); if (!access.enabled) throw Object.assign(new Error("The agent is not available on this plan."), { status: 403 }); return { user, access }; }
-const input = (body: Record<string, unknown>) => ({ title: typeof body.title === "string" ? body.title : undefined, instructions: typeof body.instructions === "string" ? body.instructions : undefined, at: typeof body.at === "string" ? body.at : undefined, inMinutes: typeof body.inMinutes === "number" ? body.inMinutes : undefined, everyMinutes: typeof body.everyMinutes === "number" ? body.everyMinutes : undefined, enabled: typeof body.enabled === "boolean" ? body.enabled : undefined });
+const input = (body: Record<string, unknown>) => ({ title: typeof body.title === "string" ? body.title : undefined, instructions: typeof body.instructions === "string" ? body.instructions : undefined, at: typeof body.at === "string" ? body.at : undefined, inMinutes: typeof body.inMinutes === "number" ? body.inMinutes : undefined, everyMinutes: typeof body.everyMinutes === "number" ? body.everyMinutes : undefined, enabled: typeof body.enabled === "boolean" ? body.enabled : undefined,
+  kind: body.kind === "once" || body.kind === "recurring" ? body.kind as "once" | "recurring" : undefined,
+  modelId: typeof body.modelId === "string" || body.modelId === null ? body.modelId as string | null : undefined,
+  reasoningPresetId: typeof body.reasoningPresetId === "string" || body.reasoningPresetId === null ? body.reasoningPresetId as string | null : undefined,
+  tools: body.tools === null ? null : Array.isArray(body.tools) ? body.tools.filter((item): item is string => typeof item === "string") : undefined });
 
 /** Scheduled wakeups and recurring work (notify-wakeup), which the person can also manage. */
 export async function GET(request: Request) {

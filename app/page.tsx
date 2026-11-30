@@ -13,7 +13,7 @@ import { ImageLightbox } from "./image-lightbox";
 import { StorageUsageMeter } from "./storage-usage-meter";
 import { AccountBackupSettings, DataManagementSettings } from "./backup-settings";
 import { PlanSettings, WeightInput } from "./plan-settings";
-import { AgentControlPanel, AgentRunsDialog, AgentSettingsDialog, WorkboardDialog, type AgentState } from "./agent-panel";
+import { AgentControlPanel, AgentRunsDialog, AgentSettingsDialog, ScheduleDialog, WorkboardDialog, type AgentState } from "./agent-panel";
 import { McpSettings } from "./mcp-settings";
 import { ArtifactCard } from "./artifact-viewer";
 import { SyntaxHighlightedCode } from "./syntax-highlighted-code";
@@ -482,7 +482,7 @@ export default function Home() {
   const [agentState, setAgentState] = useState<AgentState | null>(null);
   // Why the agent screen is still waiting, shown under the spinner while the state cannot be read (it keeps retrying).
   const [agentError, setAgentError] = useState("");
-  const [agentDialog, setAgentDialog] = useState<{ kind: "settings" | "runs" | "memory" | "event" | "todo"; runId?: string } | null>(null);
+  const [agentDialog, setAgentDialog] = useState<{ kind: "settings" | "runs" | "schedule" | "memory" | "event" | "todo"; runId?: string } | null>(null);
   const agentRevisionRef = useRef<number | undefined>(undefined);
   const agentWatchingRef = useRef(false);
   const agentSyncRef = useRef<() => void>(() => undefined);
@@ -2002,7 +2002,9 @@ export default function Home() {
         ? <AgentSettingsDialog ko={locale === "ko"} state={agentState} models={visibleModels} onClose={() => setAgentDialog(null)} onSaved={() => { agentRevisionRef.current = undefined; agentSyncRef.current(); }} />
         : agentDialog.kind === "runs"
           ? <AgentRunsDialog ko={locale === "ko"} initialRunId={agentDialog.runId} onClose={() => setAgentDialog(null)} onChanged={() => agentSyncRef.current()} />
-          : <WorkboardDialog ko={locale === "ko"} initialKind={agentDialog.kind} onClose={() => setAgentDialog(null)} onChanged={() => agentSyncRef.current()} />)}
+          : agentDialog.kind === "schedule"
+            ? (() => { const schedule = [...(agentState.reminders || []), ...(agentState.recurring || [])].find(item => item.id === agentDialog.runId); return schedule ? <ScheduleDialog key={schedule.id} ko={locale === "ko"} schedule={schedule} state={agentState} models={visibleModels} onClose={() => setAgentDialog(null)} onChanged={() => { agentRevisionRef.current = undefined; agentSyncRef.current(); }} /> : null; })()
+            : <WorkboardDialog ko={locale === "ko"} initialKind={agentDialog.kind} onClose={() => setAgentDialog(null)} onChanged={() => agentSyncRef.current()} />)}
       {storageOpen && <StorageManager ko={locale === "ko"} onClose={() => setStorageOpen(false)} onOpenConversation={id=>void loadConversation(id)} onConversationsChanged={()=>void managedChatsChanged()} />}
       {storagePickerOpen && <StorageManager ko={locale === "ko"} selectMode maxSelectable={Math.max(0,config.toolSettings.maxAttachmentsPerMessage-draftAttachments.length)} onSelect={attachStoredFiles} onClose={() => setStoragePickerOpen(false)} />}
       {chatManagerOpen&&<ChatManager

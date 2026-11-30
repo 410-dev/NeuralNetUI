@@ -747,6 +747,15 @@ function openDatabase() {
     if (!columns.some(column => column.name === "project_id")) connection.exec("ALTER TABLE native_push_tokens ADD COLUMN project_id TEXT");
     connection.prepare("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)").run(41, new Date().toISOString());
   })();
+  // Per-schedule subagent overrides: model, reasoning preset and the tools its runs may use (JSON list; NULL = agent settings).
+  const scheduleOverrideVersion = connection.prepare("SELECT COALESCE(MAX(version), 0) AS version FROM schema_migrations").get() as { version: number };
+  if (scheduleOverrideVersion.version < 42) connection.transaction(() => {
+    const columns = connection.prepare("PRAGMA table_info(agent_schedules)").all() as Array<{ name: string }>;
+    if (!columns.some(column => column.name === "model_id")) connection.exec("ALTER TABLE agent_schedules ADD COLUMN model_id TEXT");
+    if (!columns.some(column => column.name === "reasoning_preset_id")) connection.exec("ALTER TABLE agent_schedules ADD COLUMN reasoning_preset_id TEXT");
+    if (!columns.some(column => column.name === "tools")) connection.exec("ALTER TABLE agent_schedules ADD COLUMN tools TEXT");
+    connection.prepare("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)").run(42, new Date().toISOString());
+  })();
   return connection;
 }
 

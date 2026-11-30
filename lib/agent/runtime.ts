@@ -19,6 +19,8 @@ import {
   updateAgentRun, DEFAULT_AGENT_SETTINGS, getAgentSchedule, keptSeriesConversation, scheduleConversationsWithSessions, type AgentProfile, type AgentRun, type AgentSettings,
 } from "./store";
 import { keepsSeriesSession, reusesSeriesSession } from "./series";
+import { scheduleToolState } from "./overrides";
+import { BUILTIN_TOOL_PROVIDERS } from "../tools/catalog";
 
 type Pending = { messages: StoredMessage[]; trigger: boolean; autonomous: boolean };
 type RuntimeState = { pending: Map<string, Pending>; locks: Map<string, Promise<unknown>>; changed: Map<string, number>; timer?: ReturnType<typeof setInterval>; started: boolean; ticking?: Promise<void> };
@@ -365,9 +367,14 @@ async function startRun(run: AgentRun) {
 /** One attempt at a run's reply; a reply discarded for repeating itself is attempted again. */
 async function startRunJob(run: AgentRun, profile: AgentProfile, conversationId: string, branchId: string, history: StoredMessage[], attempt: number) {
   const { settings, userId } = profile;
-  const { model, aliasBaseModelId } = await agentModel(userId, settings.subagentModelId || settings.modelId, settings.subagentModelId ? undefined : settings.aliasBaseModelId);
+  // A scheduled run uses its schedule's model, reasoning preset and tools where the person set them.
+  const schedule = run.kind === "schedule" && run.scheduleId ? getAgentSchedule(userId, run.scheduleId) : undefined;
+  const preferredModel = schedule?.modelId || settings.subagentModelId || settings.modelId;
+  const { model, aliasBaseModelId } = await agentModel(userId, preferredModel, schedule?.modelId || settings.subagentModelId ? undefined : settings.aliasBaseModelId);
+  const toolState = scheduleToolState(settings.toolState, schedule?.tools, BUILTIN_TOOL_PROVIDERS.map(item => item.id));
+  const reasoningPresetId = schedule?.reasoningPresetId && model.reasoningPresets?.some(preset => preset.id === schedule.reasoningPresetId) ? schedule.reasoningPresetId : undefined;
   const options: AgentJobOptions = {
-    mode: "sub", runId: run.id, autonomous: true, systemPrompt: subPrompt(settings, run), compactPercent: settings.compactPercent, toolState: settings.toolState, sources: [toolSource], toolTimeoutMs: toolTimeout(settings),
+    mode: "sub", runId: run.id, autonomous: true, systemPrompt: subPrompt(settings, run), compactPercent: settings.compactPercent, toolState, sources: [toolSource], toolTimeoutMs: toolTimeout(settings),
     gate: gateFor(userId, settings, true, tool => {
       updateAgentRun(run.id, { status: "waiting" }); markAgentChanged(userId);
       void postToMain(userId, { content: ko(settings) ? `작업 "${run.title}"이(가) 도구 사용 승인을 기다립니다: ${tool}. 서브에이전트 기록에서 승인하거나 거절해 주세요.` : `Task "${run.title}" is waiting for approval to use ${tool}. Approve or reject it in the subagent history.`, kind: "notice", urgent: true });
@@ -381,7 +388,7 @@ async function startRunJob(run: AgentRun, profile: AgentProfile, conversationId:
   const original = options.gate!;
   options.gate = async call => { const decision = await original(call); if (getAgentRun(userId, run.id)?.status === "waiting") { updateAgentRun(run.id, { status: "running" }); markAgentChanged(userId); } return decision; };
   await startChatJob({
-    conversationId, branchId, assistantMessageId: id("msg"), modelId: model.id, aliasBaseModelId, tools: settings.toolState, messages: messagesForJob(history),
+    conversationId, branchId, assistantMessageId: id("msg"), modelId: model.id, aliasBaseModelId, reasoningPresetId, tools: toolState, messages: messagesForJob(history),
     clientContext: { timeZone: settings.timeZone, locale: settings.locale, language: settings.language },
   }, userId, userRole(userId), { agent: options });
 }

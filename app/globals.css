@@ -2241,6 +2241,30 @@ select:focus-visible {
 .agent-prompt-note, .agent-prompt-warning { display: block; margin-top: 8px; color: var(--dim); font-size: 10.5px; }
 .agent-prompt-warning { color: #e0a84a; }
 .agent-prompt-actions { display: flex; gap: 8px; margin-left: auto; }
+.agent-prompt-actions.spread { flex: 1; }
+.agent-prompt-actions .danger-button { margin-right: auto; min-height: 34px; font-size: 12px; }
+.agent-schedule-editor { display: flex; flex-direction: column; gap: 12px; }
+.agent-schedule-editor .agent-schedule-title { border-radius: var(--radius-md); }
+.agent-schedule-editor .agent-schedule-instructions { min-height: 150px; resize: vertical; border-radius: var(--radius-md); font-size: 12.5px; line-height: 1.55; }
+.agent-schedule-group { display: flex; flex-direction: column; border: 1px solid var(--border); border-radius: var(--radius-md); background: rgba(255,255,255,.025); }
+.agent-schedule-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 46px; padding: 6px 14px; font-size: 12.5px; }
+.agent-schedule-row + .agent-schedule-row { border-top: 1px solid var(--border); }
+.agent-schedule-row > span:first-child { flex: none; color: var(--text); }
+.agent-schedule-row > em { font-style: normal; color: var(--dim); font-size: 12px; text-align: right; }
+.agent-schedule-row input[type="datetime-local"] { width: auto; padding: 6px 10px; }
+.agent-schedule-row .select-menu, .agent-schedule-row > div { min-width: 0; max-width: 62%; }
+.agent-schedule-interval { display: flex; align-items: center; gap: 8px; }
+.agent-schedule-interval input { width: 76px; padding: 6px 10px; }
+.agent-schedule-advanced { align-self: flex-start; display: flex; align-items: center; gap: 4px; background: none; color: var(--muted); font-size: 12px; padding: 2px 0; }
+.agent-schedule-advanced svg { transition: transform .16s; }
+.agent-schedule-advanced svg.open { transform: rotate(90deg); }
+.agent-schedule-tools-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12.5px; }
+.agent-schedule-tools-head small { color: var(--dim); font-size: 11px; }
+.agent-tool-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); gap: 8px; }
+.agent-tool-grid button { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; min-height: 68px; padding: 10px 8px; border: 1px solid var(--border); border-radius: var(--radius-md); background: rgba(255,255,255,.025); color: var(--dim); font-size: 11.5px; text-align: center; transition: border-color .16s, background .16s, color .16s; }
+.agent-tool-grid button span { overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.agent-tool-grid button.on { color: var(--text); border-color: rgb(var(--accent-bright-rgb) / .55); background: rgb(var(--accent-bright-rgb) / .12); }
+@media (max-width: 520px) { .agent-tool-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
 .agent-rule-controls { display: flex; gap: 14px; }
 .agent-rule-select { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 11.5px; }
 .agent-rule-select > span { flex: none; white-space: nowrap; }

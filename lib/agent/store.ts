@@ -39,7 +39,8 @@ export const DEFAULT_AGENT_SETTINGS: AgentSettings = { enabled: true, heartbeatM
 export type AgentProfile = { userId: string; conversationId: string; settings: AgentSettings; nextHeartbeatAt?: string; lastHeartbeatAt?: string };
 export type AgentItemKind = "todo" | "event" | "memory";
 export type AgentItem = { id: string; kind: AgentItemKind; title: string; body?: string; status?: string; startsAt?: string; endsAt?: string; createdAt: string; updatedAt: string };
-export type AgentSchedule = { id: string; kind: "once" | "recurring"; title: string; instructions: string; nextRunAt?: string; intervalMinutes?: number; enabled: boolean; lastRunAt?: string; createdAt: string; updatedAt: string };
+/** modelId, reasoningPresetId and tools override the agent settings for this schedule's subagent runs; tools lists provider ids. */
+export type AgentSchedule = { id: string; kind: "once" | "recurring"; title: string; instructions: string; nextRunAt?: string; intervalMinutes?: number; enabled: boolean; lastRunAt?: string; modelId?: string; reasoningPresetId?: string; tools?: string[]; createdAt: string; updatedAt: string };
 export type AgentRunStatus = "queued" | "running" | "waiting" | "completed" | "failed" | "cancelled";
 export type AgentRun = { id: string; userId: string; conversationId?: string; kind: "task" | "heartbeat" | "schedule"; scheduleId?: string; title: string; instructions: string; report: "always" | "if_needed"; status: AgentRunStatus; result?: string; error?: string; createdAt: string; startedAt?: string; finishedAt?: string;
   /** The model that did the work, and the tokens its requests used (input includes cache reads), once the run ends. */
@@ -161,8 +162,10 @@ export function removeAgentItem(userId: string, id: string) {
 }
 
 // ---------------------------------------------------------------- schedules (notify-wakeup)
-type ScheduleRow = { id: string; kind: "once" | "recurring"; title: string; instructions: string; next_run_at: string | null; interval_minutes: number | null; enabled: number; last_run_at: string | null; created_at: string; updated_at: string };
-const schedule = (row: ScheduleRow): AgentSchedule => ({ id: row.id, kind: row.kind, title: row.title, instructions: row.instructions, nextRunAt: optional(row.next_run_at), intervalMinutes: optional(row.interval_minutes), enabled: row.enabled === 1, lastRunAt: optional(row.last_run_at), createdAt: row.created_at, updatedAt: row.updated_at });
+type ScheduleRow = { id: string; kind: "once" | "recurring"; title: string; instructions: string; next_run_at: string | null; interval_minutes: number | null; enabled: number; last_run_at: string | null; model_id?: string | null; reasoning_preset_id?: string | null; tools?: string | null; created_at: string; updated_at: string };
+const toolList = (value: string | null | undefined): string[] | undefined => { if (!value) return undefined; try { const list = JSON.parse(value); return Array.isArray(list) ? list.filter((item): item is string => typeof item === "string") : undefined; } catch { return undefined; } };
+const schedule = (row: ScheduleRow): AgentSchedule => ({ id: row.id, kind: row.kind, title: row.title, instructions: row.instructions, nextRunAt: optional(row.next_run_at), intervalMinutes: optional(row.interval_minutes), enabled: row.enabled === 1, lastRunAt: optional(row.last_run_at),
+  modelId: optional(row.model_id), reasoningPresetId: optional(row.reasoning_preset_id), tools: toolList(row.tools), createdAt: row.created_at, updatedAt: row.updated_at });
 
 export function listAgentSchedules(userId: string): AgentSchedule[] {
   return (db.prepare("SELECT * FROM agent_schedules WHERE user_id = ? ORDER BY enabled DESC, next_run_at IS NULL, next_run_at").all(userId) as ScheduleRow[]).map(schedule);
@@ -173,7 +176,10 @@ export function getAgentSchedule(userId: string, id: string) {
   return row ? schedule(row) : undefined;
 }
 
-export type AgentScheduleInput = { title?: string; instructions?: string; at?: string; inMinutes?: number; everyMinutes?: number; enabled?: boolean };
+/** kind switches between one-time and recurring; null clears an override (model, reasoning, tools) back to the agent settings. */
+export type AgentScheduleInput = { title?: string; instructions?: string; at?: string; inMinutes?: number; everyMinutes?: number; enabled?: boolean; kind?: "once" | "recurring"; modelId?: string | null; reasoningPresetId?: string | null; tools?: string[] | null };
+const overrideText = (value: string | null | undefined, current: string | undefined) => value === undefined ? current ?? null : value === null ? null : value.trim().slice(0, 500) || null;
+const overrideTools = (value: string[] | null | undefined, current: string[] | undefined) => { const list = value === undefined ? current : value === null ? undefined : [...new Set(value.filter(item => typeof item === "string" && item).map(item => item.slice(0, 500)))].slice(0, 200); return list ? JSON.stringify(list) : null; };
 
 /** A one-time wakeup at `at` (or `inMinutes` from now), or a recurring one every `everyMinutes`, first at `at` or one interval from now. */
 export function addAgentSchedule(userId: string, input: AgentScheduleInput, minIntervalMinutes: number, at = Date.now()): AgentSchedule {
@@ -185,20 +191,27 @@ export function addAgentSchedule(userId: string, input: AgentScheduleInput, minI
   const first = input.at ? Date.parse(input.at) : input.inMinutes !== undefined ? at + Math.max(0, Number(input.inMinutes)) * 60_000 : every ? at + every * 60_000 : NaN;
   if (!Number.isFinite(first)) throw Object.assign(new Error("Give a time (at), a delay (in_minutes) or an interval (every_minutes)."), { status: 400 });
   const id = randomUUID(), stamp = now();
-  db.prepare("INSERT INTO agent_schedules(id, user_id, kind, title, instructions, next_run_at, interval_minutes, enabled, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)")
-    .run(id, userId, every ? "recurring" : "once", title, instructions, new Date(Math.max(first, at)).toISOString(), every ?? null, stamp, stamp);
+  db.prepare("INSERT INTO agent_schedules(id, user_id, kind, title, instructions, next_run_at, interval_minutes, enabled, model_id, reasoning_preset_id, tools, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)")
+    .run(id, userId, every ? "recurring" : "once", title, instructions, new Date(Math.max(first, at)).toISOString(), every ?? null, overrideText(input.modelId, undefined), overrideText(input.reasoningPresetId, undefined), overrideTools(input.tools, undefined), stamp, stamp);
   return getAgentSchedule(userId, id)!;
 }
 
 export function updateAgentSchedule(userId: string, id: string, input: AgentScheduleInput, minIntervalMinutes: number): AgentSchedule {
   const current = getAgentSchedule(userId, id);
   if (!current) throw Object.assign(new Error("Schedule not found."), { status: 404 });
+  const kind = input.kind === "once" || input.kind === "recurring" ? input.kind : current.kind;
   const every = input.everyMinutes !== undefined ? Math.round(Number(input.everyMinutes)) : current.intervalMinutes;
-  if (current.kind === "recurring" && (!every || every < minIntervalMinutes)) throw Object.assign(new Error(`Recurring work must be at least ${minIntervalMinutes} minutes apart.`), { status: 400 });
-  const next = input.at ? new Date(Date.parse(input.at)).toISOString() : current.nextRunAt;
+  if (kind === "recurring" && (!every || !Number.isFinite(every) || every < minIntervalMinutes)) throw Object.assign(new Error(`Recurring work must be at least ${minIntervalMinutes} minutes apart.`), { status: 400 });
   if (input.at && !Number.isFinite(Date.parse(input.at))) throw Object.assign(new Error(`Invalid time: ${input.at}`), { status: 400 });
-  db.prepare("UPDATE agent_schedules SET title = ?, instructions = ?, next_run_at = ?, interval_minutes = ?, enabled = ?, updated_at = ? WHERE id = ? AND user_id = ?")
-    .run(input.title?.trim().slice(0, 200) || current.title, input.instructions?.trim().slice(0, 20_000) || current.instructions, next ?? null, current.kind === "recurring" ? every : null, input.enabled === undefined ? Number(current.enabled) : Number(input.enabled), now(), id, userId);
+  const enabled = input.enabled === undefined ? current.enabled : input.enabled;
+  // A one-time wakeup that already ran has no next time; turning it back on needs one. Recurring work without one
+  // starts one interval from now.
+  let next = input.at ? new Date(Date.parse(input.at)).toISOString() : current.nextRunAt;
+  if (!next && enabled && kind === "recurring") next = new Date(Date.now() + every! * 60_000).toISOString();
+  if (!next && enabled) throw Object.assign(new Error("Give a time for the one-time run."), { status: 400 });
+  db.prepare("UPDATE agent_schedules SET kind = ?, title = ?, instructions = ?, next_run_at = ?, interval_minutes = ?, enabled = ?, model_id = ?, reasoning_preset_id = ?, tools = ?, updated_at = ? WHERE id = ? AND user_id = ?")
+    .run(kind, input.title?.trim().slice(0, 200) || current.title, input.instructions?.trim().slice(0, 20_000) || current.instructions, next ?? null, kind === "recurring" ? every : null, Number(enabled),
+      overrideText(input.modelId, current.modelId), overrideText(input.reasoningPresetId, current.reasoningPresetId), overrideTools(input.tools, current.tools), now(), id, userId);
   return getAgentSchedule(userId, id)!;
 }
 
