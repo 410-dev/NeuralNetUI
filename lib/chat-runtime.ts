@@ -109,7 +109,7 @@ export type AgentJobOptions = {
   /** A running tool call is cancelled after this long (time spent waiting for approval does not count). */
   toolTimeoutMs?: number;
   /** Called once when the reply ends, however it ends. `looped` means it was stopped for repeating itself and discarded. */
-  onSettled?: (result: { status: JobStatus; content: string; error?: string; looped?: boolean; usage?: { input: number; output: number }; modelName?: string }) => void;
+  onSettled?: (result: { status: JobStatus; content: string; error?: string; looped?: boolean; loop?: RepetitionFinding; usage?: { input: number; output: number }; modelName?: string }) => void;
 };
 
 type ChatJob = {
@@ -305,7 +305,7 @@ function snapshot(job: ChatJob): ChatJobSnapshot {
  */
 function inspectRepetition(job: ChatJob, streamingCalls: ToolCall[] = [], force = false) {
   const rules = job.repetitionRules;
-  if (job.discarded || !Object.values(rules).some(rule => rule.enabled)) return;
+  if (job.agentLoop || job.discarded || !Object.values(rules).some(rule => rule.enabled)) return;
   const argumentText = streamingCalls.map(call => toolArgumentText(call.function.arguments)).join("\n\n");
   const size = job.message.content.length + (job.message.reasoning?.length || 0) + argumentText.length + (job.message.toolEvents?.length || 0) * 1000;
   const now = Date.now();
@@ -317,7 +317,12 @@ function inspectRepetition(job: ChatJob, streamingCalls: ToolCall[] = [], force 
     || (argumentText ? detectTextRepetition(argumentText, "tool", rules) : undefined);
   if (!found || found.id === job.repetition?.id && found.count === job.repetition.count) return;
   // The agent has no one to press "retry": the looping reply is discarded and the agent runtime regenerates it.
-  if (job.agent) { job.agentLoop = found; job.controller.abort(); return; }
+  if (job.agent) {
+    // The discarded reply is not saved anywhere, so the loop is logged for diagnosis.
+    console.warn(`Agent reply discarded for repeating itself (${job.input.conversationId}): ${found.segment}/${found.kind} x${found.count}: ${JSON.stringify(found.sample)}`
+      + ` · tools so far: ${(job.message.toolEvents || []).map(event => event.name).join(", ") || "none"}`);
+    job.agentLoop = found; job.controller.abort(); return;
+  }
   job.repetition = found; broadcast(job, true);
 }
 
@@ -944,6 +949,8 @@ async function run(job: ChatJob) {
       broadcast(job, true);
       const visualToolContent: ModelContentPart[] = [];
       for (const call of result.calls) {
+        // A reply stopped mid-way (the person, or the agent's loop detection) runs none of its remaining calls.
+        if (job.controller.signal.aborted) throw Object.assign(new Error("The reply was stopped."), { name: "AbortError" });
         addToolEvent(job, call); let execution: ToolExecution;
         // Some providers wait for approval or run their own model call (their own model calls). Do not hold
         // this chat's residency lease through either (a serial residency policy would self-deadlock).
@@ -989,7 +996,7 @@ async function run(job: ChatJob) {
     await persist(job).catch(() => undefined); broadcast(job, true); finishSubscribers(job);
   } finally {
     if (!job.agent) releasePlanAdmission(job.userId);
-    try { job.agent?.onSettled?.({ status: job.status, content: job.message.content, error: job.error, looped: Boolean(job.agentLoop), usage: job.usageTotals, modelName: job.message.routedModel || job.message.modelName }); }
+    try { job.agent?.onSettled?.({ status: job.status, content: job.message.content, error: job.error, looped: Boolean(job.agentLoop), loop: job.agentLoop, usage: job.usageTotals, modelName: job.message.routedModel || job.message.modelName }); }
     catch (error) { console.error("Agent settle handler failed", error); }
     releaseModel?.();
     releaseRoute?.();

@@ -381,7 +381,8 @@ async function startRunJob(run: AgentRun, profile: AgentProfile, conversationId:
     }),
     onSettled: result => {
       if (result.looped && attempt < LOOP_RETRIES) { markAgentChanged(userId); void startRunJob(run, readAgentProfile(userId) ?? profile, conversationId, branchId, history, attempt + 1).catch(error => void finishRun(run, { status: "error", content: "", error: error instanceof Error ? error.message : String(error) })); return; }
-      void finishRun(run, result.looped ? { status: "error", content: "", error: ko(settings) ? `출력이 같은 내용을 계속 반복해서 ${LOOP_RETRIES}번 다시 생성했지만 해결되지 않았습니다.` : `The reply kept repeating itself; ${LOOP_RETRIES} regenerations did not help.` } : result);
+      const where = result.loop ? ` (${result.loop.segment}/${result.loop.kind} ×${result.loop.count}: “${result.loop.sample}”)` : "";
+      void finishRun(run, result.looped ? { status: "error", content: "", error: ko(settings) ? `출력이 같은 내용을 계속 반복해서 ${LOOP_RETRIES}번 다시 생성했지만 해결되지 않았습니다${where}.` : `The reply kept repeating itself; ${LOOP_RETRIES} regenerations did not help${where}.` } : result);
     },
   };
   // A decision on a waiting call resumes the run.
