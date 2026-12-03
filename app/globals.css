@@ -2475,3 +2475,6 @@ select:focus-visible {
 .a2ui-rejected ul { margin: 8px 0 2px; padding-left: 20px; color: var(--muted); font-size: 11px; line-height: 1.5; }
 .a2ui-missing { color: var(--dim); font-size: 11px; font-family: var(--font-mono, ui-monospace, monospace); }
 @media (max-width: 560px) { .a2ui-card { padding: 14px; } .a2ui-row { gap: 8px; } }
+/* Rows picked with Shift/Ctrl-click for a multi-row reorder (PC). */
+:is(.model-column-list, .model-column-group) > button.selected { color: var(--text); background: color-mix(in srgb, var(--accent-soft) 70%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent, #7c8cff) 55%, transparent); }
+:is(.model-column-list, .model-column-group) > button.selected.active { background: var(--accent-soft); }

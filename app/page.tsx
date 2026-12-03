@@ -88,7 +88,7 @@ import { A2uiConversation, A2uiDrawing, A2uiEventCard, type A2uiAction } from ".
 import { a2uiSurfaces } from "@/lib/a2ui/runtime";
 import { isNativeShell, nativePush } from "@/lib/native-bridge";
 import { describeConnectionFailure, isConnectionFailureCode } from "@/lib/connection-errors";
-import { moveItemById, nudgeItemById } from "@/lib/ordered-list";
+import { moveItemById, moveItemsById, nudgeItemById } from "@/lib/ordered-list";
 import { duplicateConversation } from "@/lib/conversation-duplicate";
 import { branchesHoldingRevision, deleteMessageEverywhere, deleteMessageFromBranch, revisionGroupOf } from "@/lib/branch-deletion";
 
@@ -2957,7 +2957,7 @@ function ExportDialog({ c, conversation, initialIncludeReasoning, onClose, onPre
 function SettingsPanel({ initial, serverStates, onClose, onSaved, onLogout, onAccentPreview }: { initial: PublicConfig; serverStates: Record<string, ServerState>; onClose: () => void; onSaved: (config: PublicConfig) => void; onLogout: () => Promise<void>; onAccentPreview: (hex: string) => void }) {
   const { ref: modalRef, close: closeSettings, closing } = useModalTransition(onClose);
   const admin = initial.account?.role === "admin" || initial.account?.role === "superadmin";
-  const initialConnectedModels = connectedModels(initial.models, initial.connections, serverStates);
+  const initialConnectedModels = ((connected) => initial.models.filter(model => model.isAlias || connected.has(model)))(new Set(connectedModels(initial.models, initial.connections, serverStates)));
   const firstEditableModel = initialConnectedModels.find((model) => !model.isAlias || model.ownerId === initial.account?.id) || initialConnectedModels[0];
   const [draft, setDraft] = useState<PublicConfig>(structuredClone(initial)); const [tab, setTab] = useState<SettingsTab>("general"); const [activeModelId, setActiveModelId] = useState(firstEditableModel?.id || ""); const [saving, setSaving] = useState(false); const [detectingConnectionId, setDetectingConnectionId] = useState(""); const [notice, setNotice] = useState(""); const [statusNonce, setStatusNonce] = useState(0);
   const [draftServerStates, setDraftServerStates] = useState(serverStates);
@@ -2966,7 +2966,8 @@ function SettingsPanel({ initial, serverStates, onClose, onSaved, onLogout, onAc
   const [mobileSection, setMobileSection] = useState(false);
   const [mobileDetail, setMobileDetail] = useState(false);
   const contentRef = useRef<HTMLDivElement>(null);
-  const availableDraftModels = useMemo(() => connectedModels(draft.models, draft.connections, draftServerStates), [draft.models, draft.connections, draftServerStates]);
+  // Aliases are not tied to a connection: they stay listed (and editable) whatever happens to their base's server.
+  const availableDraftModels = useMemo(() => { const connected = new Set(connectedModels(draft.models, draft.connections, draftServerStates)); return draft.models.filter(model => model.isAlias || connected.has(model)); }, [draft.models, draft.connections, draftServerStates]);
   const activeModel = availableDraftModels.find((model) => model.id === activeModelId);
   const c = copyFor(draft.preferences.language || "en");
   const { dialog: detectDialog, notify: notifyDetect } = useMessageDialog(draft.preferences.language === "ko");
@@ -3277,7 +3278,7 @@ function ConnectionSettings({ c, draft, setDraft, onDetect, detectingConnectionI
     setDraft(current => ({ ...current, connections: merged, models }));
     setActiveConnectionId(next[Math.min(Math.max(index, 0), next.length - 1)]?.id || "");
   }
-  function moveConnection(sourceId: string, targetId: string) { replaceConnections(moveItemById(draft.connections, sourceId, targetId)); setActiveConnectionId(sourceId); }
+  function moveConnection(sourceIds: string[], targetId: string) { replaceConnections(moveItemsById(draft.connections, sourceIds, targetId)); if (sourceIds.length === 1) setActiveConnectionId(sourceIds[0]); }
   function nudgeConnection(offset: -1 | 1) { if (!activeConnection) return; replaceConnections(nudgeItemById(draft.connections, activeConnection.id, offset)); }
   const actions = <OrderActions c={c} onAdd={addConnection} addLabel={c.addConnection} onUp={() => nudgeConnection(-1)} onDown={() => nudgeConnection(1)} disableUp={activeIndex <= 0} disableDown={activeIndex < 0 || activeIndex === draft.connections.length - 1} />;
   // Each driver carries its own capability table, revealed from the info marker in the picker.
@@ -3319,18 +3320,44 @@ const HIDE_HIDDEN_MODELS_KEY = "neural:settings:hide-hidden-models";
  * The model list of the model and reasoning settings: grouped by connection, models switched off for the main
  * interface struck through, and a switch that leaves them out of the list.
  */
-function ModelColumn({ c, models, connections, items, label, active, onChange, showIdentifiers = false, onMove, action }: { c: CopySet; models?: ModelConfig[]; connections?: PublicConfig["connections"]; items?: ColumnItem[]; label?: string; active: string; onChange: (id: string) => void; showIdentifiers?: boolean; onMove?: (sourceId: string, targetId: string) => void; action?: React.ReactNode }) {
+function ModelColumn({ c, models, connections, items, label, active, onChange, showIdentifiers = false, onMove, action }: { c: CopySet; models?: ModelConfig[]; connections?: PublicConfig["connections"]; items?: ColumnItem[]; label?: string; active: string; onChange: (id: string) => void; showIdentifiers?: boolean; onMove?: (sourceIds: string[], targetId: string) => void; action?: React.ReactNode }) {
   const openDetail = useContext(SettingsDetailContext);
   const ko = c.customAlias === "커스텀 별칭";
   const [hideHidden, setHideHidden] = useState(() => typeof window !== "undefined" && window.localStorage.getItem(HIDE_HIDDEN_MODELS_KEY) === "1");
   const rows: ColumnItem[] = items || (models || []).map((model) => ({ id: model.id, name: model.name, detail: showIdentifiers ? model.sourceModel : undefined, icon: model.isAlias ? <Pencil size={14} /> : <NeuralMark size={17} />, hidden: model.visible === false,
-    group: connections ? connectionForModel(connections as ConnectionConfig[], model)?.name || (ko ? "연결 없음" : "No connection") : undefined }));
+    // Aliases stand apart from connections: their recommended base may sit on any server, or on none at all.
+    group: connections ? model.isAlias ? (ko ? "별칭 모델" : "Aliases") : connectionForModel(connections as ConnectionConfig[], model)?.name || (ko ? "연결 없음" : "No connection") : undefined }));
   const hiddenCount = rows.filter(item => item.hidden).length;
   const shown = hideHidden ? rows.filter(item => !item.hidden || item.id === active) : rows;
   const groups: Array<{ name?: string; rows: ColumnItem[] }> = [];
   for (const item of shown) { const last = groups.at(-1); if (last && last.name === item.group) last.rows.push(item); else groups.push({ name: item.group, rows: [item] }); }
+  // PC multi-selection for reordering: Shift-click selects a range from the anchor, Ctrl/Cmd-click adds or removes
+  // one row; dragging a selected row then moves the whole selection as one block.
+  const [selection, setSelection] = useState<string[]>([]);
+  const anchorRef = useRef<string>("");
+  const selected = new Set(selection.filter(id => shown.some(item => item.id === id)));
+  function clickRow(event: ReactMouseEvent, id: string) {
+    if (onMove && event.shiftKey) {
+      event.preventDefault();
+      const ids = shown.map(item => item.id);
+      const from = ids.indexOf(anchorRef.current || active); const to = ids.indexOf(id);
+      if (from < 0) { anchorRef.current = id; setSelection([id]); return; }
+      const range = ids.slice(Math.min(from, to), Math.max(from, to) + 1);
+      setSelection(event.ctrlKey || event.metaKey ? [...new Set([...selection, ...range])] : range);
+      return;
+    }
+    if (onMove && (event.ctrlKey || event.metaKey)) {
+      event.preventDefault();
+      const base = selection.length ? selection : active && active !== id ? [active] : [];
+      setSelection(base.includes(id) ? base.filter(item => item !== id) : [...base, id]);
+      anchorRef.current = id;
+      return;
+    }
+    setSelection([]); anchorRef.current = id;
+    onChange(id); openDetail(true);
+  }
   const toggle = () => setHideHidden(value => { const next = !value; try { window.localStorage.setItem(HIDE_HIDDEN_MODELS_KEY, next ? "1" : "0"); } catch { /* private mode */ } return next; });
-  const row = (item: ColumnItem) => <button key={item.id} draggable={Boolean(onMove)} className={`${item.id === active ? "active" : ""} ${item.hidden ? "struck" : ""}`} title={item.hidden ? (ko ? "메인 인터페이스에 표시하지 않는 모델" : "Not shown in the main interface") : undefined} onClick={() => { onChange(item.id); openDetail(true); }} onDragStart={(event) => { event.dataTransfer.effectAllowed = "move"; event.dataTransfer.setData("text/plain", item.id); }} onDragOver={(event) => { if (onMove) { event.preventDefault(); event.dataTransfer.dropEffect = "move"; } }} onDrop={(event) => { if (!onMove) return; event.preventDefault(); onMove(event.dataTransfer.getData("text/plain"), item.id); }}><span className="model-type-icon">{item.icon}{item.status && <i className={`server-status-dot ${item.status}`} role="img" aria-label={item.statusLabel} title={item.statusLabel} />}</span><span><strong>{item.name}</strong>{item.detail && <small>{item.detail}</small>}</span></button>;
+  const row = (item: ColumnItem) => <button key={item.id} draggable={Boolean(onMove)} className={`${item.id === active ? "active" : ""} ${selected.has(item.id) ? "selected" : ""} ${item.hidden ? "struck" : ""}`} aria-pressed={onMove && selected.size ? selected.has(item.id) : undefined} title={item.hidden ? (ko ? "메인 인터페이스에 표시하지 않는 모델" : "Not shown in the main interface") : undefined} onClick={(event) => clickRow(event, item.id)} onDragStart={(event) => { const ids = selected.has(item.id) ? shown.map(row => row.id).filter(id => selected.has(id)) : [item.id]; if (!selected.has(item.id)) setSelection([]); event.dataTransfer.effectAllowed = "move"; event.dataTransfer.setData("text/plain", JSON.stringify(ids)); }} onDragOver={(event) => { if (onMove) { event.preventDefault(); event.dataTransfer.dropEffect = "move"; } }} onDrop={(event) => { if (!onMove) return; event.preventDefault(); let ids: unknown; try { ids = JSON.parse(event.dataTransfer.getData("text/plain")); } catch { return; } if (Array.isArray(ids) && ids.every(id => typeof id === "string")) onMove(ids, item.id); }}><span className="model-type-icon">{item.icon}{item.status && <i className={`server-status-dot ${item.status}`} role="img" aria-label={item.statusLabel} title={item.statusLabel} />}</span><span><strong>{item.name}</strong>{item.detail && <small>{item.detail}</small>}</span></button>;
   return <aside className="model-column"><div className="model-column-head"><span>{label || c.models}</span>{action}</div>
     {hiddenCount > 0 && <div className="model-column-filter"><span>{ko ? `가린 모델 안보이기 (${hiddenCount})` : `Hide hidden models (${hiddenCount})`}</span><button type="button" role="switch" aria-checked={hideHidden} aria-label={ko ? "가린 모델 안보이기" : "Hide hidden models"} className={`toggle small ${hideHidden ? "on" : ""}`} onClick={toggle}><i /></button></div>}
     <div className="model-column-list">{groups.map((group, index) => group.name ? <section key={`${group.name}-${index}`} className="model-column-group"><h5>{group.name}<small>{group.rows.length}</small></h5>{group.rows.map(row)}</section> : group.rows.map(row))}</div></aside>;
@@ -3387,8 +3414,8 @@ function ModelSettings({ c, draft, availableModels, setDraft, activeModelId, set
   const advertisedContext = advertisedContextWindowTokens(activeModel, draft.models);
   const inheritedContext = activeModel?.isAlias && activeModel.contextWindowTokens === undefined ? effectiveContext : undefined;
   const activeShownIndex = shownModels.findIndex((model) => model.id === activeModelId);
-  function moveModel(sourceId: string, targetId: string) { setDraft((current) => ({ ...current, models: moveItemById(current.models, sourceId, targetId) })); setActiveModelId(sourceId); }
-  function nudgeModel(offset: -1 | 1) { const target = shownModels[activeShownIndex + offset]; if (activeModel && target) moveModel(activeModel.id, target.id); }
+  function moveModel(sourceIds: string[], targetId: string) { setDraft((current) => ({ ...current, models: moveItemsById(current.models, sourceIds, targetId) })); if (sourceIds.length === 1) setActiveModelId(sourceIds[0]); }
+  function nudgeModel(offset: -1 | 1) { const target = shownModels[activeShownIndex + offset]; if (activeModel && target) moveModel([activeModel.id], target.id); }
   function setContextWindow(value: string) {
     const parsed = value.trim() ? Number(value) : undefined;
     updateModel({ contextWindowTokens: parsed && Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : undefined });
@@ -3474,8 +3501,8 @@ function ReasoningSettings({ c, draft, availableModels, setDraft, activeModelId,
   const promptPreset = editablePresets.find((preset) => preset.id === promptPresetId);
   const activePresetIndex = editablePresets.findIndex((preset) => preset.id === selectedPreset?.id);
   const activeModelIndex = visibleModels.findIndex((model) => model.id === activeModelId);
-  function moveModel(sourceId: string, targetId: string) { setDraft((current) => ({ ...current, models: moveItemById(current.models, sourceId, targetId) })); setActiveModelId(sourceId); }
-  function nudgeModel(offset: -1 | 1) { const target = visibleModels[activeModelIndex + offset]; if (activeModel && target) moveModel(activeModel.id, target.id); }
+  function moveModel(sourceIds: string[], targetId: string) { setDraft((current) => ({ ...current, models: moveItemsById(current.models, sourceIds, targetId) })); if (sourceIds.length === 1) setActiveModelId(sourceIds[0]); }
+  function nudgeModel(offset: -1 | 1) { const target = visibleModels[activeModelIndex + offset]; if (activeModel && target) moveModel([activeModel.id], target.id); }
   function movePreset(sourceId: string, targetId: string) { if (!activeModel) return; updateModel({ reasoningPresets: moveItemById(activeModel.reasoningPresets, sourceId, targetId) }); setActivePresetId(sourceId); }
   function nudgePreset(offset: -1 | 1) {
     const target = editablePresets[activePresetIndex + offset];
