@@ -16,7 +16,12 @@ export function isCloudDriver(driver: ConnectionDriver) {
 
 /** Servers whose models NeuralNetUI may load, unload and keep resident. Hosted providers and LMFuseFramework route on their own. */
 export function hasModelResidency(driver: ConnectionDriver) {
-  return driver === "openai" || driver === "lmstudio";
+  return driver === "openai" || driver === "lmstudio" || driver === "basalt" || driver === "strata";
+}
+
+/** Servers with their own load and unload API, so every request may ask them to load its model first. */
+export function hasNativeModelControl(driver: ConnectionDriver) {
+  return driver === "lmstudio" || driver === "basalt" || driver === "strata";
 }
 
 /** Default API addresses for each driver, used when a connection is created or its driver changes. */
@@ -26,6 +31,8 @@ export const DRIVER_DEFAULT_URLS: Record<ConnectionDriver, string> = {
   google: "https://generativelanguage.googleapis.com/v1beta/openai",
   anthropic: "https://api.anthropic.com/v1",
   lmf: "http://localhost:8700/v1",
+  basalt: "http://localhost:8080/v1",
+  strata: "http://localhost:8095/v1",
 };
 
 /** The environment variable a connection without its own key falls back to (server side only). */
@@ -35,6 +42,8 @@ export function envApiKey(driver: ConnectionDriver): string {
   if (driver === "google") return process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || "";
   if (driver === "anthropic") return process.env.ANTHROPIC_API_KEY || "";
   if (driver === "lmf") return process.env.LMF_API_KEY || "";
+  if (driver === "basalt") return process.env.BASALT_API_KEY || "";
+  if (driver === "strata") return process.env.STRATA_API_KEY || "";
   return "";
 }
 

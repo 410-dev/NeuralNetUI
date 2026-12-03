@@ -1,5 +1,6 @@
 import { lmStudioEndpoint, modelsEndpoint } from "./connection-drivers.ts";
 import { inferenceEndpoint } from "./inference-control.ts";
+import { engineEndpoint, engineLoadBody, engineResidents, isEngineDriver } from "./engine-control.ts";
 import { progressFetch, SERVER_RESPONSE_TIMEOUT_MS, withSlowProgress } from "./chat-progress.ts";
 import type { ChatWaitPhase, ConnectionConfig } from "./types.ts";
 import { ModelBusyError, ModelManagementUnavailableError, type ResidencyAdapter, type ResidentModel } from "./model-residency.ts";
@@ -36,6 +37,7 @@ function legacyLoadBody(source: string) {
 }
 
 export function createResidencyAdapter(connection: ConnectionConfig, headers: Record<string, string>, contextWindowTokens: number | undefined, onPhase: (phase: ChatWaitPhase) => void, request: typeof fetch = fetch, onLoadProgress?: (progress: number) => void): ResidencyAdapter {
+  if (isEngineDriver(connection.driver)) return createEngineAdapter(connection, headers, onPhase, request);
   let mode: "native" | "legacy" | undefined = connection.driver === "lmstudio" ? "native" : undefined;
   let phase: ChatWaitPhase = "preparing-response";
   async function call(url: string, signal: AbortSignal, body?: unknown) {
@@ -95,4 +97,40 @@ export function createResidencyAdapter(connection: ConnectionConfig, headers: Re
     }
   };
   return { list: optional(adapter.list), load: optional(adapter.load), unload: optional(adapter.unload) };
+}
+
+/**
+ * Basalt and Strata: GET /v1/models reports each model's load state, and POST /v1/load and /v1/unload take its name.
+ * Their API is part of the driver's contract, so failures stay fatal, as with LM Studio. A 409 is a running or queued
+ * request: busy for an unload; for a load the model is already in use, which the following list confirms.
+ */
+function createEngineAdapter(connection: ConnectionConfig, headers: Record<string, string>, onPhase: (phase: ChatWaitPhase) => void, request: typeof fetch): ResidencyAdapter {
+  const driver = connection.driver as "basalt" | "strata";
+  let phase: ChatWaitPhase = "preparing-response";
+  const call = (url: string, signal: AbortSignal, body?: unknown) => progressFetch(url, { headers, signal, cache: "no-store", ...(body === undefined ? {} : { method: "POST", body: JSON.stringify(body) }) }, onPhase, phase, request);
+  const settle = async (response: Response) => { const body = await withSlowProgress(() => response.text(), () => onPhase("waiting-server"), SERVER_RESPONSE_TIMEOUT_MS); onPhase(phase); return body; };
+  return {
+    async list(signal) {
+      phase = "preparing-response";
+      const response = await call(engineEndpoint(connection.baseUrl, "models"), signal);
+      const body = await settle(response);
+      if (!response.ok) throw new Error(`Model management failed (${response.status}): ${body}`);
+      return engineResidents(JSON.parse(body));
+    },
+    async unload(model, signal) {
+      phase = "freeing-space";
+      for (const id of model.instanceIds) {
+        const response = await call(engineEndpoint(connection.baseUrl, "unload"), signal, { model: id });
+        const body = await settle(response);
+        if (response.status === 409) throw new ModelBusyError("The inference engine reports that the model is busy.");
+        if (!response.ok) throw new Error(`Model unload failed (${response.status}): ${body}`);
+      }
+    },
+    async load(model, signal) {
+      phase = "loading-model";
+      const response = await call(engineEndpoint(connection.baseUrl, "load"), signal, engineLoadBody(driver, model));
+      const body = await settle(response);
+      if (!response.ok && response.status !== 409) throw new Error(`Model load failed (${response.status}): ${body}`);
+    },
+  };
 }

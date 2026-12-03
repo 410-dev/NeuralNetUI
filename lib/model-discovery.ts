@@ -1,6 +1,7 @@
 import { connectionHeaders, connectionRoot, modelsEndpoint } from "./connection-drivers.ts";
 import { ConnectionError, httpFailure, invalidShapeFailure, listingModels, readListingJson, transportFailure } from "./connection-errors.ts";
 import type { ConnectionDriver } from "./types.ts";
+import { engineEndpoint, isEngineDriver, strataStatusModel } from "./engine-control.ts";
 import { samplingFromServer, type SamplingParams } from "./sampling-params.ts";
 
 /** Enrich compatible endpoints with native LM Studio metadata when available. Failures throw a classified `ConnectionError`. */
@@ -14,6 +15,16 @@ export async function discoverModelRecords(driver: ConnectionDriver, baseUrl: st
   const raw = listingModels(driver, await readListingJson(response));
   if (!raw) throw new ConnectionError(invalidShapeFailure(driver));
   const records = (raw as Array<Record<string, unknown> | null>).filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object" && (item.id || item.key) && (driver !== "lmstudio" || item.type === "llm") && (driver !== "google" || !/embedding|imagen|veo|aqa/i.test(String(item.id)))));
+  if (isEngineDriver(driver)) {
+    // Aliases are listed beside the model they name, and Strata's image model is not a chat model.
+    const chat = records.filter(item => !item.alias_of && !(Array.isArray((item.architecture as { output_modalities?: unknown })?.output_modalities) && !((item.architecture as { output_modalities: unknown[] }).output_modalities.includes("text"))));
+    if (chat.length || driver !== "strata") return chat;
+    try {
+      const status = await fetcher(engineEndpoint(baseUrl, "status"), { ...request, signal: AbortSignal.timeout(5_000) });
+      const model = status.ok ? strataStatusModel(await status.json()) : undefined;
+      return model ? [model] : chat;
+    } catch { return chat; }
+  }
   if (driver !== "openai") return records;
   try {
     const native = await fetcher(`${connectionRoot(baseUrl)}/api/v1/models`, { ...request, signal: AbortSignal.timeout(3_000) });

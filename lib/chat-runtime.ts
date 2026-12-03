@@ -17,7 +17,7 @@ import { aliasBaseModel, aliasWithBaseModel } from "./alias-base-model";
 import { readConversation, writeConversation, renameConversation } from "./conversations";
 import { DEFAULT_REPETITION_SETTINGS, detectTextRepetition, detectToolCallRepetition, normalizeRepetitionSettings, toolArgumentText, type RepetitionFinding, type RepetitionSettings } from "./repetition.ts";
 import { readUpload, readUploadModelContent, saveGeneratedImage } from "./uploads";
-import { chatEndpoint, chatHeaders, connectionForModel, connectionRoot, envApiKey, hasModelResidency } from "./connection-drivers";
+import { chatEndpoint, chatHeaders, connectionForModel, connectionRoot, envApiKey, hasModelResidency, hasNativeModelControl } from "./connection-drivers";
 import { chatFetcher, providerRequestBody } from "./provider-requests.ts";
 import type { ConnectionConfig, ConnectionDriver } from "./types";
 import { agentConversation } from "./agent/store";
@@ -762,7 +762,8 @@ async function run(job: ChatJob) {
     const limits = sameServer.map(item => item.maxResidentModels || 0).filter(limit => limit > 0);
     const limit = limits.length ? Math.min(...limits) : 0;
     const policy = sameServer.some(item => item.modelWaitPolicy === "serial") ? "serial" : "capacity";
-    const managedServer = nativeServer;
+    // Servers with their own load API (LM Studio, Basalt, Strata) load the requested model before the chat request.
+    const managedServer = hasNativeModelControl(connection.driver);
     // Hosted providers have nothing to load or unload; only the local servers get a residency adapter.
     const adapter = !cloud && (config.preferences.onDemand || limit > 0 || managedServer) ? createResidencyAdapter(connection, headers, model.contextWindowTokens, phase => setWaitPhase(job, phase), fetch, managedServer && progressEnabled ? progress => setWaitProgress(job, "loading-model", progress) : undefined) : undefined;
     job.lmf = undefined;

@@ -4,6 +4,7 @@ import { readConfig } from "@/lib/config";
 import { inferenceEndpoint, loadedModelIdentifier } from "@/lib/inference-control";
 import { connectionForModel, connectionHeaders, envApiKey, hasModelResidency, lmStudioEndpoint, modelsEndpoint } from "@/lib/connection-drivers";
 import { aliasBaseModel } from "@/lib/alias-base-model";
+import { engineEndpoint, engineResidents, isEngineDriver } from "@/lib/engine-control";
 
 export const dynamic = "force-dynamic";
 
@@ -28,6 +29,18 @@ export async function POST(request: Request) {
       const instanceIds = (remote?.loaded_instances || []).map((instance) => instance.id).filter((id): id is string => Boolean(id));
       if (!instanceIds.length) return NextResponse.json({ ok: true, alreadyUnloaded: true });
       for (const instanceId of instanceIds) { const response = await fetch(lmStudioEndpoint(connection.baseUrl, "unload"), { method: "POST", headers, body: JSON.stringify({ instance_id: instanceId }), signal: AbortSignal.timeout(300_000), cache: "no-store" }); if (!response.ok) throw new Error((await response.text()) || `Model unload failed with ${response.status}`); }
+      return NextResponse.json({ ok: true });
+    }
+    if (isEngineDriver(connection.driver)) {
+      // Basalt and Strata: unload the model (or the model an alias names) when the engine holds it.
+      const listResponse = await fetch(engineEndpoint(connection.baseUrl, "models"), { headers, signal: AbortSignal.timeout(30_000), cache: "no-store" });
+      if (!listResponse.ok) throw new Error((await listResponse.text()) || `Model list failed with ${listResponse.status}`);
+      const resident = engineResidents(await listResponse.json()).find((item) => item.identifiers.includes(model.sourceModel || model.id) || item.identifiers.includes(model.id));
+      if (!resident) return NextResponse.json({ ok: true, alreadyUnloaded: true });
+      const response = await fetch(engineEndpoint(connection.baseUrl, "unload"), { method: "POST", headers, body: JSON.stringify({ model: resident.id }), signal: AbortSignal.timeout(300_000), cache: "no-store" });
+      const detail = await response.text();
+      if (response.status === 409) return NextResponse.json({ error: "모델이 요청을 처리 중이라 언로드할 수 없습니다. 잠시 후 다시 시도하세요." }, { status: 409 });
+      if (!response.ok) throw new Error(detail || `Model unload failed with ${response.status}`);
       return NextResponse.json({ ok: true });
     }
     // OpenAI-compatible servers may not implement the optional status/unload endpoints; that is not an error.
