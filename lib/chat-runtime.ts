@@ -23,6 +23,7 @@ import type { ConnectionConfig, ConnectionDriver } from "./types";
 import { agentConversation } from "./agent/store";
 import { BROWSER_ONLY_PROVIDERS } from "./agent/policy";
 import type { ToolGate, ToolProviderSource } from "./tools/types";
+import { createStreamStats, describeStreamFailure, noteChunk, noteRecord } from "./stream-diagnostics";
 import { routedModelLabel, deleteRemoteLmfSession, forgetLmfSession, isLmfSessionGone, LMF_SESSION_HEADER, lmfChargedInput, lmfSessionFrom, lmfSessionTtlMs, saveLmfSession, storedLmfSession } from "./lmf";
 import { connectionEndpoints, routeConnection } from "./connection-routing";
 import { readPersonalSampling, resolveSampling, samplingRequestFields, type SamplingParams } from "./sampling-params";
@@ -442,6 +443,7 @@ async function streamTurn(job: ChatJob, body: Record<string, unknown>, headers: 
     setWaitPhase(job, phase);
   };
   let response: Response;
+  const stats = createStreamStats();
   try {
     const nativeResponse = native ? await nativeChatResponse({ baseUrl: native.baseUrl, authorization: headers.Authorization, model: String(body.model), messages: body.messages as UpstreamMessage[], effort: native.effort, sampling: native.sampling, maxTokens: body.max_tokens as number | undefined, tools: body.tools as Parameters<typeof nativeChatResponse>[0]["tools"], signal, onInferenceStart: startStatusPoll }) : undefined;
     const httpBody = nativeResponse ? body : await materializeImageFiles(body);
@@ -465,6 +467,7 @@ async function streamTurn(job: ChatJob, body: Record<string, unknown>, headers: 
     rememberLmfSession(job, lmfSessionFrom(response.headers));
     if (!response.body) throw new Error("The model server returned no response stream.");
   } catch (error) { stopStatusPoll(); throw error; }
+  stats.headersAt = Date.now();
   const reader = response.body.getReader(); const decoder = new TextDecoder(); let buffer = "";
   const calls = new Map<number, ToolCall>(); let content = ""; let reasoning = ""; let usage: Record<string, number | undefined> = {};
   let visibleStarted: number | undefined; let visibleEnded: number | undefined; let reasoningStarted: number | undefined; let reasoningEnded: number | undefined;
@@ -538,6 +541,7 @@ async function streamTurn(job: ChatJob, body: Record<string, unknown>, headers: 
     if (threshold && used >= threshold) { compact = true; terminated = true; turnController.abort(); }
   };
   const consume = (record: string) => {
+    noteRecord(stats, record);
     const data = record.split(/\r?\n/).filter(line => line.startsWith("data:")).map(line => line.slice(5).trimStart()).join("\n").trim();
     if (!data) return;
     const payload = readSsePayload(data);
@@ -547,6 +551,7 @@ async function streamTurn(job: ChatJob, body: Record<string, unknown>, headers: 
   try {
     while (!terminated) {
       const { done, value } = await withSlowProgress(() => reader.read(), () => setResponsePhase("waiting-server"), SERVER_RESPONSE_TIMEOUT_MS, outputStarted ? undefined : prefillTimerController.signal); if (done) break;
+      noteChunk(stats, value.byteLength);
       buffer += decoder.decode(value, { stream: true }); const records = buffer.split(/\r?\n\r?\n/); buffer = records.pop() || "";
       for (const record of records) { consume(record); if (terminated) break; }
     }
@@ -557,6 +562,12 @@ async function streamTurn(job: ChatJob, body: Record<string, unknown>, headers: 
   } catch (error) {
     if (error instanceof Error && contextOverflowDetails(error) && Boolean(content || reasoning || calls.size))
       Object.assign(error, { neuralPartialOutput: true });
+    // A user stop or a context-threshold cut is expected; anything else is logged with the stream's timing.
+    if (!signal.aborted) console.warn(describeStreamFailure(stats, error, {
+      conversation: job.input.conversationId, model: String(body.model), lmfSession: job.lmf?.sessionId,
+      host: (() => { try { return new URL(String(body._endpoint)).host; } catch { return undefined; } })(),
+      sawPayload, outputStarted,
+    }));
     // A stopped or failed stream still consumed the tokens the server already produced.
     if (chargeModelId && sawPayload) recordTokenUsage(job.userId, chargeModelId, chargedUsage.inputTokens, chargedUsage.outputTokens);
     throw error;
