@@ -96,3 +96,19 @@ test("only administrators can create, change or remove global templates", () => 
   const created = mergeModelPresets({ ...served, reasoningPresets: [] }, { ...served, reasoningPresets: [{ id: "n", name: "New", kind: "custom", global: true }] }, "admin-b", true);
   assert.deepEqual(created.reasoningPresets[0], { id: "n", name: "New", kind: "custom", ownerId: "admin-b", global: true });
 });
+
+test("default templates fill only API-mode models with advertised values and no templates", async () => {
+  const { needsDefaultReasoningTemplates, defaultReasoningTemplates } = await import("./reasoning-capabilities.ts");
+  let n = 0; const id = () => `p${++n}`;
+  const base = model(["on", "xhigh", "off", "low", "medium", "high"]);
+  assert.equal(needsDefaultReasoningTemplates(base), true);
+  assert.deepEqual(defaultReasoningTemplates(base, id, "admin").map(p => [p.name, p.effort, p.global, p.ownerId]), [
+    ["Fast", "off", true, "admin"], ["Low", "low", true, "admin"], ["Medium", "medium", true, "admin"], ["High", "high", true, "admin"], ["Extra", "xhigh", true, "admin"], ["Thinking", "on", true, "admin"],
+  ]);
+  assert.deepEqual(defaultReasoningTemplates(model(["none", "off", "high"]), id).map(p => p.effort), ["off", "high"]);
+  assert.equal(needsDefaultReasoningTemplates({ ...base, reasoningPresets: [{ id: "t", name: "Mine", kind: "custom", effort: "low" }] }), false);
+  assert.equal(needsDefaultReasoningTemplates({ ...base, reasoningSupported: false }), false);
+  assert.equal(needsDefaultReasoningTemplates({ ...base, isAlias: true }), false);
+  assert.equal(needsDefaultReasoningTemplates({ ...base, reasoningForceApi: true }), false);
+  assert.equal(needsDefaultReasoningTemplates(model([])), false);
+});

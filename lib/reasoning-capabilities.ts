@@ -62,3 +62,22 @@ export function inheritReasoning(alias: ModelConfig, base?: ModelConfig): ModelC
 export function offeredPresets(_model: ModelConfig, presets = _model.reasoningPresets) {
   return presets.filter(p => p.kind === "custom");
 }
+
+const DEFAULT_TEMPLATE_ORDER = ["off", "none", "minimal", "low", "medium", "high", "xhigh", "max", "on"];
+const DEFAULT_TEMPLATE_NAMES: Record<string, string> = { off: "Fast", none: "Fast", on: "Thinking", minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "Extra", max: "Max" };
+
+/**
+ * Whether the administrator's "fill templates" action applies: a served model in API mode whose
+ * server advertises its values, with no template written for it yet.
+ */
+export function needsDefaultReasoningTemplates(model: ModelConfig) {
+  return !model.isAlias && model.reasoningSupported && !model.reasoningForceApi && Boolean(model.reasoningEfforts?.some(value => supportedOptions.has(value)))
+    && !model.reasoningPresets.some(preset => preset.kind === "custom");
+}
+
+/** One template per advertised value, named and ordered from fast to deepest; "off" and "none" share one. */
+export function defaultReasoningTemplates(model: ModelConfig, makeId: () => string, ownerId?: string): ReasoningPreset[] {
+  const advertised = new Set(model.reasoningEfforts || []);
+  const values = DEFAULT_TEMPLATE_ORDER.filter(value => advertised.has(value) && !(value === "none" && advertised.has("off")));
+  return values.map(effort => ({ id: makeId(), name: DEFAULT_TEMPLATE_NAMES[effort], kind: "custom", effort, systemPrompt: "", systemPromptMode: "append", ownerId, global: true }));
+}
