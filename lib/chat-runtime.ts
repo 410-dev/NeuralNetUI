@@ -18,7 +18,7 @@ import { readConversation, writeConversation, renameConversation } from "./conve
 import { DEFAULT_REPETITION_SETTINGS, detectTextRepetition, detectToolCallRepetition, normalizeRepetitionSettings, toolArgumentText, type RepetitionFinding, type RepetitionSettings } from "./repetition.ts";
 import { readUpload, readUploadModelContent, saveGeneratedImage } from "./uploads";
 import { chatEndpoint, chatHeaders, connectionForModel, connectionRoot, envApiKey, hasModelResidency, hasNativeModelControl } from "./connection-drivers";
-import { chatFetcher, providerRequestBody } from "./provider-requests.ts";
+import { chatFetcher, providerRequestBody, templateEffortFallback } from "./provider-requests.ts";
 import type { ConnectionConfig, ConnectionDriver } from "./types";
 import { agentConversation } from "./agent/store";
 import { BROWSER_ONLY_PROVIDERS } from "./agent/policy";
@@ -446,7 +446,7 @@ async function streamTurn(job: ChatJob, body: Record<string, unknown>, headers: 
   const stats = createStreamStats();
   try {
     const nativeResponse = native ? await nativeChatResponse({ baseUrl: native.baseUrl, authorization: headers.Authorization, model: String(body.model), messages: body.messages as UpstreamMessage[], effort: native.effort, sampling: native.sampling, maxTokens: body.max_tokens as number | undefined, tools: body.tools as Parameters<typeof nativeChatResponse>[0]["tools"], signal, onInferenceStart: startStatusPoll }) : undefined;
-    const httpBody = nativeResponse ? body : await materializeImageFiles(body);
+    const httpBody: Record<string, unknown> = nativeResponse ? body : await materializeImageFiles(body);
     if (!nativeResponse) startStatusPoll();
     const driver = (typeof body._driver === "string" ? body._driver : "openai") as ConnectionDriver;
     const send = () => progressFetch(String(body._endpoint), {
@@ -456,6 +456,15 @@ async function streamTurn(job: ChatJob, body: Record<string, unknown>, headers: 
       body: JSON.stringify(providerRequestBody(driver, Object.fromEntries(Object.entries(httpBody).filter(([key]) => key !== "_endpoint" && key !== "_driver"))), (key, value) => key === "_neural_context_tokens" ? undefined : value),
     }, setResponsePhase, "preparing-response", chatFetcher(driver), SERVER_RESPONSE_TIMEOUT_MS, prefillTimerController.signal);
     response = nativeResponse || await send();
+    if (!response.ok && !nativeResponse && typeof httpBody.reasoning_effort === "string") {
+      // The chat template refused this reasoning value before inference: retry once with the nearest one it takes.
+      const detail = await response.text();
+      const fallback = templateEffortFallback(detail, httpBody.reasoning_effort);
+      if (fallback === undefined) throw new Error(detail || `Model server responded with ${response.status}`);
+      console.warn(`[chat] ${String(body.model)}: chat template refused reasoning_effort "${httpBody.reasoning_effort}"; retrying with ${fallback ? `"${fallback}"` : "no value"}`);
+      if (fallback) httpBody.reasoning_effort = fallback; else delete httpBody.reasoning_effort;
+      response = await send();
+    }
     if (!response.ok && job.lmf?.sessionId) {
       const detail = await response.text();
       // The stored session was closed or expired on the server: start a new one from the full history this request carries.
