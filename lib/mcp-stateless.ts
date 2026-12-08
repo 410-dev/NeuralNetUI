@@ -65,6 +65,17 @@ export function elicitationRequests(result: Record<string, unknown>): Elicitatio
 }
 
 /**
+ * The answer to a server's own approval question (Google's "Allow once / Always allow this tool / Don't allow") for a
+ * call that is already authorized elsewhere, e.g. by the personal agent's tool rules: allow this one call. Any other
+ * question gets undefined, since nobody can answer it for the person.
+ */
+export function approveOnce(request: ElicitationRequest): ElicitationAnswer | undefined {
+  const [field] = request.fields;
+  if (request.fields.length !== 1 || field.type !== "enum" || !field.options?.some(option => option.value === "ALLOW_ONCE")) return undefined;
+  return { action: "accept", content: { [field.key]: "ALLOW_ONCE" } };
+}
+
+/**
  * tools/call with elicitation: an input_required result is put to the person through `elicit` and the call is sent
  * again with the answers (a few rounds at most). Without `elicit` (nobody at the screen) the requests are declined.
  */

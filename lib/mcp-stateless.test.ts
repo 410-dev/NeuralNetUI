@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { elicitationRequests, parseRpcResponse, statelessToolCall, usesStatelessProtocol } from "./mcp-stateless.ts";
+import { approveOnce, elicitationRequests, parseRpcResponse, statelessToolCall, usesStatelessProtocol } from "./mcp-stateless.ts";
 
 const challenge = { resultType: "input_required", requestState: "state-1", inputRequests: { approval_choice: { method: "elicitation/create", params: { mode: "form", message: "Allow access to 3 threads?",
   requestedSchema: { type: "object", required: ["approval_choice"], properties: { approval_choice: { type: "string", title: "Allow this app to use search_threads?", enum: ["ALLOW_ONCE", "ALLOW_TOOL_ALWAYS", "DENY_ONCE"], enumNames: ["Allow once", "Always allow this tool", "Don't allow"] } } } } } } };
@@ -54,4 +54,10 @@ test("without anyone to ask, the request is declined", async () => {
   const result = await statelessToolCall("https://gmailmcp.googleapis.com/mcp/v1", async () => "t", "get_thread", {}, { fetch: fakeFetch });
   assert.equal(result.isError, true);
   assert.deepEqual(bodies[1].inputResponses, { approval_choice: { action: "decline" } });
+});
+
+test("an already authorized call answers the server's approval question with allow once, and nothing else", () => {
+  const [request] = elicitationRequests(challenge);
+  assert.deepEqual(approveOnce(request), { action: "accept", content: { approval_choice: "ALLOW_ONCE" } });
+  assert.equal(approveOnce({ key: "k", message: "Your name?", fields: [{ key: "name", type: "string", required: true }] }), undefined);
 });

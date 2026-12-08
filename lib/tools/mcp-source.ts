@@ -3,7 +3,7 @@ import { executeMcpTool, listMcpConnections, mcpConnectionBindings, mcpEntitleme
 import { mcpToolAlias } from "../mcp-utils";
 import { vmDefaultPolicy } from "../vm";
 import { maskSecureInput, runSecureInputTool, SECURE_INPUT_SPECS } from "../secure-input";
-import type { ElicitationAnswer, ElicitationRequest } from "../mcp-stateless";
+import { approveOnce, type ElicitationAnswer, type ElicitationRequest } from "../mcp-stateless";
 import { DETAILS_TOOL, matchesToolName, summarize, toolsWithDetails, trimDescription, trimSchema, VM_CORE_TOOLS } from "../mcp-tool-definitions";
 import type { McpConnection, McpToolPolicy } from "../types";
 import { requestApproval, type ApprovalPolicy } from "./approval";
@@ -138,9 +138,11 @@ function connectionProvider(connection: McpConnection, order: number): ToolProvi
           : update.message || (ko ? `진행 중 ${amount}` : `Working ${amount}`);
         ctx.updateEvent({ result: { inProgress: true, stage: update.stage, message: text.trim(), ...(update.total ? { progress: update.progress, total: update.total } : {}) } });
       };
-      // A server asking the person to approve access (form elicitation) gets a card in the chat; the personal agent
-      // has nobody at the screen, so its requests are declined.
-      const elicit = ctx.agent ? undefined : async (request: ElicitationRequest): Promise<ElicitationAnswer> => {
+      // A server asking the person to approve access (form elicitation) gets a card in the chat. The personal agent's
+      // automatic runs have nobody at the screen; a call reaches this point only after the agent's tool rules (or the
+      // person, through the agent's own approval card) allowed it, so the server's approval question is answered
+      // "allow once" and anything else is declined.
+      const elicit = ctx.agent?.autonomous ? async (request: ElicitationRequest): Promise<ElicitationAnswer> => approveOnce(request) ?? { action: "decline" } : async (request: ElicitationRequest): Promise<ElicitationAnswer> => {
         ctx.updateEvent({ arguments: { ...args, _mcpElicitation: { connectionName: binding.connectionName, toolName: binding.toolName, ...request } } });
         const answer = await ctx.waitForUser() as ElicitationAnswer | undefined;
         ctx.updateEvent({ arguments: args });
