@@ -162,3 +162,4 @@
 - Release 2.1.6 uses Lightbulb for all reasoning icons; reasoning folds are unindented without a left rule and use right/down chevrons. A per-conversation in-memory eye toggle on the active chat hides technical activity via CSS, retaining mounted disclosure state and user question/answer bubbles. New streaming and lazily loaded records inherit the thread visibility. Reload resets visibility.
 - Composer tool order ends with current time, location, optional browser, and multiple choice.
 - Version 2.1.6 unsigned MSI built and metadata verified: `installer/output/NeuralNetUI-2.1.6-x64.msi`; validation and SHA-256 in `docs/audits/2026-09-09-release-2.1.6.md`.
+- On touch screens, holding an assistant reply selects its text natively (no long-press action sheet); its footer buttons carry regenerate/copy/edit. User messages and history rows keep the long-press sheet.
