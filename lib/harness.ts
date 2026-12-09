@@ -13,6 +13,7 @@ export const DEFAULT_HARNESS_SETTINGS: HarnessSettings = {
   repetitionDetection: DEFAULT_REPETITION_SETTINGS,
   browserRender: true, browserStealth: true, browserIdleMinutes: 10, browserMaxSessions: 8,
   youtubeMaxChars: 60000, youtubePreferredLanguages: ["ko", "en"], youtubeMaxDownloadMb: 8192,
+  roleTurnsEnabled: false,
 };
 
 // Conservative approximation for multilingual text; upstream usage remains authoritative.

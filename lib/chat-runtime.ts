@@ -1,4 +1,5 @@
 import { progressEvent } from "./inference-progress";
+import { readRoleTurns, wrapUserTurn, type RoleTurns } from "./role-turns";
 import { nativeChatResponse, observeLmStudioPrefill } from "./lm-studio-progress";
 import { CONTINUE_AFTER_DROP_PROMPT, contextOverflowDetails, DEFAULT_HARNESS_SETTINGS, estimateTokens, measuredContextInput, projectedInputTokens, rollingMessages, contextThresholdReached, usesCompactionThreshold, VISUAL_TOOL_CONTENT_PREFIX } from "./harness";
 import { contextUsage } from "./context-usage";
@@ -391,13 +392,15 @@ function finishSubscribers(job: ChatJob) {
   job.subscribers.clear();
 }
 
-async function upstreamMessages(input: StartChatJobInput, userId: string, systemPrompt: string, settings: ToolSettings, model: ModelConfig): Promise<UpstreamMessage[]> {
+async function upstreamMessages(input: StartChatJobInput, userId: string, systemPrompt: string, settings: ToolSettings, model: ModelConfig, roleTurns?: RoleTurns): Promise<UpstreamMessage[]> {
   const converted = await Promise.all(input.messages.filter((message) => message.content || message.attachments?.length || message.toolEvents?.length).map(async (message) => {
     const attachments = message.role === "user" ? message.attachments || [] : [];
     const attachmentContent = attachments.length ? (await Promise.all(attachments.map(({ id }) => readUploadModelContent(id, userId, settings, model)))).flat() : [];
     if (model.imageInput === false && attachmentContent.some(part => part.type === "image_file" || part.type === "image_url")) throw new Error("The selected model does not accept image input.");
     // The agent chat's time line goes in front of what was written (also after a context-view edit of the text).
-    const text = message.contextPrefix ? `${message.contextPrefix}\n${message.content}` : message.content;
+    const written = message.contextPrefix ? `${message.contextPrefix}\n${message.content}` : message.content;
+    // Role turn markers go around the whole user text, also when the message is only attachments.
+    const text = roleTurns?.enabled && message.role === "user" ? wrapUserTurn(written, roleTurns) : written;
     const content = attachments.length ? [...(text ? [{ type: "text", text }] : []), ...attachmentContent] : text;
     return restoreToolHistory({ role: message.role, content, toolEvents: message.toolEvents, ...(input.sendReasoning && message.role === "assistant" && message.reasoning_content ? { reasoning_content: message.reasoning_content } : {}) });
   }));
@@ -702,7 +705,10 @@ async function run(job: ChatJob) {
     try { contextState = loadContextState(job.input.branchId); } catch (error) { console.warn("Context state could not be read:", error); }
     const appliedContext = applyContextState(job.input.messages.map(message => ({ ...message, reasoning: message.reasoning_content })), contextState);
     const contextInput = { ...job.input, messages: appliedContext.entries.map(({ message: { reasoning, ...message } }) => ({ ...message, ...(reasoning ? { reasoning_content: reasoning } : { reasoning_content: undefined }) })) };
-    let messages: UpstreamMessage[] = await upstreamMessages(contextInput, job.userId, systemPrompt, config.toolSettings, model);
+    // Role turn markers (experimental): the chat's own switch for this model, only while the workspace allows them and
+    // the account may personalize this model's prompts. The agent keeps its own message format.
+    const roleTurns = !job.agent && allowed && config.harnessSettings?.roleTurnsEnabled === true ? readRoleTurns(readSystemPromptOverrides(job.input.systemPromptOverrides), selected.id) : undefined;
+    let messages: UpstreamMessage[] = await upstreamMessages(contextInput, job.userId, systemPrompt, config.toolSettings, model, roleTurns);
     if (appliedContext.summary) {
       const systems = messages.findLastIndex(message => message.role === "system") + 1;
       messages = [...messages.slice(0, systems), { role: "system", content: `${HISTORICAL_SUMMARY_PREFIX}${appliedContext.summary}` }, ...messages.slice(systems)];

@@ -353,6 +353,11 @@ export interface HarnessSettings {
   youtubeMaxChars: number;
   youtubePreferredLanguages: string[];
   youtubeMaxDownloadMb: number;
+  /**
+   * Experimental: lets each chat wrap user messages in role turn markers (see lib/role-turns.ts). While this is off
+   * the reasoning menu hides the switch and the server ignores markers a chat saved earlier.
+   */
+  roleTurnsEnabled: boolean;
 }
 
 /** Opt-in features an administrator must switch on before anyone can use them. */

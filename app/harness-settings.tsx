@@ -1,6 +1,6 @@
 "use client";
 import { useState } from "react";
-import { Pencil, Check, Layers, Type, RotateCw, Minimize2, Eraser, Clock, Zap, HardDrive, Repeat2 } from "lucide-react";
+import { Pencil, Check, Layers, Type, RotateCw, Minimize2, Eraser, Clock, Zap, HardDrive, Repeat2, FlaskConical } from "lucide-react";
 import type { HarnessSettings, PublicConfig } from "@/lib/types";
 import { DEFAULT_HARNESS_SETTINGS } from "@/lib/harness";
 import { normalizeRepetitionSettings, REPETITION_KINDS, REPETITION_LIMITS, type RepetitionKind } from "@/lib/repetition";
@@ -144,6 +144,13 @@ export function HarnessSettingsPanel({draft,setDraft}: {draft:PublicConfig;setDr
       </div>}
     </section>
     <RepetitionSettingsSection ko={ko} value={h.repetitionDetection} onChange={repetitionDetection=>patch({repetitionDetection})}/>
+    <section className="settings-section wide">
+      <SectionTitle icon={<FlaskConical size={19}/>} title={ko?"실험적 기능":"Experimental"} description={ko?"실험적 기능입니다.":"Experimental features."}/>
+      <div className="general-setting-card general-toggle-card">
+        <div><strong>{ko?"역할 턴 구분 기능 활성화":"Enable role turn markers"}</strong><small>{ko?"실험적 기능":"Experimental feature"}</small></div>
+        <button type="button" role="switch" aria-label={ko?"역할 턴 구분 기능 활성화":"Enable role turn markers"} aria-checked={h.roleTurnsEnabled===true} className={`toggle ${h.roleTurnsEnabled?"on":""}`} onClick={()=>patch({roleTurnsEnabled:!h.roleTurnsEnabled})}><i/></button>
+      </div>
+    </section>
     {prompt&&<TextDialog title={prompt==="compactPrompt"?(ko?"압축 프롬프트":"Compacting prompt"):prompt==="resumePrompt"?(ko?"재개 프롬프트":"Resume prompt"):(ko?"제목 생성 프롬프트":"Title prompt")} help={prompt==="compactPrompt"?(ko?"{CHAT_CONTENT}는 압축할 대화 내용으로 치환됩니다. 없으면 '압축 프롬프트 위치' 설정에 따라 대화 내용의 뒤(기본값) 또는 앞에 프롬프트가 들어갑니다.":"{CHAT_CONTENT} is replaced with the conversation being compacted. Without it, the prompt goes after (default) or before the conversation, as set in Compacting prompt position."):prompt==="resumePrompt"?(ko?"출력을 재개할 때 사용합니다. %COMPRESSED%는 압축된 맥락으로, %USER_PROMPT%는 원래 사용자 메시지로 치환됩니다.":"Used when resuming an interrupted response. %COMPRESSED% is replaced with the compacted context and %USER_PROMPT% with the original user message."):undefined} value={h[prompt]} multiline ko={ko} onClose={()=>setPrompt(null)} onSave={text=>{patch({[prompt]:text});setPrompt(null);}}/>}
   </div>;
 }

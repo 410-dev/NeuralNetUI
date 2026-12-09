@@ -72,6 +72,7 @@ const harnessSettingsValuesSchema = z.object({
   youtubeMaxChars: z.number().int().min(2000).max(500000).default(DEFAULT_HARNESS_SETTINGS.youtubeMaxChars),
   youtubePreferredLanguages: z.array(z.string().trim().min(1).max(20)).max(20).default(DEFAULT_HARNESS_SETTINGS.youtubePreferredLanguages),
   youtubeMaxDownloadMb: z.number().int().min(1).max(1024 * 1024).default(DEFAULT_HARNESS_SETTINGS.youtubeMaxDownloadMb),
+  roleTurnsEnabled: z.boolean().default(DEFAULT_HARNESS_SETTINGS.roleTurnsEnabled),
 });
 const harnessSettingsSchema = z.preprocess((value) => {
   if (value === undefined || value === null) return DEFAULT_HARNESS_SETTINGS;

@@ -680,6 +680,12 @@ button.usage-lmf-name:hover { color:#fff; }
 .preset-popover > .system-prompt-action::before { content: ""; position: absolute; left: 0; right: 0; top: -7px; height: 1px; background: var(--border); pointer-events: none; }
 /* "Use as default" is a centred pill, not a preset entry. */
 .preset-popover > .default-choice-action { display: flex; align-items: center; justify-content: center; text-align: center; }
+/* Role turn markers (experimental): a switch row under "Edit system prompt". */
+.preset-popover > .role-turns-action { grid-template-columns: 18px minmax(0,1fr) auto; align-items: center; padding: 9px 8px; border-radius: var(--radius-sm); }
+.role-turns-action > svg { color: var(--muted); }
+.role-turns-action strong { display: block; font-size: 11.5px; font-weight: 550; }
+.role-turns-action small { font-size: 9.5px; }
+.role-turns-action > .toggle { display: block; transform: scale(.85); transform-origin: right center; }
 .system-prompt-action > svg:first-child { color: var(--muted); }
 .system-prompt-action > svg:last-child { color: var(--dim); }
 .system-prompt-action strong { display: block; font-size: 11.5px; font-weight: 550; }
@@ -695,6 +701,16 @@ button.usage-lmf-name:hover { color:#fff; }
 .system-prompt-status .subtle-action { height: 30px; padding: 0 12px; }
 .system-prompt-dialog textarea { min-height: 300px; font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: 12.5px; }
 .system-prompt-error { margin: 0; color: #ff8a8a; font-size: 11.5px; }
+/* The marker strip shown in the system prompt dialog while role turn markers are on for this model. */
+.role-turns-strip { display: grid; gap: 8px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: rgba(255,255,255,.025); }
+.role-turns-strip > header { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.role-turns-strip > header strong { display: flex; align-items: center; gap: 7px; font-size: 12px; font-weight: 550; }
+.role-turns-strip > header .subtle-action { height: 28px; padding: 0 10px; }
+.role-turns-fields { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.role-turns-fields label { display: grid; gap: 5px; min-width: 0; color: var(--muted); font-size: 10.5px; }
+.system-prompt-dialog .role-turns-fields textarea { flex: none; min-height: 0; height: auto; resize: vertical; font-size: 12px; }
+.role-turns-preview { margin: 0; color: var(--dim); font-size: 10.5px; white-space: pre-wrap; font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace); }
+@media (max-width: 560px) { .role-turns-fields { grid-template-columns: 1fr; } }
 @media (max-width: 560px) {
   .harness-modal-layer.system-prompt-layer { padding: 0; place-items: stretch; }
   .harness-dialog.system-prompt-dialog { width: 100%; max-height: none; height: 100dvh; border-radius: 0; border: 0; padding: 16px 16px calc(16px + env(safe-area-inset-bottom)); }

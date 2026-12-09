@@ -1,7 +1,8 @@
 "use client";
 import { useState } from "react";
 import { createPortal } from "react-dom";
-import { LoaderCircle, RotateCcw, X } from "lucide-react";
+import { LoaderCircle, MessagesSquare, RotateCcw, X } from "lucide-react";
+import { DEFAULT_ROLE_TURNS, MAX_ROLE_TURN_MARKER_LENGTH, wrapUserTurn, type RoleTurns } from "@/lib/role-turns";
 import { SelectMenu } from "@/app/select-menu";
 import { useModalTransition } from "@/lib/use-modal-focus";
 import { composeSystemPrompt, DEFAULT_PRESET_KEY, MAX_SYSTEM_PROMPT_OVERRIDE_LENGTH, systemPromptOverride, type SystemPromptOverrides } from "@/lib/system-prompt";
@@ -11,11 +12,15 @@ import type { ModelConfig } from "@/lib/types";
  * Shows the whole system prompt a model sends with each reasoning preset and lets the person rewrite it for the
  * current chat only. The default it starts from is the account's own prompt for the model (or the server default)
  * with the preset applied. Edits to several presets are kept until Save; a prompt put back to that default is removed.
+ * While this chat's role turn markers are on for the model, a strip above the prompt edits the marker text.
  */
-export function SystemPromptDialog({ ko, model, personalPrompt, initialPresetId, overrides, onSave, onClose }: {
-  ko: boolean; model: ModelConfig; personalPrompt?: string; initialPresetId?: string; overrides: SystemPromptOverrides;
-  onSave: (changes: Array<{ presetId?: string; prompt: string | null }>) => Promise<void>; onClose: () => void;
+export function SystemPromptDialog({ ko, model, personalPrompt, initialPresetId, overrides, roleTurns, onSave, onClose }: {
+  ko: boolean; model: ModelConfig; personalPrompt?: string; initialPresetId?: string; overrides: SystemPromptOverrides; roleTurns?: RoleTurns;
+  onSave: (changes: Array<{ presetId?: string; prompt: string | null }>, roleTurns?: RoleTurns) => Promise<void>; onClose: () => void;
 }) {
+  const [markers, setMarkers] = useState(roleTurns);
+  const markersChanged = Boolean(roleTurns && markers && (markers.before !== roleTurns.before || markers.after !== roleTurns.after));
+  const markersDefault = Boolean(markers && markers.before === DEFAULT_ROLE_TURNS.before && markers.after === DEFAULT_ROLE_TURNS.after);
   const presets = model.reasoningPresets;
   const [presetId, setPresetId] = useState(presets.some(preset => preset.id === initialPresetId) ? initialPresetId : presets[0]?.id);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
@@ -34,9 +39,9 @@ export function SystemPromptDialog({ ko, model, personalPrompt, initialPresetId,
   });
   const title = ko ? "시스템 프롬프트 편집" : "Edit system prompt";
   async function save() {
-    if (!changes.length) { close(); return; }
+    if (!changes.length && !markersChanged) { close(); return; }
     setSaving(true); setError("");
-    try { await onSave(changes); close(); }
+    try { await onSave(changes, markersChanged ? markers : undefined); close(); }
     catch (caught) { setError(caught instanceof Error ? caught.message : ko ? "저장하지 못했습니다." : "Unable to save."); }
     finally { setSaving(false); }
   }
@@ -54,11 +59,20 @@ export function SystemPromptDialog({ ko, model, personalPrompt, initialPresetId,
         : "The model's whole system prompt with the selected reasoning preset applied. Edits apply to this chat only and carry over to a new chat opened from it. After a page reload, new chats start from the value in Settings > Models."}</p>
       <div className="system-prompt-status"><b className={customized ? "customized" : ""}>{customized ? (ko ? "이 채팅 전용" : "This chat") : (ko ? "기본값" : "Default")}</b>
         <button type="button" className="subtle-action" disabled={!customized} onClick={() => setDrafts(current => ({ ...current, [key]: composed }))}><RotateCcw size={14} />{ko ? "기본값으로 되돌리기" : "Restore default"}</button></div>
+      {markers?.enabled && <div className="role-turns-strip">
+        <header><strong><MessagesSquare size={14} />{ko ? "역할 턴 구분 문자열" : "Role turn markers"}</strong>
+          <button type="button" className="subtle-action" disabled={markersDefault} onClick={() => setMarkers({ ...markers, before: DEFAULT_ROLE_TURNS.before, after: DEFAULT_ROLE_TURNS.after })}><RotateCcw size={13} />{ko ? "기본값" : "Default"}</button></header>
+        <div className="role-turns-fields">
+          <label>{ko ? "사용자 메시지 앞" : "Before the user's message"}<textarea rows={2} maxLength={MAX_ROLE_TURN_MARKER_LENGTH} value={markers.before} onChange={event => setMarkers({ ...markers, before: event.target.value })} /></label>
+          <label>{ko ? "사용자 메시지 뒤" : "After the user's message"}<textarea rows={2} maxLength={MAX_ROLE_TURN_MARKER_LENGTH} value={markers.after} onChange={event => setMarkers({ ...markers, after: event.target.value })} /></label>
+        </div>
+        <pre className="role-turns-preview">{wrapUserTurn(ko ? "{사용자 메시지}" : "{user message}", markers)}</pre>
+      </div>}
       <textarea data-autofocus aria-label={title} rows={16} maxLength={MAX_SYSTEM_PROMPT_OVERRIDE_LENGTH} value={text} placeholder={ko ? "시스템 프롬프트가 없습니다." : "No system prompt."} onChange={(event) => setDrafts(current => ({ ...current, [key]: event.target.value }))} />
       {error && <p className="system-prompt-error" role="alert">{error}</p>}
       <footer className="text-dialog-actions">
         <button type="button" className="secondary-button" onClick={() => close()}>{ko ? "취소" : "Cancel"}</button>
-        <button className="save-button" disabled={saving || !changes.length}>{saving && <LoaderCircle className="spin" size={14} />}{ko ? "저장" : "Save"}</button>
+        <button className="save-button" disabled={saving || (!changes.length && !markersChanged)}>{saving && <LoaderCircle className="spin" size={14} />}{ko ? "저장" : "Save"}</button>
       </footer>
     </form>
   </div>, document.body);
