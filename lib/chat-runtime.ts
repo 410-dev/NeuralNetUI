@@ -195,9 +195,9 @@ export function cancelChatTool(job: ChatJob, toolCallId: string, reason = "cance
 
 function agentToolState(state: ToolState, autonomous: boolean, mode: "main" | "sub" = "main"): ToolState {
   const off = Object.fromEntries([...BROWSER_ONLY_PROVIDERS].filter(id => autonomous || id === "code-runner").map(id => [id, { ...state.providers[id], enabled: false }]));
-  // Skills are opt-in for the agent (unlike the chat, where A2UI Express is on by default): only A2UI Express can be
-  // switched on in the agent settings, and only its main chat draws UI, since nobody sees a subagent's transcript.
-  const skills = Object.fromEntries(BUILTIN_TOOL_PROVIDERS.filter(isSkillProvider).map(({ id }) => [id, { ...state.providers[id], enabled: mode === "main" && id === AGENT_UI_SKILL && state.providers[id]?.enabled === true }]));
+  // Of the skills, the agent gets only A2UI Express (recommended, so on unless switched off in the agent settings), and
+  // only in its main chat, since nobody sees a subagent's transcript.
+  const skills = Object.fromEntries(BUILTIN_TOOL_PROVIDERS.filter(isSkillProvider).map(({ id }) => [id, { ...state.providers[id], enabled: mode === "main" && id === AGENT_UI_SKILL && state.providers[id]?.enabled !== false }]));
   return { version: 2, providers: { ...state.providers, ...off, ...skills } };
 }
 

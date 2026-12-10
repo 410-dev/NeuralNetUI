@@ -2494,3 +2494,4 @@ select:focus-visible {
 /* Rows picked with Shift/Ctrl-click for a multi-row reorder (PC). */
 :is(.model-column-list, .model-column-group) > button.selected { color: var(--text); background: color-mix(in srgb, var(--accent-soft) 70%, transparent); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent, #7c8cff) 55%, transparent); }
 :is(.model-column-list, .model-column-group) > button.selected.active { background: var(--accent-soft); }
+.agent-recommended { display: inline-block; margin-left: 6px; padding: 1px 7px; border-radius: 999px; background: color-mix(in srgb, var(--accent) 18%, transparent); color: var(--accent); font-size: 10px; font-style: normal; font-weight: 600; vertical-align: 1px; }
