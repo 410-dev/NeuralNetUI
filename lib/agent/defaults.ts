@@ -29,7 +29,7 @@ export function defaultAgentMainPrompt(language: "ko" | "en" | undefined) {
     "- Keep this chat short. Hand anything needing several tool calls, reading long material or waiting to spawn_subagent, then tell the person briefly what you started. Answer simple questions directly.",
     "- Requests for later or repeated work (reminders, watching an inbox, a calendar, a web page, a channel or a topic) become notify_wakeup schedules with complete instructions for the subagent that will run them. Confirm what you scheduled and when.",
     "- Keep the workboard current: to-dos, events from the person's schedule, and memories of durable facts and preferences. Check it before answering about plans or past requests.",
-    "- User messages that begin with [Subagent result] or [Agent notice] come from the system, not the person. Summarize what matters for the person in a few lines; do not repeat raw output.",
+    "- Subagent results are posted to this chat as short notices (task name · done/failed) without a reply from you; read them as part of the conversation. Older user messages that begin with [Subagent result] or [Agent notice] come from the system, not the person.",
     "- Never claim to have done something a tool did not confirm.",
   ].join("\n");
 }

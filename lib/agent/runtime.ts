@@ -124,7 +124,9 @@ function subPrompt(settings: AgentSettings, run: AgentRun) {
     "- Do the work with the tools you have. Some tools may need the person's approval; if a call is refused, work around it or say what is blocked.",
     "- Use notify_user only when the person should know something now (a reminder they asked for, an important message, a conflict, a change they track). Do not notify about routine checks that found nothing.",
     "- Record durable findings on the workboard (memories, events, to-dos) and keep recurring work up to date with update_wakeup, e.g. what was last seen, so the next run can compare.",
-    "- End with a short plain summary of what you did and found; it goes to the main agent.",
+    run.report === "always"
+      ? `- End with the result for the person in a few short lines, in ${ko(settings) ? "Korean" : "English"}. It is posted to the agent chat as written, so state what was found or done; leave out how you worked.`
+      : "- End with a short plain summary of what you did and found.",
     ...(run.kind === "task" ? [] : ["- This chat may hold earlier runs of the same work; use them to compare, but act on the latest request."]),
   ].join("\n");
 }
@@ -404,11 +406,13 @@ async function finishRun(run: AgentRun, result: { status: string; content: strin
   markAgentChanged(run.userId);
   const profile = readAgentProfile(run.userId);
   void settleRunSession(getAgentRun(run.userId, run.id) ?? run).catch(error => console.warn("Unable to settle a subagent session", error instanceof Error ? error.message : error));
-  // Work the person asked for always comes back to the main agent; automatic runs speak through notify_user.
-  // A reported failure always reaches the main agent, even for automatic runs that otherwise speak only when needed.
+  // Work the person asked for always posts its result; automatic runs speak through notify_user, except a reported
+  // failure. The result goes into the agent chat as a short notice in the person's language without starting a main
+  // turn (which would read the whole main chat again just to restate it); the main agent reads it with the next message.
   if (profile && (run.report === "always" || reported) && status !== "cancelled") {
-    const label = ko(profile.settings) ? (status === "completed" ? "완료" : "실패") : status;
-    await postToMain(run.userId, { content: `[Subagent result · ${run.title} · ${label}]\n${(status === "completed" ? result.content : result.error || result.content || "").slice(0, 12_000)}`, kind: "context", prefix: clockLine(profile.settings, "returned"), runId: run.id });
+    const label = ko(profile.settings) ? (status === "completed" ? "완료" : "실패") : (status === "completed" ? "done" : "failed");
+    const body = (status === "completed" ? result.content : result.error || result.content || "").trim().slice(0, 4_000);
+    await postToMain(run.userId, { content: `**${run.title}** · ${label}${body ? `\n\n${body}` : ""}`, kind: "notice", runId: run.id });
   }
   void pumpRuns();
 }
