@@ -22,7 +22,7 @@ import { chatEndpoint, chatHeaders, connectionForModel, connectionRoot, envApiKe
 import { chatFetcher, providerRequestBody, templateEffortFallback } from "./provider-requests.ts";
 import type { ConnectionConfig, ConnectionDriver } from "./types";
 import { agentConversation } from "./agent/store";
-import { BROWSER_ONLY_PROVIDERS } from "./agent/policy";
+import { AGENT_UI_SKILL, BROWSER_ONLY_PROVIDERS } from "./agent/policy";
 import type { ToolGate, ToolProviderSource } from "./tools/types";
 import { createStreamStats, describeStreamFailure, noteChunk, noteRecord } from "./stream-diagnostics";
 import { routedModelLabel, deleteRemoteLmfSession, forgetLmfSession, isLmfSessionGone, LMF_SESSION_HEADER, lmfChargedInput, lmfSessionFrom, lmfSessionTtlMs, saveLmfSession, storedLmfSession } from "./lmf";
@@ -33,7 +33,7 @@ import { modelResidency } from "./residency-runtime";
 import { progressFetch, SERVER_RESPONSE_TIMEOUT_MS, withSlowProgress } from "./chat-progress";
 import { resolveTools, toolSources } from "./tools";
 import { managedToolsInstalled } from "./managed-tools";
-import { streamingPhaseFor } from "./tools/catalog";
+import { BUILTIN_TOOL_PROVIDERS, isSkillProvider, streamingPhaseFor } from "./tools/catalog";
 import { requestToolState, type ToolState } from "./tools/state";
 import type { ToolExecution, ToolRequestContext } from "./tools/types";
 import type { ChatWaitPhase, Conversation, MessageStep, ModelConfig, StoredMessage, ToolEvent, ToolSettings, UserRole } from "./types";
@@ -193,9 +193,12 @@ export function cancelChatTool(job: ChatJob, toolCallId: string, reason = "cance
   return true;
 }
 
-function agentToolState(state: ToolState, autonomous: boolean): ToolState {
+function agentToolState(state: ToolState, autonomous: boolean, mode: "main" | "sub" = "main"): ToolState {
   const off = Object.fromEntries([...BROWSER_ONLY_PROVIDERS].filter(id => autonomous || id === "code-runner").map(id => [id, { ...state.providers[id], enabled: false }]));
-  return { version: 2, providers: { ...state.providers, ...off } };
+  // Skills are opt-in for the agent (unlike the chat, where A2UI Express is on by default): only A2UI Express can be
+  // switched on in the agent settings, and only its main chat draws UI, since nobody sees a subagent's transcript.
+  const skills = Object.fromEntries(BUILTIN_TOOL_PROVIDERS.filter(isSkillProvider).map(({ id }) => [id, { ...state.providers[id], enabled: mode === "main" && id === AGENT_UI_SKILL && state.providers[id]?.enabled === true }]));
+  return { version: 2, providers: { ...state.providers, ...off, ...skills } };
 }
 
 /** Keeps the session id LMFuseFramework named for this chat, for the next turn and the next request. */
@@ -726,7 +729,7 @@ async function run(job: ChatJob) {
       ...(job.agent ? { gate: job.agent.gate, agent: { userId: job.userId, mode: job.agent.mode, runId: job.agent.runId, autonomous: job.agent.autonomous } } : {}),
     };
     // Every provider the request switched on and the server allows, fixed for the whole reply.
-    const resolvedTools = await resolveTools(toolRequest, job.agent ? agentToolState(job.agent.toolState ?? requestToolState(job.input.tools), job.agent.autonomous) : requestToolState(job.input.tools), job.agent ? [...toolSources(), ...job.agent.sources] : toolSources());
+    const resolvedTools = await resolveTools(toolRequest, job.agent ? agentToolState(job.agent.toolState ?? requestToolState(job.input.tools), job.agent.autonomous, job.agent.mode) : requestToolState(job.input.tools), job.agent ? [...toolSources(), ...job.agent.sources] : toolSources());
     for (const dropped of resolvedTools.rejected) console.warn(`Tool ${dropped.name} from ${dropped.provider} was not offered: ${dropped.reason}.`);
     // Enabled skills teach the model how to use their functions: their instructions follow the system prompt.
     const skillPrompt = resolvedTools.instructions.join("\n\n");

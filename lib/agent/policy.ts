@@ -8,6 +8,8 @@ export type AgentToolRules = Record<string, AgentToolRule>;
 
 /** Providers that need the person's browser (code runs there; questions and location are answered there). */
 export const BROWSER_ONLY_PROVIDERS = new Set(["code-runner", "location", "multiple-choice"]);
+/** The one skill the agent settings can switch on: generated UI in the agent's main chat. */
+export const AGENT_UI_SKILL = "a2ui-express";
 /** The agent's own tools are always allowed. */
 export const AGENT_PROVIDER_ID = "agent";
 

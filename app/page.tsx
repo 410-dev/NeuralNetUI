@@ -1078,7 +1078,7 @@ export default function Home() {
   const a2uiConversation = useMemo(() => ({
     surfaces: a2uiSurfaces(messages.flatMap(message => message.toolEvents || [])),
     conversationId: conversation?.id || "draft", ko: locale === "ko",
-    disabled: isGenerating || agentOpen,
+    disabled: isGenerating,
     onAction: (action: A2uiAction) => a2uiActionRef.current?.(action),
   }), [messages, conversation?.id, locale, isGenerating, agentOpen]);
   const [greeting, setGreeting] = useState("");
@@ -1283,15 +1283,17 @@ export default function Home() {
   agentSyncRef.current = () => { void syncAgent(); };
 
   /** The person's message to the agent: sent to the agent, which answers now or right after its current reply. */
-  async function sendAgentMessage(text: string, attachments: StoredAttachment[], requestModel: ModelConfig, presetId?: string) {
-    const userMessage: StoredMessage = { id: uid("user"), role: "user", content: text, attachments, createdAt: now() };
-    setDraft(""); setDraftAttachments([]); setMessages(current => [...current, userMessage]);
+  async function sendAgentMessage(text: string, attachments: StoredAttachment[], requestModel: ModelConfig, presetId?: string, contextPrefix?: string) {
+    // A generated-UI button press (contextPrefix) leaves what the person is typing alone.
+    const userMessage: StoredMessage = { id: uid("user"), role: "user", content: text, attachments, createdAt: now(), ...(contextPrefix ? { contextPrefix } : {}) };
+    if (!contextPrefix) { setDraft(""); setDraftAttachments([]); }
+    setMessages(current => [...current, userMessage]);
     autoFollowThreadRef.current = true; setThreadAutoFollow(true);
     try {
-      const response = await fetch("/api/agent/messages", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ content: text, attachments: attachments.map(({ id }) => ({ id })), modelId: requestModel.id, aliasBaseModelId: requestModel.isAlias ? selectedAliasBase?.id : undefined, reasoningPresetId: presetId, clientContext: { timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, locale: navigator.language, language: config.preferences.language } }) });
+      const response = await fetch("/api/agent/messages", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ content: text, ...(contextPrefix ? { contextPrefix } : {}), attachments: attachments.map(({ id }) => ({ id })), modelId: requestModel.id, aliasBaseModelId: requestModel.isAlias ? selectedAliasBase?.id : undefined, reasoningPresetId: presetId, clientContext: { timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, locale: navigator.language, language: config.preferences.language } }) });
       const body = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(body.error || `요청에 실패했습니다 (${response.status})`);
-    } catch (caught) { setError(caught instanceof Error ? caught.message : String(caught)); setMessages(current => current.filter(message => message.id !== userMessage.id)); setDraft(text); return; }
+    } catch (caught) { setError(caught instanceof Error ? caught.message : String(caught)); setMessages(current => current.filter(message => message.id !== userMessage.id)); if (!contextPrefix) setDraft(text); return; }
     agentRevisionRef.current = undefined; await syncAgent();
   }
 
@@ -1662,7 +1664,7 @@ export default function Home() {
       if (isGenerating && (!hasMessage || pendingChoice)) { await fetch("/api/agent/stop", { method: "POST" }).catch(() => undefined); return; }
       if (!hasMessage || uploadingImages) return;
       if (!requestModel) { setError(c.noModel); return; }
-      await sendAgentMessage(text, sendAttachments, requestModel, requestPreset?.id); return;
+      await sendAgentMessage(text, sendAttachments, requestModel, requestPreset?.id, override?.contextPrefix); return;
     }
     if (isGenerating) {
       if (!hasMessage || pendingChoice) {

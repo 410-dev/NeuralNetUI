@@ -256,14 +256,14 @@ export function agentRequestShape(userId: string) {
 }
 
 /** The person's message from the agent screen; it is answered as soon as the agent is free. */
-export async function sendAgentMessage(userId: string, input: { content: string; attachments?: StoredMessage["attachments"]; settings?: Partial<AgentSettings> }) {
+export async function sendAgentMessage(userId: string, input: { content: string; contextPrefix?: string; attachments?: StoredMessage["attachments"]; settings?: Partial<AgentSettings> }) {
   const access = planAgentAccess(userId);
   if (!access.enabled) throw Object.assign(new Error("The agent is not available on this plan."), { status: 403 });
   const profile = await ensureAgent(userId, input.settings?.language);
   if (input.settings) updateAgentSettings(userId, input.settings);
   const busy = mainBusy(profile);
   // The model reads when the person wrote; the chat shows only what they typed.
-  await postToMain(userId, { content: input.content, kind: "user", attachments: input.attachments, prefix: clockLine(readAgentProfile(userId)?.settings ?? profile.settings, "sent") });
+  await postToMain(userId, { content: input.content, kind: "user", attachments: input.attachments, prefix: [clockLine(readAgentProfile(userId)?.settings ?? profile.settings, "sent"), input.contextPrefix].filter(Boolean).join("\n") });
   return { conversationId: profile.conversationId, queued: busy };
 }
 
