@@ -21,6 +21,7 @@ import {
 import { keepsSeriesSession, reusesSeriesSession } from "./series";
 import { scheduleToolState } from "./overrides";
 import { BUILTIN_TOOL_PROVIDERS } from "../tools/catalog";
+import { agentModelAllowed } from "./models";
 
 type Pending = { messages: StoredMessage[]; trigger: boolean; autonomous: boolean };
 type RuntimeState = { pending: Map<string, Pending>; locks: Map<string, Promise<unknown>>; changed: Map<string, number>; timer?: ReturnType<typeof setInterval>; started: boolean; ticking?: Promise<void> };
@@ -89,7 +90,7 @@ async function agentModel(userId: string, preferred: string | undefined, aliasBa
   const config = await readConfig();
   const { assertPlanAccess } = await import("../plans");
   const usable = (model: ModelConfig | undefined) => {
-    if (!model || model.visible === false || model.imageGeneration) return false;
+    if (!model || model.visible === false || model.imageGeneration || !agentModelAllowed(model, config.models)) return false;
     if (model.isAlias && model.ownerId && model.ownerId !== userId && model.isPublic !== true) return false;
     const base = model.isAlias ? config.models.find(item => !item.isAlias && (item.id === model.sourceModel || item.sourceModel === model.sourceModel)) : model;
     try { assertPlanAccess(userId, model.id, model.sourceModel); return Boolean(base && connectionForModel(config.connections, base)); } catch { return false; }
@@ -97,7 +98,7 @@ async function agentModel(userId: string, preferred: string | undefined, aliasBa
   const prefs = (db.prepare("SELECT preferences FROM users WHERE id = ?").get(userId) as { preferences?: string } | undefined)?.preferences;
   let defaultId: string | undefined; try { defaultId = JSON.parse(prefs || "{}").defaultModelId; } catch { /* none */ }
   const model = [preferred, defaultId].map(value => config.models.find(item => item.id === value)).find(usable) ?? config.models.find(usable);
-  if (!model) throw new Error("No chat model is available to the agent on this plan.");
+  if (!model) throw new Error("No model is available to the agent: an administrator has to switch on \"Usable by the agent\" for a model on this plan.");
   return { model, aliasBaseModelId: model.id === preferred ? aliasBaseModelId : undefined };
 }
 
@@ -341,6 +342,8 @@ async function startRun(run: AgentRun) {
   const profile = readAgentProfile(run.userId);
   if (!profile) { updateAgentRun(run.id, { status: "failed", error: "No agent profile.", finishedAt: nowIso() }); return; }
   const { settings, userId } = profile;
+  // Fails the run before anything is written when no model is usable by the agent.
+  await agentModel(userId, settings.subagentModelId || settings.modelId);
   const stamp = nowIso();
   const instructions = run.kind === "heartbeat" ? heartbeatInstructions(userId, settings) : run.instructions;
   // The time goes with the request, not the system prompt: a changing system prompt would restart the LMF session.
@@ -465,6 +468,8 @@ async function tick() {
     const interval = Math.max(profile.settings.heartbeatMinutes, access.minIntervalMinutes) * 60_000;
     if (!profile.nextHeartbeatAt) { setAgentHeartbeat(profile.userId, new Date(at + interval).toISOString()); markAgentChanged(profile.userId); continue; }
     if (Date.parse(profile.nextHeartbeatAt) <= at) {
+      // Without a model the agent may use, the check is skipped instead of failing every interval.
+      if (!await agentModel(profile.userId, profile.settings.subagentModelId || profile.settings.modelId).then(() => true, () => false)) { setAgentHeartbeat(profile.userId, new Date(at + interval).toISOString()); markAgentChanged(profile.userId); continue; }
       createAgentRun(profile.userId, { kind: "heartbeat", title: ko(profile.settings) ? "주기 점검" : "Periodic check", instructions: "(periodic check)" });
       setAgentHeartbeat(profile.userId, new Date(at + interval).toISOString(), new Date(at).toISOString());
       markAgentChanged(profile.userId);

@@ -95,6 +95,8 @@ export interface ModelConfig {
   rememberReasoning?: boolean;
   /** Administrator choice for a served model: accounts may replace its system prompt for themselves. Aliases always may. */
   systemPromptEditable?: boolean;
+  /** Administrator choice: the personal agent may run on this model (off unless set). Aliases follow their base. */
+  agentEnabled?: boolean;
   /** Administrator choice for a served model: start/end pairs that mark reasoning in its text. Missing means the defaults; aliases use their base's. */
   thinkingTags?: Array<{ start: string; end: string }>;
   /** Administrator choice: any end tag closes a block opened by any start tag, not only its own pair. */

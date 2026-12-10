@@ -34,7 +34,8 @@ export type AgentSettings = {
   language?: "ko" | "en";
 };
 
-export const DEFAULT_AGENT_SETTINGS: AgentSettings = { enabled: true, heartbeatMinutes: 60, instructions: "", compactPercent: 50, toolTimeoutMinutes: 10, toolRules: {} };
+// Automatic runs start off: a new agent does nothing on its own until the person switches them on.
+export const DEFAULT_AGENT_SETTINGS: AgentSettings = { enabled: false, heartbeatMinutes: 60, instructions: "", compactPercent: 50, toolTimeoutMinutes: 10, toolRules: {} };
 
 export type AgentProfile = { userId: string; conversationId: string; settings: AgentSettings; nextHeartbeatAt?: string; lastHeartbeatAt?: string };
 export type AgentItemKind = "todo" | "event" | "memory";

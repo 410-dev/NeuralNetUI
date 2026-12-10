@@ -35,6 +35,7 @@ const modelSchema = z.object({
   isPublic: z.boolean().optional(),
   rememberReasoning: z.boolean().optional(),
   systemPromptEditable: z.boolean().optional(),
+  agentEnabled: z.boolean().optional(),
   reasoningForceApi: z.boolean().optional(),
   thinkingTagsCross: z.boolean().optional(),
   thinkingTags: z.array(z.object({ start: z.string().max(64), end: z.string().max(64) }).strict()).max(12).optional(),
