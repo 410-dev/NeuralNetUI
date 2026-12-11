@@ -16,7 +16,7 @@ import { isViewingAgent } from "./presence";
 import {
   advanceAgentSchedule, agentRunLoad, AGENT_RUN_LIMITS, createAgentProfile, createAgentRun, dueAgentSchedules, failInterruptedAgentRuns, getAgentRun, listAgentItems,
   listAgentProfiles, queuedAgentRuns, readAgentProfile, registerAgentConversation, runningAgentRunCount, saveAgentSettings, setAgentHeartbeat,
-  updateAgentRun, DEFAULT_AGENT_SETTINGS, getAgentSchedule, keptSeriesConversation, scheduleConversationsWithSessions, type AgentProfile, type AgentRun, type AgentSettings,
+  updateAgentRun, addAgentRunStep, DEFAULT_AGENT_SETTINGS, type AgentRunQuestion, getAgentSchedule, keptSeriesConversation, scheduleConversationsWithSessions, type AgentProfile, type AgentRun, type AgentSettings,
 } from "./store";
 import { keepsSeriesSession, reusesSeriesSession } from "./series";
 import { scheduleToolState } from "./overrides";
@@ -29,6 +29,8 @@ declare global { var neuralAgentRuntime: RuntimeState | undefined; }
 const state: RuntimeState = globalThis.neuralAgentRuntime ??= { pending: new Map(), locks: new Map(), changed: new Map(), started: false };
 /** Runs a subagent declared failed (report_failure), with the reason; read when the run ends. */
 const reportedFailures: Map<string, string> = (globalThis as { neuralAgentFailures?: Map<string, string> }).neuralAgentFailures ??= new Map();
+/** Questions subagents asked with request_input in the reply being written; the run pauses for them when it ends. */
+const requestedInputs: Map<string, AgentRunQuestion> = (globalThis as { neuralAgentInputs?: Map<string, AgentRunQuestion> }).neuralAgentInputs ??= new Map();
 
 const TICK_MS = 20_000;
 /** A reply that keeps repeating itself is regenerated this many times before it is reported as an error. */
@@ -123,6 +125,8 @@ function subPrompt(settings: AgentSettings, run: AgentRun) {
     `You are a subagent of the person's personal agent, working alone on one ${run.kind === "heartbeat" ? "periodic check" : run.kind === "schedule" ? "scheduled task" : "task"}: "${run.title}". The person is not watching.`,
     `Write anything meant for the person in ${ko(settings) ? "Korean" : "English"}. The current time is given with each request.`,
     "- Do the work with the tools you have. Some tools may need the person's approval; if a call is refused, work around it or say what is blocked.",
+    "- The person follows this task on a task board. Call set_progress when you start each stage of the work (a short phrase), with a one-line summary of where the task stands when it changes.",
+    "- When something only the person can decide or provide is needed (a choice, a missing detail, a confirmation before acting for them), call request_input with the question and suggested answers instead of guessing; the task pauses and their reply comes back here. Messages after your result are the person replying in the task's thread: continue the same task.",
     "- Use notify_user only when the person should know something now (a reminder they asked for, an important message, a conflict, a change they track). Do not notify about routine checks that found nothing.",
     "- Record durable findings on the workboard (memories, events, to-dos) and keep recurring work up to date with update_wakeup, e.g. what was last seen, so the next run can compare.",
     run.report === "always"
@@ -173,6 +177,8 @@ const toolSource = agentToolSource({
     return { id: run.id, status: run.status };
   },
   reportFailure: (_userId, input) => { reportedFailures.set(input.runId, input.reason); },
+  setProgress: (userId, input) => { addAgentRunStep(input.runId, input.step, input.summary); markAgentChanged(userId); },
+  requestInput: (userId, input) => { requestedInputs.set(input.runId, { text: input.question, ...(input.options ? { options: input.options } : {}) }); markAgentChanged(userId); },
   notifyUser: async (userId, input) => { await postToMain(userId, { content: input.message.trim().slice(0, 20_000), kind: "notice", runId: input.runId, urgent: input.urgent }); },
 });
 
@@ -382,7 +388,7 @@ async function startRunJob(run: AgentRun, profile: AgentProfile, conversationId:
     mode: "sub", runId: run.id, autonomous: true, systemPrompt: subPrompt(settings, run), compactPercent: settings.compactPercent, toolState, sources: [toolSource], toolTimeoutMs: toolTimeout(settings),
     gate: gateFor(userId, settings, true, tool => {
       updateAgentRun(run.id, { status: "waiting" }); markAgentChanged(userId);
-      void postToMain(userId, { content: ko(settings) ? `작업 "${run.title}"이(가) 도구 사용 승인을 기다립니다: ${tool}. 서브에이전트 기록에서 승인하거나 거절해 주세요.` : `Task "${run.title}" is waiting for approval to use ${tool}. Approve or reject it in the subagent history.`, kind: "notice", urgent: true });
+      void postToMain(userId, { content: `**${run.title}** · ${ko(settings) ? "승인 필요" : "needs approval"}\n\n${ko(settings) ? `도구 사용 승인을 기다립니다: ${tool}. 작업 스레드에서 승인하거나 거절해 주세요.` : `Waiting for approval to use ${tool}. Approve or reject it in the task's thread.`}`, kind: "notice", runId: run.id, urgent: true });
     }),
     onSettled: result => {
       if (result.looped && attempt < LOOP_RETRIES) { markAgentChanged(userId); void startRunJob(run, readAgentProfile(userId) ?? profile, conversationId, branchId, history, attempt + 1).catch(error => void finishRun(run, { status: "error", content: "", error: error instanceof Error ? error.message : String(error) })); return; }
@@ -402,12 +408,26 @@ async function startRunJob(run: AgentRun, profile: AgentProfile, conversationId:
 async function finishRun(run: AgentRun, result: { status: string; content: string; error?: string; usage?: { input: number; output: number }; modelName?: string }) {
   // A subagent that called report_failure ends failed with its reason, however its reply ended.
   const reported = reportedFailures.get(run.id); reportedFailures.delete(run.id);
+  const question = requestedInputs.get(run.id); requestedInputs.delete(run.id);
   if (reported && result.status !== "stopped") result = { ...result, status: "error", error: `${ko(readAgentProfile(run.userId)?.settings ?? DEFAULT_AGENT_SETTINGS) ? "서브에이전트가 작업 실패를 보고했습니다" : "The subagent reported the task as failed"}: ${reported}` };
-  const status = result.status === "completed" ? "completed" : result.status === "stopped" ? "cancelled" : "failed";
-  updateAgentRun(run.id, { status, result: result.content.slice(0, 40_000) || undefined, error: result.error, finishedAt: nowIso(),
-    ...(result.modelName ? { modelName: result.modelName } : {}), ...(result.usage ? { inputTokens: result.usage.input, outputTokens: result.usage.output } : {}) });
+  // A run that asked the person something pauses for their answer instead of ending.
+  const asking = Boolean(question && result.status === "completed" && !reported);
+  const status = asking ? "needs_input" : result.status === "completed" ? "completed" : result.status === "stopped" ? "cancelled" : "failed";
+  // Earlier rounds' usage adds up when the person's replies resumed the run.
+  const before = getAgentRun(run.userId, run.id);
+  const usage = result.usage ? { inputTokens: result.usage.input + (before?.inputTokens ?? 0), outputTokens: result.usage.output + (before?.outputTokens ?? 0) } : {};
+  updateAgentRun(run.id, { status, result: result.content.slice(0, 40_000) || null, error: result.error ?? null, finishedAt: asking ? null : nowIso(), question: asking ? question : null,
+    // The person has nothing to review from work that ended quietly, or that they stopped.
+    acknowledgedAt: status === "cancelled" || (status === "completed" && run.report !== "always") ? nowIso() : null,
+    ...(result.modelName ? { modelName: result.modelName } : {}), ...usage });
   markAgentChanged(run.userId);
   const profile = readAgentProfile(run.userId);
+  if (asking && profile) {
+    const body = [result.content.trim().slice(0, 3_000), result.content.includes(question!.text) ? "" : question!.text].filter(Boolean).join("\n\n");
+    await postToMain(run.userId, { content: `**${run.title}** · ${ko(profile.settings) ? "입력 필요" : "needs input"}\n\n${body}`, kind: "notice", runId: run.id, urgent: true });
+    void pumpRuns();
+    return;
+  }
   void settleRunSession(getAgentRun(run.userId, run.id) ?? run).catch(error => console.warn("Unable to settle a subagent session", error instanceof Error ? error.message : error));
   // Work the person asked for always posts its result; automatic runs speak through notify_user, except a reported
   // failure. The result goes into the agent chat as a short notice in the person's language without starting a main
@@ -420,10 +440,48 @@ async function finishRun(run: AgentRun, result: { status: string; content: strin
   void pumpRuns();
 }
 
+/**
+ * The person's reply in a task's thread: it goes into the run's own session and the run works again from there. A
+ * finished task reopens; a task that asked for input continues with the answer.
+ */
+export async function replyToAgentRun(userId: string, runId: string, input: { content: string; contextPrefix?: string; attachments?: StoredMessage["attachments"] }) {
+  const run = getAgentRun(userId, runId);
+  if (!run) throw Object.assign(new Error("Run not found."), { status: 404 });
+  if (["queued", "running", "waiting"].includes(run.status)) throw Object.assign(new Error(ko(readAgentProfile(userId)?.settings ?? DEFAULT_AGENT_SETTINGS) ? "작업이 아직 진행 중입니다. 끝나거나 멈춘 뒤에 답장해 주세요." : "The task is still working. Reply once it stops."), { status: 409 });
+  if (!run.conversationId) throw Object.assign(new Error("This task never started, so it has no session to continue."), { status: 409 });
+  const profile = readAgentProfile(userId);
+  if (!profile) throw Object.assign(new Error("No agent profile."), { status: 404 });
+  const job = getChatJob(run.conversationId, userId);
+  if (job && (job.status === "running" || job.status === "waiting")) throw Object.assign(new Error("The task's session is busy."), { status: 409 });
+  const conversation = await readConversation(run.conversationId, userId);
+  if (!conversation) throw Object.assign(new Error("The task's session is gone."), { status: 410 });
+  const branch = conversation.branches.find(item => item.id === conversation.activeBranchId) ?? conversation.branches[0];
+  const stamp = nowIso();
+  const message: StoredMessage = { id: id("msg"), role: "user", content: input.content, createdAt: stamp, contextPrefix: [`[${clock(profile.settings)}]`, input.contextPrefix].filter(Boolean).join("\n"), ...(input.attachments?.length ? { attachments: input.attachments } : {}) };
+  branch.messages = [...branch.messages, message];
+  branch.updatedAt = conversation.updatedAt = stamp;
+  await writeConversation(conversation, userId);
+  // The person is in the conversation now, so the result is posted however the run was started.
+  updateAgentRun(run.id, { status: "running", finishedAt: null, question: null, acknowledgedAt: null, error: null, report: "always" });
+  markAgentChanged(userId);
+  const fresh = getAgentRun(userId, run.id)!;
+  await startRunJob(fresh, profile, conversation.id, branch.id, branch.messages, 0).catch(error => finishRun(fresh, { status: "error", content: "", error: error instanceof Error ? error.message : String(error) }));
+  return fresh;
+}
+
+/** The person marks a finished task as reviewed (done), or takes that back. */
+export function acknowledgeAgentRun(userId: string, runId: string, done = true) {
+  const run = getAgentRun(userId, runId);
+  if (!run) throw Object.assign(new Error("Run not found."), { status: 404 });
+  updateAgentRun(run.id, { acknowledgedAt: done ? nowIso() : null });
+  markAgentChanged(userId);
+  return getAgentRun(userId, runId)!;
+}
+
 export function cancelAgentRun(userId: string, runId: string) {
   const run = getAgentRun(userId, runId);
   if (!run) throw Object.assign(new Error("Run not found."), { status: 404 });
-  if (run.status === "queued") { updateAgentRun(run.id, { status: "cancelled", finishedAt: nowIso() }); markAgentChanged(userId); return; }
+  if (run.status === "queued" || run.status === "needs_input") { updateAgentRun(run.id, { status: "cancelled", finishedAt: nowIso(), question: null, acknowledgedAt: nowIso() }); markAgentChanged(userId); return; }
   const job = run.conversationId ? getChatJob(run.conversationId, userId) : undefined;
   if (job) stopChatJob(job);
 }

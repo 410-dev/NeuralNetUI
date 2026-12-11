@@ -1,6 +1,6 @@
 import { authErrorResponse, requireUser } from "@/lib/auth";
 import { listAgentRuns } from "@/lib/agent/store";
-import { cancelAgentRun } from "@/lib/agent/runtime";
+import { acknowledgeAgentRun, cancelAgentRun } from "@/lib/agent/runtime";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -19,8 +19,11 @@ export async function GET(request: Request) {
 export async function POST(request: Request) {
   try {
     const user = requireUser(request); const body = await request.json() as { action?: string; id?: string };
+    const id = String(body.id || "");
+    // "acknowledge" marks a finished task as reviewed (done); "reopen" takes that back.
+    if (body.action === "acknowledge" || body.action === "reopen") return Response.json({ run: acknowledgeAgentRun(user.id, id, body.action === "acknowledge") });
     if (body.action !== "cancel") return Response.json({ error: "Unsupported action." }, { status: 400 });
-    cancelAgentRun(user.id, String(body.id || ""));
+    cancelAgentRun(user.id, id);
     return Response.json({ cancelled: true });
   } catch (error) { return authErrorResponse(error); }
 }

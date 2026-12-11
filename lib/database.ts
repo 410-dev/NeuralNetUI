@@ -756,6 +756,51 @@ function openDatabase() {
     if (!columns.some(column => column.name === "tools")) connection.exec("ALTER TABLE agent_schedules ADD COLUMN tools TEXT");
     connection.prepare("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)").run(42, new Date().toISOString());
   })();
+  // Conversational tasks: a run can stop for the person's input ('needs_input') and be resumed by a reply; it keeps its
+  // progress steps, a one-line summary, the open question, when the person marked it done and when it last changed.
+  const taskThreadVersion = connection.prepare("SELECT COALESCE(MAX(version), 0) AS version FROM schema_migrations").get() as { version: number };
+  if (taskThreadVersion.version < 43) {
+    connection.pragma("foreign_keys = OFF");
+    try {
+      connection.transaction(() => {
+        const columns = (connection.prepare("PRAGMA table_info(agent_runs)").all() as Array<{ name: string }>).map(column => column.name);
+        const optional = (name: string) => columns.includes(name) ? name : "NULL";
+        connection.exec(`
+          CREATE TABLE agent_runs_v43 (
+            id TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            conversation_id TEXT,
+            kind TEXT NOT NULL CHECK (kind IN ('task', 'heartbeat', 'schedule')),
+            schedule_id TEXT,
+            title TEXT NOT NULL,
+            instructions TEXT NOT NULL,
+            report TEXT NOT NULL DEFAULT 'if_needed' CHECK (report IN ('always', 'if_needed')),
+            status TEXT NOT NULL CHECK (status IN ('queued', 'running', 'waiting', 'needs_input', 'completed', 'failed', 'cancelled')),
+            result TEXT,
+            error TEXT,
+            created_at TEXT NOT NULL,
+            started_at TEXT,
+            finished_at TEXT,
+            model_name TEXT,
+            input_tokens INTEGER,
+            output_tokens INTEGER,
+            summary TEXT,
+            steps TEXT,
+            question TEXT,
+            acknowledged_at TEXT,
+            updated_at TEXT
+          );
+          INSERT INTO agent_runs_v43(id, user_id, conversation_id, kind, schedule_id, title, instructions, report, status, result, error, created_at, started_at, finished_at, model_name, input_tokens, output_tokens, acknowledged_at, updated_at)
+            SELECT id, user_id, conversation_id, kind, schedule_id, title, instructions, report, status, result, error, created_at, started_at, finished_at, ${optional("model_name")}, ${optional("input_tokens")}, ${optional("output_tokens")},
+              CASE WHEN status IN ('completed', 'failed', 'cancelled') THEN COALESCE(finished_at, created_at) END, COALESCE(finished_at, started_at, created_at) FROM agent_runs;
+          DROP TABLE agent_runs;
+          ALTER TABLE agent_runs_v43 RENAME TO agent_runs;
+          CREATE INDEX IF NOT EXISTS agent_runs_user_idx ON agent_runs(user_id, created_at DESC);
+        `);
+        connection.prepare("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)").run(43, new Date().toISOString());
+      })();
+    } finally { connection.pragma("foreign_keys = ON"); }
+  }
   return connection;
 }
 

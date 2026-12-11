@@ -1,6 +1,6 @@
 import { authErrorResponse, requireUser } from "@/lib/auth";
 import { agentAccess, agentRevision, ensureAgent, ensureAgentScheduler, updateAgentSettings } from "@/lib/agent/runtime";
-import { listAgentItems, listAgentRuns, listAgentSchedules, normalizeAgentSettings, readAgentProfile } from "@/lib/agent/store";
+import { listAgentBoardRuns, listAgentItems, listAgentRuns, listAgentSchedules, normalizeAgentSettings, readAgentProfile } from "@/lib/agent/store";
 import { getChatJob } from "@/lib/chat-runtime";
 import { pushDeviceCount, vapidPublicKey } from "@/lib/agent/push";
 
@@ -22,6 +22,8 @@ export async function GET(request: Request) {
       mainBusy: Boolean(job && (job.status === "running" || job.status === "waiting")),
       nextHeartbeatAt: profile.settings.enabled ? profile.nextHeartbeatAt ?? null : null, lastHeartbeatAt: profile.lastHeartbeatAt ?? null,
       activeRuns: listAgentRuns(user.id, { status: "active", limit: 50 }).runs,
+      // The task board: what the person asked for and what needs them, newest change first.
+      tasks: listAgentBoardRuns(user.id, 80).map(({ instructions: _instructions, result, ...run }) => ({ ...run, result: result?.slice(0, 600) })),
       // A paused one-time wakeup still has its time and stays listed so it can be resumed; one that already ran does not.
       reminders: schedules.filter(item => item.kind === "once" && (item.enabled || item.nextRunAt)),
       recurring: schedules.filter(item => item.kind === "recurring"),

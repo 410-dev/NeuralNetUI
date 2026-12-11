@@ -1,5 +1,6 @@
 import { authErrorResponse, requireUser } from "@/lib/auth";
 import { sendAgentMessage } from "@/lib/agent/runtime";
+import { agentContextPrefix } from "@/lib/agent/choice";
 import { readUpload } from "@/lib/uploads";
 import type { StoredAttachment } from "@/lib/types";
 
@@ -12,8 +13,8 @@ export async function POST(request: Request) {
     const user = requireUser(request);
     const body = await request.json().catch(() => ({})) as { content?: unknown; contextPrefix?: unknown; attachments?: Array<{ id?: unknown }>; modelId?: unknown; aliasBaseModelId?: unknown; reasoningPresetId?: unknown; clientContext?: { timeZone?: unknown; locale?: unknown; language?: unknown } };
     const content = typeof body.content === "string" ? body.content.slice(0, 200_000) : "";
-    // Only a generated-UI button press carries hidden context for the model: its <a2ui-action> block.
-    const contextPrefix = typeof body.contextPrefix === "string" && /^<a2ui-action>\n[\s\S]*\n<\/a2ui-action>$/.test(body.contextPrefix) ? body.contextPrefix.slice(0, 100_000) : undefined;
+    // Only a button press carries hidden context for the model: a generated UI's <a2ui-action> block or a suggestion card's choice.
+    const contextPrefix = agentContextPrefix(body.contextPrefix);
     const attachments: StoredAttachment[] = [];
     for (const item of (Array.isArray(body.attachments) ? body.attachments : []).slice(0, 50)) {
       const stored = await readUpload(String(item?.id || ""), user.id);

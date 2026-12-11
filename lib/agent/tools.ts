@@ -12,7 +12,18 @@ export type AgentToolHandlers = {
   notifyUser(userId: string, input: { message: string; runId?: string; urgent?: boolean }): Promise<void>;
   /** Marks the subagent's run failed with a reason; the run ends as failed and the main agent is told. */
   reportFailure(userId: string, input: { runId: string; reason: string }): void;
+  /** Records the stage a subagent's run is at (and its one-line summary) for the task board. */
+  setProgress(userId: string, input: { runId: string; step: string; summary?: string }): void;
+  /** The run stops for the person's answer when this reply ends; their reply in the task's thread resumes it. */
+  requestInput(userId: string, input: { runId: string; question: string; options?: string[] }): void;
 };
+
+/** Answers offered as buttons: 1 to 4 short labels. */
+export function choiceOptions(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const list = [...new Set(value.filter((item): item is string => typeof item === "string").map(item => item.trim().slice(0, 60)).filter(Boolean))].slice(0, 4);
+  return list.length ? list : undefined;
+}
 
 const manifest = (functions: string[]): ToolProviderManifest => ({
   id: AGENT_PROVIDER_ID, origin: "builtin", section: "agent", order: 0, icon: "list-checks", defaultEnabled: true,
@@ -34,6 +45,11 @@ function specs(mode: "main" | "sub"): ToolSpec[] {
     { name: "update_wakeup", description: "Change or pause a scheduled wakeup by id (from workboard_list kind schedules).", inputSchema: { type: "object", additionalProperties: false, required: ["id"], properties: { id: { type: "string" }, title: { type: "string" }, instructions: { type: "string" }, at: TIME, every_minutes: { type: "number", minimum: 1 }, enabled: { type: "boolean" } } } },
     { name: "cancel_wakeup", description: "Delete a scheduled wakeup or recurring work by id.", inputSchema: { type: "object", additionalProperties: false, required: ["id"], properties: { id: { type: "string" } } } },
   ];
+  if (mode === "main") list.push({ name: "suggest_action", readOnly: true, description: "Show the person a small suggestion card with a title, an optional one-line reason and 1 to 4 short answer buttons, e.g. \"Add a reminder for Dec 20, 8 PM?\" with [\"Add reminder\", \"Not now\"]. Use it whenever you offer a follow-up the person can accept with one tap (reminders, schedules, next steps, choosing between options) instead of asking in prose. Their tap arrives as their next message (with an <agent-choice> line). Do not act on the suggestion until they choose. Write it in the person's language.", inputSchema: { type: "object", additionalProperties: false, required: ["title", "options"], properties: { title: { type: "string", description: "The question or suggestion, one short sentence." }, body: { type: "string", description: "Optional one or two lines of why or what happens." }, options: { type: "array", minItems: 1, maxItems: 4, items: { type: "string" }, description: "Button labels, the recommended one first." } } } });
+  else list.push(
+    { name: "set_progress", readOnly: true, description: "Tell the task board what stage you are at: call it when you start each new stage of the work (a short imperative phrase like \"Check the official notice\"), optionally with a one-line summary of where the task stands. The person sees the stages as the task's progress.", inputSchema: { type: "object", additionalProperties: false, required: ["step"], properties: { step: { type: "string", description: "The stage you are starting, under 60 characters." }, summary: { type: "string", description: "Optional one line on where the task stands now." } } } },
+    { name: "request_input", readOnly: true, description: "Ask the person something only they can decide or provide (a choice between options, a missing detail, a confirmation before acting). The task pauses as \"needs input\" when your reply ends, and their answer arrives as the next message in this session. Give suggested answers as options when there are obvious ones. After calling it, end your reply with what you found so far in a few short lines; do not guess the answer.", inputSchema: { type: "object", additionalProperties: false, required: ["question"], properties: { question: { type: "string", description: "One clear question in the person's language." }, options: { type: "array", maxItems: 4, items: { type: "string" }, description: "Suggested answers as short button labels." } } } },
+  );
   if (mode === "main") list.push({ name: "spawn_subagent", description: "Hand a task to a subagent that works in its own session with the same tools, so this chat stays short. Use it for anything needing several tool calls, reading long material or waiting. When it ends, its short result is posted to this chat by itself (you are not called for it), so do not promise to report back. Give complete, self-contained instructions.", inputSchema: { type: "object", additionalProperties: false, required: ["title", "instructions"], properties: { title: { type: "string", description: "A few words naming the task." }, instructions: { type: "string" } } } });
   else list.push({ name: "report_failure", readOnly: true, description: "End this task as FAILED. Call it when the task cannot be done as instructed: a tool it needs is not in your tool list, a required step is impossible with the tools you have, or access is refused. Give the reason (which tool or step is missing). Do not substitute a different method instead. After calling it, end your reply with one short line.", inputSchema: { type: "object", additionalProperties: false, required: ["reason"], properties: { reason: { type: "string", description: "What is missing or impossible, e.g. 'browser_navigate is not available'." } } } }, { name: "notify_user", description: "Send the person a message in the agent chat (and a push notification when they are away). Use it only for something worth their attention: a reminder they asked for, an important email, a conflict, a change they are tracking. Keep it short and specific; put the point in the first sentence, since the notification shows the message itself. Set urgent only when they should stop what they are doing and act soon (a deadline within hours, a reply someone is waiting on, something failing that needs them); urgent notifications ring and pop up, the rest arrive silently.", inputSchema: { type: "object", additionalProperties: false, required: ["message"], properties: { message: { type: "string" }, urgent: { type: "boolean", description: "Interrupt the person now. Default false." } } } });
   return list;
@@ -80,6 +96,23 @@ export function agentToolSource(handlers: AgentToolHandlers): ToolProviderSource
             if (!agent.runId) return { result: { error: "Only a subagent can report a failed task." } };
             handlers.reportFailure(userId, { runId: agent.runId, reason: String(args.reason || "").trim().slice(0, 2000) || "No reason given." });
             return { result: { recorded: true, note: "The task is marked failed. End your reply now with one short line; do not try another method." } };
+          }
+          if (name === "suggest_action") {
+            const options = choiceOptions(args.options);
+            if (!String(args.title || "").trim() || !options) return { result: { shown: false, error: "A title and at least one option are required." } };
+            return { result: { shown: true, note: "The card is shown. The person's tap arrives as their next message; wait for it before acting." } };
+          }
+          if (name === "set_progress") {
+            if (!agent.runId) return { result: { error: "Only a subagent has a task to report progress on." } };
+            handlers.setProgress(userId, { runId: agent.runId, step: String(args.step || ""), summary: str(args.summary) });
+            return { result: { recorded: true } };
+          }
+          if (name === "request_input") {
+            if (!agent.runId) return { result: { error: "Only a subagent can pause its task for input." } };
+            const question = String(args.question || "").trim().slice(0, 2000);
+            if (!question) return { result: { error: "A question is required." } };
+            handlers.requestInput(userId, { runId: agent.runId, question, options: choiceOptions(args.options) });
+            return { result: { recorded: true, note: "The task will pause for the person's answer when this reply ends. End your reply now with a few short lines on what you found so far." } };
           }
           if (name === "notify_user") { await handlers.notifyUser(userId, { message: String(args.message || ""), runId: agent.runId, urgent: args.urgent === true }); return { result: { delivered: true } }; }
           throw new Error(`Unknown agent tool ${name}.`);

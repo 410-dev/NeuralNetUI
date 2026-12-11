@@ -42,10 +42,19 @@ export type AgentItemKind = "todo" | "event" | "memory";
 export type AgentItem = { id: string; kind: AgentItemKind; title: string; body?: string; status?: string; startsAt?: string; endsAt?: string; createdAt: string; updatedAt: string };
 /** modelId, reasoningPresetId and tools override the agent settings for this schedule's subagent runs; tools lists provider ids. */
 export type AgentSchedule = { id: string; kind: "once" | "recurring"; title: string; instructions: string; nextRunAt?: string; intervalMinutes?: number; enabled: boolean; lastRunAt?: string; modelId?: string; reasoningPresetId?: string; tools?: string[]; createdAt: string; updatedAt: string };
-export type AgentRunStatus = "queued" | "running" | "waiting" | "completed" | "failed" | "cancelled";
+/** needs_input: the run stopped to ask the person something; their reply in the task's thread resumes it. */
+export type AgentRunStatus = "queued" | "running" | "waiting" | "needs_input" | "completed" | "failed" | "cancelled";
+/** One stage of a run as the subagent reported it with set_progress; the last one is the current stage while it runs. */
+export type AgentRunStep = { title: string; at: string };
+/** What a run waiting for the person asked, with the answers it suggested (shown as buttons). */
+export type AgentRunQuestion = { text: string; options?: string[] };
 export type AgentRun = { id: string; userId: string; conversationId?: string; kind: "task" | "heartbeat" | "schedule"; scheduleId?: string; title: string; instructions: string; report: "always" | "if_needed"; status: AgentRunStatus; result?: string; error?: string; createdAt: string; startedAt?: string; finishedAt?: string;
   /** The model that did the work, and the tokens its requests used (input includes cache reads), once the run ends. */
-  modelName?: string; inputTokens?: number; outputTokens?: number };
+  modelName?: string; inputTokens?: number; outputTokens?: number;
+  /** One line on where the task stands, from set_progress. */
+  summary?: string; steps?: AgentRunStep[]; question?: AgentRunQuestion;
+  /** When the person marked the finished task as done (reviewed); a reply reopens it. */
+  acknowledgedAt?: string; updatedAt?: string };
 
 const now = () => new Date().toISOString();
 const optional = <T>(value: T | null | undefined) => value ?? undefined;
@@ -237,8 +246,11 @@ export function advanceAgentSchedule(id: string, at = Date.now()) {
 }
 
 // ---------------------------------------------------------------- subagent runs
-type RunRow = { id: string; user_id: string; conversation_id: string | null; kind: AgentRun["kind"]; schedule_id: string | null; title: string; instructions: string; report: AgentRun["report"]; status: AgentRunStatus; result: string | null; error: string | null; created_at: string; started_at: string | null; finished_at: string | null; model_name?: string | null; input_tokens?: number | null; output_tokens?: number | null };
-const run = (row: RunRow): AgentRun => ({ id: row.id, userId: row.user_id, conversationId: optional(row.conversation_id), kind: row.kind, scheduleId: optional(row.schedule_id), title: row.title, instructions: row.instructions, report: row.report, status: row.status, result: optional(row.result), error: optional(row.error), createdAt: row.created_at, startedAt: optional(row.started_at), finishedAt: optional(row.finished_at), modelName: optional(row.model_name ?? null), inputTokens: optional(row.input_tokens ?? null), outputTokens: optional(row.output_tokens ?? null) });
+type RunRow = { id: string; user_id: string; conversation_id: string | null; kind: AgentRun["kind"]; schedule_id: string | null; title: string; instructions: string; report: AgentRun["report"]; status: AgentRunStatus; result: string | null; error: string | null; created_at: string; started_at: string | null; finished_at: string | null; model_name?: string | null; input_tokens?: number | null; output_tokens?: number | null;
+  summary?: string | null; steps?: string | null; question?: string | null; acknowledged_at?: string | null; updated_at?: string | null };
+const parsed = <T>(value: string | null | undefined): T | undefined => { if (!value) return undefined; try { return JSON.parse(value) as T; } catch { return undefined; } };
+const run = (row: RunRow): AgentRun => ({ id: row.id, userId: row.user_id, conversationId: optional(row.conversation_id), kind: row.kind, scheduleId: optional(row.schedule_id), title: row.title, instructions: row.instructions, report: row.report, status: row.status, result: optional(row.result), error: optional(row.error), createdAt: row.created_at, startedAt: optional(row.started_at), finishedAt: optional(row.finished_at), modelName: optional(row.model_name ?? null), inputTokens: optional(row.input_tokens ?? null), outputTokens: optional(row.output_tokens ?? null),
+  summary: optional(row.summary ?? null), steps: parsed<AgentRunStep[]>(row.steps), question: parsed<AgentRunQuestion>(row.question), acknowledgedAt: optional(row.acknowledged_at ?? null), updatedAt: optional(row.updated_at ?? null) ?? row.finished_at ?? row.started_at ?? row.created_at });
 
 /** Runs an account started within the last hour, and runs not yet finished: limits against a model that keeps spawning work. */
 export function agentRunLoad(userId: string, at = Date.now()) {
@@ -250,8 +262,9 @@ export const AGENT_RUN_LIMITS = { perHour: 60, open: 20 };
 
 export function createAgentRun(userId: string, input: { kind: AgentRun["kind"]; title: string; instructions: string; report?: AgentRun["report"]; scheduleId?: string }): AgentRun {
   const id = randomUUID();
-  db.prepare("INSERT INTO agent_runs(id, user_id, kind, schedule_id, title, instructions, report, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?)")
-    .run(id, userId, input.kind, input.scheduleId ?? null, input.title.trim().slice(0, 200) || "Task", input.instructions.slice(0, 40_000), input.report ?? "if_needed", now());
+  const stamp = now();
+  db.prepare("INSERT INTO agent_runs(id, user_id, kind, schedule_id, title, instructions, report, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)")
+    .run(id, userId, input.kind, input.scheduleId ?? null, input.title.trim().slice(0, 200) || "Task", input.instructions.slice(0, 40_000), input.report ?? "if_needed", stamp, stamp);
   return getAgentRun(userId, id)!;
 }
 
@@ -281,10 +294,19 @@ export function getAgentRun(userId: string, id: string) {
 }
 
 export function listAgentRuns(userId: string, input: { status?: "active" | "finished"; limit?: number; offset?: number } = {}): { runs: AgentRun[]; total: number } {
-  const filter = input.status === "active" ? "AND status IN ('queued', 'running', 'waiting')" : input.status === "finished" ? "AND status IN ('completed', 'failed', 'cancelled')" : "";
+  const filter = input.status === "active" ? "AND status IN ('queued', 'running', 'waiting', 'needs_input')" : input.status === "finished" ? "AND status IN ('completed', 'failed', 'cancelled')" : "";
   const total = (db.prepare(`SELECT COUNT(*) AS n FROM agent_runs WHERE user_id = ? ${filter}`).get(userId) as { n: number }).n;
   const rows = db.prepare(`SELECT * FROM agent_runs WHERE user_id = ? ${filter} ORDER BY created_at DESC LIMIT ? OFFSET ?`).all(userId, Math.min(200, input.limit ?? 50), Math.max(0, input.offset ?? 0)) as RunRow[];
   return { runs: rows.map(run), total };
+}
+
+/**
+ * The task board: runs the person asked for or that a schedule started, newest change first. Periodic checks appear only
+ * while they need the person (approval, a question) or failed unseen; quiet ones stay in the full history.
+ */
+export function listAgentBoardRuns(userId: string, limit = 80): AgentRun[] {
+  return (db.prepare(`SELECT * FROM agent_runs WHERE user_id = ? AND (kind <> 'heartbeat' OR status IN ('waiting', 'needs_input') OR (status = 'failed' AND acknowledged_at IS NULL) OR report = 'always')
+    ORDER BY COALESCE(updated_at, created_at) DESC LIMIT ?`).all(userId, Math.min(200, limit)) as RunRow[]).map(run);
 }
 
 export function queuedAgentRuns(): AgentRun[] {
@@ -295,11 +317,24 @@ export function runningAgentRunCount(userId: string) {
   return (db.prepare("SELECT COUNT(*) AS n FROM agent_runs WHERE user_id = ? AND status = 'running'").get(userId) as { n: number }).n;
 }
 
-export function updateAgentRun(id: string, patch: Partial<Pick<AgentRun, "status" | "result" | "error" | "conversationId" | "startedAt" | "finishedAt" | "modelName" | "inputTokens" | "outputTokens">>) {
-  const columns: Record<string, string> = { status: "status", result: "result", error: "error", conversationId: "conversation_id", startedAt: "started_at", finishedAt: "finished_at", modelName: "model_name", inputTokens: "input_tokens", outputTokens: "output_tokens" };
-  const entries = Object.entries(patch).filter(([key]) => key in columns);
+type Nullable<T> = { [K in keyof T]?: T[K] | null };
+type RunPatch = Nullable<Pick<AgentRun, "result" | "error" | "conversationId" | "startedAt" | "finishedAt" | "modelName" | "inputTokens" | "outputTokens" | "summary" | "acknowledgedAt">> & Partial<Pick<AgentRun, "status" | "report">> & { steps?: AgentRunStep[] | null; question?: AgentRunQuestion | null };
+/** Changes a run; undefined leaves a field, null clears it. Every change moves the run's updated time. */
+export function updateAgentRun(id: string, patch: RunPatch) {
+  const columns: Record<string, string> = { status: "status", result: "result", error: "error", conversationId: "conversation_id", startedAt: "started_at", finishedAt: "finished_at", modelName: "model_name", inputTokens: "input_tokens", outputTokens: "output_tokens", summary: "summary", steps: "steps", question: "question", acknowledgedAt: "acknowledged_at", report: "report" };
+  const entries = Object.entries(patch).filter(([key, value]) => key in columns && value !== undefined).map(([key, value]) => [key, (key === "steps" || key === "question") && value !== null ? JSON.stringify(value) : value] as const);
   if (!entries.length) return;
-  db.prepare(`UPDATE agent_runs SET ${entries.map(([key]) => `${columns[key]} = ?`).join(", ")} WHERE id = ?`).run(...entries.map(([, value]) => value ?? null), id);
+  db.prepare(`UPDATE agent_runs SET ${entries.map(([key]) => `${columns[key]} = ?`).join(", ")}, updated_at = ? WHERE id = ?`).run(...entries.map(([, value]) => value ?? null), now(), id);
+}
+
+/** Adds a progress stage (the previous one is then done) and, when given, the run's one-line summary. */
+export function addAgentRunStep(id: string, title: string, summary?: string) {
+  const row = db.prepare("SELECT steps FROM agent_runs WHERE id = ?").get(id) as { steps: string | null } | undefined;
+  if (!row) return;
+  const steps = parsed<AgentRunStep[]>(row.steps) ?? [];
+  const clean = title.trim().slice(0, 200);
+  if (clean && steps[steps.length - 1]?.title !== clean) steps.push({ title: clean, at: now() });
+  updateAgentRun(id, { steps: steps.slice(-50), ...(summary?.trim() ? { summary: summary.trim().slice(0, 400) } : {}) });
 }
 
 /** Runs left running when the server stopped cannot resume; they are marked failed at start. */

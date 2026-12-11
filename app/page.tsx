@@ -13,7 +13,9 @@ import { ImageLightbox } from "./image-lightbox";
 import { StorageUsageMeter } from "./storage-usage-meter";
 import { AccountBackupSettings, DataManagementSettings } from "./backup-settings";
 import { PlanSettings, WeightInput } from "./plan-settings";
-import { AgentControlPanel, AgentRunsDialog, AgentSettingsDialog, ScheduleDialog, WorkboardDialog, type AgentState } from "./agent-panel";
+import { AgentControlPanel, AgentSettingsDialog, ScheduleDialog, WorkboardDialog, type AgentState } from "./agent-panel";
+import { ATTENTION, AgentTasksView, AgentThreadProvider, SuggestionEventCard, TaskNotice, ThreadChip, taskPhase, threadIndex, type AgentTaskView } from "./agent-tasks";
+import { choicePrefix, readThreadNotice } from "@/lib/agent/choice";
 import { McpSettings } from "./mcp-settings";
 import { ArtifactCard } from "./artifact-viewer";
 import { SyntaxHighlightedCode } from "./syntax-highlighted-code";
@@ -45,7 +47,7 @@ import {
   ArrowDown, ArrowUp, Lightbulb, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, CirclePlus, Copy, Download, FileJson,
   FileText, GitBranch, GripVertical, Image as ImageIcon, ImageOff, ImagePlus, KeyRound, LoaderCircle, Menu, MessageSquarePlus, Pencil, Plus, RefreshCw,
   Search, Server, Settings2, SlidersHorizontal, Square, Trash2, UserRound, X, Globe2, Link2,
-  Braces, Layers, LogOut, Users, ShieldCheck, Clock3, MapPin, ListChecks, Wrench, LocateFixed, Power, Upload, HardDrive,
+  Braces, Layers, LogOut, Users, ShieldCheck, Clock3, MapPin, ListChecks, MessageCircle, Wrench, LocateFixed, Power, Upload, HardDrive,
   Palette, PanelLeftClose, PanelLeftOpen, Pin, PinOff, Repeat2, Settings, Type, Zap, MessageSquareDashed, Save, Minimize2, Eye, EyeOff, Keyboard, DatabaseBackup, Gauge, Cable, Code2, Unlock,
   RotateCcw, Video, LockKeyhole, ShieldAlert, Bot, BellRing, Monitor , LayoutTemplate, Sparkles, MessagesSquare } from "lucide-react";
 import { Children, cloneElement, createContext, CSSProperties, FormEvent, isValidElement, KeyboardEvent, MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent, ReactNode, WheelEvent as ReactWheelEvent, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -484,15 +486,20 @@ export default function Home() {
   const [agentState, setAgentState] = useState<AgentState | null>(null);
   // Why the agent screen is still waiting, shown under the spinner while the state cannot be read (it keeps retrying).
   const [agentError, setAgentError] = useState("");
-  const [agentDialog, setAgentDialog] = useState<{ kind: "settings" | "runs" | "schedule" | "memory" | "event" | "todo"; runId?: string } | null>(null);
+  const [agentDialog, setAgentDialog] = useState<{ kind: "settings" | "schedule" | "memory" | "event" | "todo"; runId?: string } | null>(null);
+  // The agent screen shows its chat or its task board; on the board, the selected task's thread.
+  const [agentView, setAgentView] = useState<"chat" | "tasks">("chat");
+  const [agentTaskId, setAgentTaskId] = useState<string>();
   const agentRevisionRef = useRef<number | undefined>(undefined);
   const agentWatchingRef = useRef(false);
   const agentSyncRef = useRef<() => void>(() => undefined);
   const agentOpenRef = useRef(false);
   // The control panel docks beside the chat only when the window takes most of the screen width.
   const [agentDocked, setAgentDocked] = useState(false);
+  // The task board shows its list and the selected thread side by side whenever the window is wide enough for both.
+  const [agentTasksWide, setAgentTasksWide] = useState(false);
   useEffect(() => {
-    const measure = () => setAgentDocked(window.innerWidth >= Math.max(901, window.screen.availWidth * .75));
+    const measure = () => { setAgentDocked(window.innerWidth >= Math.max(901, window.screen.availWidth * .75)); setAgentTasksWide(window.innerWidth >= 880); };
     measure(); window.addEventListener("resize", measure);
     return () => window.removeEventListener("resize", measure);
   }, []);
@@ -1084,6 +1091,29 @@ export default function Home() {
     disabled: isGenerating,
     onAction: (action: A2uiAction) => a2uiActionRef.current?.(action),
   }), [messages, conversation?.id, locale, isGenerating, agentOpen]);
+  // The agent chat's links to task threads: live task states, answered suggestion cards, and how to open a task.
+  const agentTasks = agentState?.tasks;
+  const agentThread = useMemo(() => {
+    const index = threadIndex(messages);
+    return {
+      ko: locale === "ko", tasks: new Map((agentTasks || []).map(task => [task.id, task] as const)), ...index, busy: isGenerating,
+      openTask: (runId: string) => { setAgentTaskId(runId); setAgentView("tasks"); },
+      choose: (cardId: string, label: string) => { void sendMessage(undefined, { text: label, contextPrefix: choicePrefix(cardId, label) }); },
+      changed: () => { agentRevisionRef.current = undefined; agentSyncRef.current(); },
+    };
+    // sendMessage is recreated every render; the card calls the latest one through this closure when pressed.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [messages, agentTasks, locale, isGenerating]);
+  const agentAttention = (agentTasks || []).filter(task => ATTENTION.has(taskPhase(task))).length;
+  /** Back to the agent chat at a task's latest notice there. */
+  function showTaskInChat(runId: string) {
+    setAgentView("chat");
+    const noticeId = agentThread.latestNotice.get(runId);
+    window.setTimeout(() => {
+      const target = noticeId ? document.querySelector(`[data-message-id="${CSS.escape(noticeId)}"]`) : null;
+      if (target) { target.scrollIntoView({ block: "center" }); target.classList.add("flash"); window.setTimeout(() => target.classList.remove("flash"), 1400); }
+    }, 60);
+  }
   const [greeting, setGreeting] = useState("");
   const [mainVisit, setMainVisit] = useState(0);
   const lastGreetings = useRef(new Map<string, string>());
@@ -1250,6 +1280,7 @@ export default function Home() {
   function openAgent(replaceUrl = false) {
     newChat(replaceUrl);
     agentOpenRef.current = true; setAgentOpen(true); setAgentState(null); setAgentError(""); agentRevisionRef.current = undefined; agentWatchingRef.current = false;
+    setAgentView("chat"); setAgentTaskId(undefined);
     window.history.replaceState({}, "", "/?agent=1");
     window.setTimeout(() => agentSyncRef.current(), 0);
   }
@@ -1986,7 +2017,12 @@ export default function Home() {
         </div>
 
         {agentOpen && !agentState?.access.enabled ? <div className="conversation-stage agent-stage"><div className="idle-center"><div className="welcome">{agentState ? <><h1>{locale === "ko" ? "에이전트를 쓸 수 없습니다" : "The agent is not available"}</h1><p>{locale === "ko" ? "지금 플랜에서는 에이전트가 꺼져 있습니다. 관리자에게 문의해 주세요." : "Your plan does not include the agent. Ask an administrator."}</p></> : <><LoaderCircle className="spin" size={22} />{agentError && <p className="agent-load-error">{locale === "ko" ? `에이전트를 불러오지 못했습니다: ${agentError}. 다시 시도하는 중입니다.` : `Could not load the agent: ${agentError}. Retrying.`}</p>}</>}</div></div></div> : <>
-        {agentOpen && agentState && <AgentControlPanel docked={agentDocked} ko={locale === "ko"} state={agentState} cache={lmfCache && lmfCache.conversationId === conversation?.id ? lmfCache : undefined} onChanged={() => { agentRevisionRef.current = undefined; agentSyncRef.current(); }} onOpen={(target, runId) => { if (target === "context") { setContextViewOpen(true); void refreshContextState(); } else setAgentDialog({ kind: target, runId }); }} />}
+        {agentOpen && agentState && <div className="agent-view-switch" role="tablist" aria-label={locale === "ko" ? "에이전트 보기" : "Agent view"}>
+          <button type="button" role="tab" aria-selected={agentView === "chat"} className={agentView === "chat" ? "active" : ""} onClick={() => setAgentView("chat")}><MessageCircle size={15} /><span>{locale === "ko" ? "채팅" : "Chat"}</span></button>
+          <button type="button" role="tab" aria-selected={agentView === "tasks"} className={agentView === "tasks" ? "active" : ""} onClick={() => setAgentView("tasks")}><ListChecks size={15} /><span>{locale === "ko" ? "작업" : "Tasks"}</span>{agentAttention > 0 && <em aria-label={locale === "ko" ? `확인 필요 ${agentAttention}개` : `${agentAttention} need you`}>{agentAttention}</em>}</button>
+        </div>}
+        {agentOpen && agentState && agentView === "tasks" && <div className="conversation-stage agent-tasks-stage"><AgentTasksView ko={locale === "ko"} wide={agentTasksWide} tasks={agentState.tasks || []} schedules={[...(agentState.reminders || []), ...(agentState.recurring || [])]} selectedId={agentTaskId} onSelect={setAgentTaskId} onOpenChat={showTaskInChat} onOpenSchedule={id => setAgentDialog({ kind: "schedule", runId: id })} onChanged={() => { agentRevisionRef.current = undefined; agentSyncRef.current(); }} /></div>}
+        {agentOpen && agentState && <AgentControlPanel docked={agentDocked && agentView === "chat"} ko={locale === "ko"} state={agentState} cache={lmfCache && lmfCache.conversationId === conversation?.id ? lmfCache : undefined} onChanged={() => { agentRevisionRef.current = undefined; agentSyncRef.current(); }} onOpen={(target, runId) => { if (target === "context") { setAgentView("chat"); setContextViewOpen(true); void refreshContextState(); } else if (target === "runs") { setAgentTaskId(runId); setAgentView("tasks"); } else setAgentDialog({ kind: target, runId }); }} />}
         {!agentOpen && <div className="surface-actions">
           {temporaryActive
             ? conversation?.temporary !== true && messages.length === 0
@@ -1998,14 +2034,14 @@ export default function Home() {
           {messages.length > 0 && conversation && <button type="button" className={`surface-action icon-only ${activityHidden ? "active" : ""}`} title={activityHidden ? c.showActivity : c.hideActivity} aria-label={activityHidden ? c.showActivity : c.hideActivity} aria-pressed={activityHidden} onClick={() => setHiddenActivityChats((current) => ({ ...current, [conversation.id]: !current[conversation.id] }))}>{activityHidden ? <EyeOff size={16} /> : <Eye size={16} />}</button>}
         </div>}
 
-        <div className="conversation-stage">
+        <div className="conversation-stage" hidden={agentOpen && agentView === "tasks"}>
           {!messages.length && !agentOpen ? <div className="idle-center"><div key={temporaryActive ? "temporary" : "regular"} className={`welcome ${modeSwapped ? "mode-swap" : ""}`}><h1>{agentOpen ? (locale === "ko" ? "무엇을 맡길까요?" : "What should I take care of?") : temporaryActive ? c.temporaryGreeting : greeting}</h1><p>{agentOpen ? (locale === "ko" ? "일정·메일 확인, 알림 예약, 사이트·채널 추적처럼 계속 돌봐야 하는 일을 맡겨 보세요." : "Hand over ongoing work: checking schedules and mail, reminders, watching sites and channels.") : temporaryActive ? c.temporaryChatHint : c.welcome}</p></div><Composer hideTools={agentOpen} c={c} organizationNotice={config.organizationMode === true && !temporaryActive} appearance={appearance} draft={draft} setDraft={setDraft} sendMessage={sendMessage} keyDown={handleComposerKeyDown} isGenerating={isGenerating} repetition={visibleRepetition} onRepetitionStop={() => void stopRepeatingResponse(false)} onRepetitionRetry={() => void stopRepeatingResponse(true)} onRepetitionIgnore={ignoreRepetition} queuedPrompts={queuedPrompts} onRemoveQueuedPrompt={removeQueuedPrompt} selectedModel={selectedModel} models={config.models} selectedPreset={selectedPreset} contextBreakdown={contextBreakdown} lmfCache={lmfCache && lmfCache.modelId === selectedModel?.id && lmfCache.conversationId === conversation?.id ? lmfCache : undefined} onContextOpen={() => { if (!isGenerating) void refreshRouting(selectedModel?.id, selectedAliasBase?.id, conversation?.id, "next"); }} harnessSettings={config.harnessSettings} presetOpen={presetMenuOpen} setPresetOpen={setPresetMenuOpen} setPreset={setSelectedPresetId} defaultReasoningPresetId={config.preferences.defaultReasoningPresetId} setDefaultReasoning={() => void setDefaultSelection("reasoning")} rememberReasoning={rememberReasoning} onEditSystemPrompt={canEditSystemPrompt ? () => { setPresetMenuOpen(false); setSystemPromptOpen(true); } : undefined} roleTurns={roleTurnsAvailable && selectedModel ? readRoleTurns(sessionPrompts, selectedModel.id).enabled : undefined} onToggleRoleTurns={() => void toggleRoleTurns()} error={error} clearError={() => setError("")} notice={notice} clearNotice={() => setNotice("")} attachments={draftAttachments} maxAttachments={config.toolSettings.maxAttachmentsPerMessage} uploadingImages={uploadingImages} onFiles={uploadImages} onOpenStorage={()=>setStoragePickerOpen(true)} onRemoveAttachment={removeDraftAttachment} pendingChoice={pendingChoice} pendingApproval={pendingApproval} onChoiceSubmit={submitToolInput} sendHeld={sendHeld} switchNotice={presetMenuOpen ? "" : switchNotice} /></div> : <>
             <div className="thread-shell">
               <div className={`thread ${activityHidden ? "activity-hidden" : ""}`} ref={threadRef} onScroll={handleThreadScroll} aria-live="polite">
                 {contextViewOpen ? <ContextView ko={locale === "ko"} messages={messages} state={branchContext} includeReasoning={rememberReasoning} systemPrompt={selectedSystemPrompt} summaryEditing={contextSummaryEditing} setSummaryEditing={setContextSummaryEditing} onSave={saveContextState} confirm={askConfirm} onClose={() => setContextViewOpen(false)} /> : <>
                 {agentOpen && !visibleTranscript.length && <div className="agent-empty welcome"><h1>{locale === "ko" ? "무엇을 맡길까요?" : "What should I take care of?"}</h1><p>{locale === "ko" ? "일정·메일 확인, 알림 예약, 사이트·채널 추적처럼 계속 돌봐야 하는 일을 맡겨 보세요." : "Hand over ongoing work: checking schedules and mail, reminders, watching sites and channels."}</p></div>}
                 {hiddenMessageCount > 0 && <button className="load-earlier" onClick={loadEarlierMessages}>{c.loadEarlier} · {hiddenMessageCount}</button>}
-                <A2uiConversation value={a2uiConversation}>{renderedMessages.map((message) => <Message onToolInput={submitToolInput} agentMode={agentOpen} agentRunId={agentRunOf.get(message.id)} c={c} locale={locale} key={message.id} message={message} waitProgress={pendingWait?.messageId === message.id ? pendingWait.progress : undefined} waitPhase={isGenerating && pendingWait?.messageId === message.id ? pendingWait.phase : undefined} waitStartedAt={pendingWait?.messageId === message.id ? pendingWait.startedAt : undefined} renderStrikethrough={config.preferences.renderStrikethrough !== false} appearance={appearance} pending={isGenerating && message.id === messages[messages.length - 1]?.id} revisions={messageRevisions.get(message.revisionGroupId || message.id) || []} onFork={editUserRequest} onEditAssistant={editAssistantResponse} onEditArtifact={(eventId,artifact)=>void editArtifact(message.id,eventId,artifact)} onRegenerate={regenerateAssistantMessage} onRegenerateUser={regenerateUserMessage} onDeleteUser={deleteUserMessage} onRevision={(branchId) => void switchBranch(branchId)} />)}</A2uiConversation>
+                <AgentThreadProvider value={agentOpen ? agentThread : null}><A2uiConversation value={a2uiConversation}>{renderedMessages.map((message) => <Message onToolInput={submitToolInput} agentMode={agentOpen} agentRunId={agentRunOf.get(message.id)} c={c} locale={locale} key={message.id} message={message} waitProgress={pendingWait?.messageId === message.id ? pendingWait.progress : undefined} waitPhase={isGenerating && pendingWait?.messageId === message.id ? pendingWait.phase : undefined} waitStartedAt={pendingWait?.messageId === message.id ? pendingWait.startedAt : undefined} renderStrikethrough={config.preferences.renderStrikethrough !== false} appearance={appearance} pending={isGenerating && message.id === messages[messages.length - 1]?.id} revisions={messageRevisions.get(message.revisionGroupId || message.id) || []} onFork={editUserRequest} onEditAssistant={editAssistantResponse} onEditArtifact={(eventId,artifact)=>void editArtifact(message.id,eventId,artifact)} onRegenerate={regenerateAssistantMessage} onRegenerateUser={regenerateUserMessage} onDeleteUser={deleteUserMessage} onRevision={(branchId) => void switchBranch(branchId)} />)}</A2uiConversation></AgentThreadProvider>
                 {manualCompaction && manualCompaction.key === `${conversation?.id}:${activeBranch?.id}` && <div className="message-row assistant-message manual-compaction"><CompactionStep c={c} locale={locale} step={manualCompaction.step} live={manualCompaction.live} /></div>}
                 </>}
               </div>
@@ -2020,9 +2056,7 @@ export default function Home() {
       {searching && <HistorySearch ko={locale === "ko"} onClose={() => setSearching(false)} onSelect={(id, branchId) => { setSearching(false); void loadConversation(id, true, false, branchId); }} />}
       {agentDialog && agentState?.settings && (agentDialog.kind === "settings"
         ? <AgentSettingsDialog ko={locale === "ko"} state={agentState} models={agentModels} onClose={() => setAgentDialog(null)} onSaved={() => { agentRevisionRef.current = undefined; agentSyncRef.current(); }} />
-        : agentDialog.kind === "runs"
-          ? <AgentRunsDialog ko={locale === "ko"} initialRunId={agentDialog.runId} onClose={() => setAgentDialog(null)} onChanged={() => agentSyncRef.current()} />
-          : agentDialog.kind === "schedule"
+        : agentDialog.kind === "schedule"
             ? (() => { const schedule = [...(agentState.reminders || []), ...(agentState.recurring || [])].find(item => item.id === agentDialog.runId); return schedule ? <ScheduleDialog key={schedule.id} ko={locale === "ko"} schedule={schedule} state={agentState} models={agentModels} onClose={() => setAgentDialog(null)} onChanged={() => { agentRevisionRef.current = undefined; agentSyncRef.current(); }} /> : null; })()
             : <WorkboardDialog ko={locale === "ko"} initialKind={agentDialog.kind} onClose={() => setAgentDialog(null)} onChanged={() => agentSyncRef.current()} />)}
       {storageOpen && <StorageManager ko={locale === "ko"} onClose={() => setStorageOpen(false)} onOpenConversation={id=>void loadConversation(id)} onConversationsChanged={()=>void managedChatsChanged()} />}
@@ -2728,20 +2762,24 @@ function Message({ c, locale, message, waitPhase, waitStartedAt, waitProgress, r
   const uiCallShown = (message.toolEvents || []).some(event => transcriptCardFor(event.name) === "a2ui" && (event.status === "calling" || event.status === "waiting"));
   const waitStatus = pending && waitPhase === "creating-ui" ? (uiCallShown ? null : <A2uiDrawing ko={locale === "ko"} />) : pending && waitPhase ? <div className="chat-wait-status" role="status" aria-live="polite">{waitProgress !== undefined && ["donut", "both"].includes(appearance.lmStudioProgress) ? <svg className="status-donut" viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="8" /><circle cx="10" cy="10" r="8" pathLength="100" strokeDasharray={`${waitProgress} 100`} /></svg> : <LoaderCircle className="spin" size={16} />}<span>{waitPhase === "processing-prompt" ? <PromptWaitLabel locale={locale} startedAt={waitStartedAt} /> : chatWaitLabel(waitPhase, locale)}{waitProgress !== undefined && ["percent", "both"].includes(appearance.lmStudioProgress) && <span className="status-percent"> {waitProgress}%</span>}</span></div> : null;
   // Holding a model reply on a touch screen selects its text; the footer already carries every action the old sheet offered.
-  return <div className="message-row assistant-message" data-message-id={message.id}>
+  // A task's notice in the agent chat: its thread header in place of the bold title line.
+  const threadNotice = agentMode && message.agentKind === "notice" && message.agentRunId && readThreadNotice(message.content) ? true : false;
+  return <div className={`message-row assistant-message ${threadNotice ? "agent-thread-notice" : ""}`} data-message-id={message.id}>
     {message.attachments?.length ? <AssistantAttachmentGallery attachments={message.attachments} /> : null}
-    {steps.map((step, index) => {
+    {threadNotice ? <TaskNotice message={message}>{body => body ? <div className="assistant-copy markdown-body"><ChatMarkdown text={body} c={c} renderStrikethrough={renderStrikethrough} onImagePreview={setImagePreview} fadeDurationMs={0} /></div> : null}</TaskNotice> : steps.map((step, index) => {
       if (step.kind === "reasoning") return <ReasoningStep key={index} c={c} locale={locale} text={wholeReasoning ? displayedReasoning : step.text} seconds={step.seconds} startedAt={step.startedAt} promptSeconds={step.promptSeconds} promptStageStartedAt={index === lastReasoningIndex ? promptStageStartedAt : undefined} appearance={appearance} live={pending && Boolean(step.live)} />;
       if (step.kind === "compaction") return <CompactionStep key={index} c={c} locale={locale} step={step} live={pending && Boolean(step.live) && step.seconds === undefined} />;
       if (step.kind === "tools") {
         const events = stepToolEvents(step.ids, message.toolEvents);
-        const tools = events.filter((event) => !transcriptCardFor(event.name) && secureInputTool(event.name) !== "request");
+        // In the agent chat a started subagent shows as a link to its task's thread, and a suggestion as its card.
+        const agentCards = agentMode ? events.filter(event => event.name === "spawn_subagent" || event.name === "suggest_action") : [];
+        const tools = events.filter((event) => !transcriptCardFor(event.name) && secureInputTool(event.name) !== "request" && !agentCards.includes(event));
         const inputs = events.filter(event => secureInputTool(event.name) === "request");
         const answered = events.filter((event) => transcriptCardFor(event.name) === "multiple-choice" && event.status === "completed");
         const artifacts=events.filter(event=>transcriptCardFor(event.name)==="artifact"&&event.status==="completed");
         const creatingArtifacts=pending?events.filter(event=>transcriptCardFor(event.name)==="artifact"&&["calling","waiting"].includes(event.status)):[];
         const generatedUi = events.filter(event => transcriptCardFor(event.name) === "a2ui");
-        return <div key={index} className="transcript-tools">{generatedUi.map(event => <A2uiEventCard key={event.id} event={event} />)}{tools.length ? <ToolActivityGroup c={c} locale={locale} events={tools} /> : null}{inputs.map(event => <SecureInputCard key={event.id} event={event} ko={locale === "ko"} onSubmit={pending && onToolInput ? value => onToolInput(event.id, value) : undefined} />)}{answered.map((event) => <MultipleChoiceResponse key={event.id} event={event} />)}{artifacts.map(event=><ArtifactCard key={event.id} event={event} locale={locale} onSave={artifact=>onEditArtifact(event.id,artifact)}/>)}{creatingArtifacts.map(event=><div key={event.id} className="artifact-card artifact-card-pending" role="status" aria-live="polite"><LoaderCircle className="spin" size={20}/><div className="artifact-card-label"><strong>{chatWaitLabel("creating-artifact", locale)}</strong><small>{typeof (event.arguments as {title?:unknown}|undefined)?.title==="string"?String((event.arguments as {title:string}).title):"…"}</small></div></div>)}</div>;
+        return <div key={index} className="transcript-tools">{generatedUi.map(event => <A2uiEventCard key={event.id} event={event} />)}{tools.length ? <ToolActivityGroup c={c} locale={locale} events={tools} /> : null}{agentCards.map(event => event.name === "suggest_action" ? <SuggestionEventCard key={event.id} event={event} /> : <ThreadChip key={event.id} runId={(event.result as { id?: string } | undefined)?.id} title={String((event.arguments as { title?: unknown } | undefined)?.title || "")} />)}{inputs.map(event => <SecureInputCard key={event.id} event={event} ko={locale === "ko"} onSubmit={pending && onToolInput ? value => onToolInput(event.id, value) : undefined} />)}{answered.map((event) => <MultipleChoiceResponse key={event.id} event={event} />)}{artifacts.map(event=><ArtifactCard key={event.id} event={event} locale={locale} onSave={artifact=>onEditArtifact(event.id,artifact)}/>)}{creatingArtifacts.map(event=><div key={event.id} className="artifact-card artifact-card-pending" role="status" aria-live="polite"><LoaderCircle className="spin" size={20}/><div className="artifact-card-label"><strong>{chatWaitLabel("creating-artifact", locale)}</strong><small>{typeof (event.arguments as {title?:unknown}|undefined)?.title==="string"?String((event.arguments as {title:string}).title):"…"}</small></div></div>)}</div>;
       }
       const live = index === liveContentIndex && pending;
       const body = step.text;
@@ -2751,7 +2789,7 @@ function Message({ c, locale, message, waitPhase, waitStartedAt, waitProgress, r
     {waitStatus}
     {!steps.length && (pending && !waitingForChoice && !waitPhase ? <div className="assistant-copy markdown-body"><span className="typing"><i /><i /><i /></span></div> : null)}
     {editing && <TextDialog ko={locale === "ko"} title={c.editResponse} value={message.content} multiline saveLabel={c.saveEdit} saveIcon={<Check size={14} />} cancelLabel={c.cancel} onClose={() => setEditing(false)} onSave={(value) => { onEditAssistant(message.id, value); setEditing(false); }} />}
-    {!pending && <div className="assistant-footer"><div className="assistant-actions">{agentMode && <AgentMessageTime locale={locale} message={message} />}{!agentMode && <button className="message-action-button" title={c.regenerate} aria-label={c.regenerate} onClick={() => onRegenerate(message.id)}><RefreshCw size={14} /></button>}{message.content && <button className="message-action-button" title={c.copy} aria-label={c.copy} onClick={() => void copyTextToClipboard(message.content)}><Copy size={14} /></button>}{!agentMode && <button className="message-action-button" title={c.editResponse} aria-label={c.editResponse} onClick={() => setEditing(true)}><Pencil size={14} /></button>}{agentMode && message.agentKind === "notice" && <span className="agent-notice-badge"><BellRing size={12} />{locale === "ko" ? "에이전트 알림" : "Agent notice"}</span>}</div><RevisionNavigator c={c} messageId={message.id} revisions={revisions} onRevision={onRevision} />{agentMode && agentRunId && <AgentRunStats locale={locale} runId={agentRunId} />}<MessageTokenStats c={c} locale={locale} message={message} /></div>}
+    {!pending && <div className="assistant-footer"><div className="assistant-actions">{agentMode && <AgentMessageTime locale={locale} message={message} />}{!agentMode && <button className="message-action-button" title={c.regenerate} aria-label={c.regenerate} onClick={() => onRegenerate(message.id)}><RefreshCw size={14} /></button>}{message.content && <button className="message-action-button" title={c.copy} aria-label={c.copy} onClick={() => void copyTextToClipboard(message.content)}><Copy size={14} /></button>}{!agentMode && <button className="message-action-button" title={c.editResponse} aria-label={c.editResponse} onClick={() => setEditing(true)}><Pencil size={14} /></button>}{agentMode && message.agentKind === "notice" && !threadNotice && <span className="agent-notice-badge"><BellRing size={12} />{locale === "ko" ? "에이전트 알림" : "Agent notice"}</span>}</div><RevisionNavigator c={c} messageId={message.id} revisions={revisions} onRevision={onRevision} />{agentMode && agentRunId && <AgentRunStats locale={locale} runId={agentRunId} />}<MessageTokenStats c={c} locale={locale} message={message} /></div>}
     {actions}{imagePreview&&<ImageLightbox src={imagePreview.src} alt={imagePreview.alt} onClose={()=>setImagePreview(undefined)}/>}
   </div>;
 }

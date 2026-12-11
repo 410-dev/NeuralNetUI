@@ -11,20 +11,23 @@ import { SelectMenu } from "./select-menu";
 import { isNativeShell, nativePush } from "@/lib/native-bridge";
 import { BUILTIN_TOOL_PROVIDERS } from "@/lib/tools/catalog";
 import { AGENT_UI_SKILL } from "@/lib/agent/policy";
-import type { ModelConfig, StoredMessage } from "@/lib/types";
+import type { ModelConfig } from "@/lib/types";
+import type { AgentTaskView } from "./agent-tasks";
 
 export type AgentDecision = "allow" | "ask";
 export type AgentToolRule = { read?: AgentDecision; write?: AgentDecision; tools?: Record<string, AgentDecision> };
 export type AgentClientSettings = { enabled: boolean; modelId?: string; subagentModelId?: string; heartbeatMinutes: number; instructions: string; mainPrompt?: string; subagentTemplate?: string; toolState?: ToolState; timeZone?: string; compactPercent: number; toolTimeoutMinutes: number; toolRules: Record<string, AgentToolRule> };
 const RULE_ICONS: Record<ToolIcon, typeof Wrench> = { search: Globe2, link: Link2, braces: Braces, clock: Clock3, "map-pin": MapPin, "hard-drive": HardDrive, "list-checks": ListChecks, code: Code2, cable: Cable, wrench: Wrench, globe: Globe2, video: Video, monitor: Monitor, layout: LayoutTemplate };
 
-export type AgentRunView = { id: string; kind: "task" | "heartbeat" | "schedule"; title: string; instructions: string; status: "queued" | "running" | "waiting" | "completed" | "failed" | "cancelled"; result?: string; error?: string; conversationId?: string; createdAt: string; startedAt?: string; finishedAt?: string };
+export type AgentRunView = { id: string; kind: "task" | "heartbeat" | "schedule"; title: string; instructions: string; status: "queued" | "running" | "waiting" | "needs_input" | "completed" | "failed" | "cancelled"; result?: string; error?: string; conversationId?: string; createdAt: string; startedAt?: string; finishedAt?: string };
 export type AgentScheduleView = { id: string; kind: "once" | "recurring"; title: string; instructions: string; nextRunAt?: string; intervalMinutes?: number; enabled: boolean; lastRunAt?: string; modelId?: string; reasoningPresetId?: string; tools?: string[] };
 export type AgentState = {
   access: { enabled: boolean; minIntervalMinutes: number };
   revision?: number; conversationId?: string; settings?: AgentClientSettings; mainBusy?: boolean;
   nextHeartbeatAt?: string | null; activeRuns?: AgentRunView[]; reminders?: AgentScheduleView[]; recurring?: AgentScheduleView[];
   counts?: { memories: number; events: number; todos: number }; push?: { publicKey: string; devices: number };
+  /** The task board: runs the person asked for and runs that need them, newest change first. */
+  tasks?: AgentTaskView[];
 };
 type ItemKind = "memory" | "event" | "todo";
 type AgentItem = { id: string; kind: ItemKind; title: string; body?: string; status?: string; startsAt?: string; endsAt?: string; updatedAt: string };
@@ -39,7 +42,7 @@ async function api<T>(url: string, init?: RequestInit): Promise<T> {
 
 const when = (value: string | undefined | null, ko: boolean) => value ? new Date(value).toLocaleString(ko ? "ko-KR" : "en-US", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "";
 const minutesLabel = (minutes: number, ko: boolean) => minutes % 1440 === 0 ? (ko ? `${minutes / 1440}일` : `${minutes / 1440} d`) : minutes % 60 === 0 ? (ko ? `${minutes / 60}시간` : `${minutes / 60} h`) : (ko ? `${minutes}분` : `${minutes} min`);
-const runStatus = (status: AgentRunView["status"], ko: boolean) => ({ queued: ko ? "대기열" : "Queued", running: ko ? "실행 중" : "Running", waiting: ko ? "승인 대기" : "Needs approval", completed: ko ? "완료" : "Done", failed: ko ? "실패" : "Failed", cancelled: ko ? "취소됨" : "Cancelled" })[status];
+const runStatus = (status: AgentRunView["status"], ko: boolean) => ({ queued: ko ? "대기열" : "Queued", running: ko ? "실행 중" : "Running", waiting: ko ? "승인 대기" : "Needs approval", needs_input: ko ? "입력 필요" : "Needs input", completed: ko ? "완료" : "Done", failed: ko ? "실패" : "Failed", cancelled: ko ? "취소됨" : "Cancelled" })[status];
 const runKind = (kind: AgentRunView["kind"], ko: boolean) => ({ task: ko ? "작업" : "Task", heartbeat: ko ? "주기 점검" : "Periodic check", schedule: ko ? "예약 작업" : "Scheduled" })[kind];
 
 /** Re-renders every few seconds so relative times stay current. */
@@ -93,7 +96,7 @@ export function AgentControlPanel({ ko, state, cache, onOpen, onChanged, docked 
     </Section>}
     <div className="agent-panel-links">
       <button type="button" onClick={() => onOpen("settings")}><Settings size={15} />{ko ? "에이전트 설정" : "Agent settings"}<ChevronRight size={14} /></button>
-      <button type="button" onClick={() => onOpen("runs")}><History size={15} />{ko ? "서브에이전트 기록" : "Subagent history"}<ChevronRight size={14} /></button>
+      <button type="button" onClick={() => onOpen("runs")}><History size={15} />{ko ? "작업 목록" : "Tasks"}<ChevronRight size={14} /></button>
       <button type="button" onClick={() => onOpen("context")}><Layers size={15} />{ko ? "컨텍스트 열어보기" : "View context"}<ChevronRight size={14} /></button>
     </div>
   </div>;
@@ -430,76 +433,6 @@ function ExceptionAdder({ ko, onAdd }: { ko: boolean; onAdd: (name: string) => v
 }
 
 /** Subagent history: running, waiting and finished runs, and each run's transcript with any approval it waits for. */
-export function AgentRunsDialog({ ko, initialRunId, onClose, onChanged }: { ko: boolean; initialRunId?: string; onClose: () => void; onChanged: () => void }) {
-  const [filter, setFilter] = useState<"all" | "active" | "finished">("all");
-  const [page, setPage] = useState(1);
-  const [list, setList] = useState<{ runs: AgentRunView[]; pageCount: number; total: number }>();
-  const [selected, setSelected] = useState(initialRunId);
-  useEffect(() => {
-    let stop = false;
-    const load = () => api<{ runs: AgentRunView[]; pageCount: number; total: number }>(`/api/agent/runs?page=${page}${filter === "all" ? "" : `&status=${filter}`}`).then(body => { if (!stop) setList(body); }).catch(() => undefined);
-    void load(); const timer = window.setInterval(load, 4000);
-    return () => { stop = true; window.clearInterval(timer); };
-  }, [filter, page]);
-  if (selected) return <RunDetail ko={ko} runId={selected} onBack={() => setSelected(undefined)} onClose={onClose} onChanged={onChanged} />;
-  return <Dialog ko={ko} title={ko ? "서브에이전트 기록" : "Subagent history"} subtitle={list ? (ko ? `총 ${list.total}개` : `${list.total} total`) : undefined} onClose={onClose} wide footer={list && list.pageCount > 1 ? <nav className="audit-pager"><button disabled={page <= 1} onClick={() => setPage(page - 1)}><ChevronLeft size={16} /></button><span>{page} / {list.pageCount}</span><button disabled={page >= list.pageCount} onClick={() => setPage(page + 1)}><ChevronRight size={16} /></button></nav> : undefined}>
-    <nav className="agent-tabs">{(["all", "active", "finished"] as const).map(item => <button key={item} type="button" className={filter === item ? "active" : ""} onClick={() => { setFilter(item); setPage(1); }}>{item === "all" ? (ko ? "전체" : "All") : item === "active" ? (ko ? "진행 중" : "In progress") : (ko ? "끝남" : "Finished")}</button>)}</nav>
-    {!list ? <p className="agent-panel-empty"><LoaderCircle size={14} className="spin" /></p> : !list.runs.length ? <p className="agent-panel-empty">{ko ? "기록이 없습니다." : "No runs yet."}</p> : <ul className="agent-run-list">{list.runs.map(run => <li key={run.id}><button type="button" onClick={() => setSelected(run.id)}><span><strong>{run.title}</strong><small>{runKind(run.kind, ko)} · {when(run.createdAt, ko)}</small></span><em className={`agent-run-status ${run.status}`}>{runStatus(run.status, ko)}</em><ChevronRight size={15} /></button></li>)}</ul>}
-  </Dialog>;
-}
-
-type ToolEventView = { id: string; name: string; status: string; arguments?: Record<string, unknown>; result?: unknown };
-
-function RunDetail({ ko, runId, onBack, onClose, onChanged }: { ko: boolean; runId: string; onBack: () => void; onClose: () => void; onChanged: () => void }) {
-  const [data, setData] = useState<{ run: AgentRunView; conversation: { id: string; branches: Array<{ messages: StoredMessage[] }> } | null }>();
-  const [error, setError] = useState("");
-  useEffect(() => {
-    let stop = false;
-    const load = () => api<typeof data>(`/api/agent/runs/${runId}`).then(body => { if (!stop) setData(body); }).catch(caught => setError(caught.message));
-    void load(); const timer = window.setInterval(load, 3000);
-    return () => { stop = true; window.clearInterval(timer); };
-  }, [runId]);
-  const live = data?.run && ["queued", "running", "waiting"].includes(data.run.status);
-  const [streamed, setStreamed] = useState<StoredMessage>();
-  useEffect(() => {
-    // A running run's reply streams from its chat job; finished runs read the saved transcript.
-    if (!live || !data?.run.conversationId) { setStreamed(undefined); return; }
-    const controller = new AbortController();
-    void (async () => {
-      try {
-        const response = await fetch(`/api/chat/${data.run.conversationId}`, { signal: controller.signal, cache: "no-store" });
-        if (!response.ok || !response.body) return;
-        const reader = response.body.getReader(); const decoder = new TextDecoder(); let buffer = "";
-        for (;;) { const { value, done } = await reader.read(); if (done) break; buffer += decoder.decode(value, { stream: true }); const records = buffer.split(/\r?\n\r?\n/); buffer = records.pop() || ""; for (const record of records) { const line = record.split(/\r?\n/).find(item => item.startsWith("data:")); if (!line) continue; try { setStreamed(JSON.parse(line.slice(5)).message); } catch { /* partial */ } } }
-      } catch { /* closed */ }
-    })();
-    return () => controller.abort();
-  }, [live, data?.run.conversationId]);
-  const decide = async (eventId: string, decision: "approve" | "reject") => {
-    if (!data?.run.conversationId) return;
-    await fetch(`/api/chat/${data.run.conversationId}/input`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ toolCallId: eventId, value: { decision } }) }).catch(() => undefined);
-    onChanged();
-  };
-  const cancel = async () => { await api("/api/agent/runs", { method: "POST", body: JSON.stringify({ action: "cancel", id: runId }) }).catch(() => undefined); onChanged(); };
-  const cancelTool = async (toolCallId: string) => { if (data?.run.conversationId) await api(`/api/chat/${data.run.conversationId}/tool-cancel`, { method: "POST", body: JSON.stringify({ toolCallId }) }).catch(() => undefined); };
-  const saved = data?.conversation?.branches[0]?.messages || [];
-  const messages = streamed ? [...saved.filter(message => message.id !== streamed.id), streamed] : saved;
-  return <Dialog ko={ko} title={data?.run.title || (ko ? "서브에이전트" : "Subagent")} subtitle={data ? `${runKind(data.run.kind, ko)} · ${runStatus(data.run.status, ko)} · ${when(data.run.createdAt, ko)}` : undefined} onClose={onClose} onBack={onBack} wide footer={live ? <button type="button" className="danger-button" onClick={() => void cancel()}><Square size={13} />{ko ? "중지" : "Stop"}</button> : undefined}>
-    {error && <p className="settings-notice">{error}</p>}
-    {!data ? <p className="agent-panel-empty"><LoaderCircle size={14} className="spin" /></p> : <div className="agent-transcript">
-      {data.run.error && <p className="agent-transcript-error">{data.run.error}</p>}
-      {messages.map(message => <article key={message.id} className={`agent-transcript-message ${message.role}`}>
-        <header>{message.role === "user" ? (ko ? "지시" : "Instructions") : (ko ? "서브에이전트" : "Subagent")}</header>
-        {(message.toolEvents as ToolEventView[] | undefined)?.map(event => <div key={event.id} className={`agent-tool-event ${event.status}`}>
-          <span><code>{event.name}</code><em>{event.status}</em>{event.status === "calling" && <button type="button" className="tool-cancel" onClick={() => void cancelTool(event.id)}><X size={12} />{ko ? "도구 취소" : "Cancel tool"}</button>}</span>
-          {event.status === "waiting" && <span className="agent-tool-approval"><small>{ko ? "이 도구를 써도 될까요?" : "May the subagent use this tool?"}</small><button type="button" className="secondary-button" onClick={() => void decide(event.id, "reject")}>{ko ? "거절" : "Reject"}</button><button type="button" className="save-button" onClick={() => void decide(event.id, "approve")}>{ko ? "승인" : "Approve"}</button></span>}
-        </div>)}
-        {message.content && <div className="agent-transcript-text">{message.content}</div>}
-      </article>)}
-    </div>}
-  </Dialog>;
-}
-
 // ------------------------------------------------------------------ push subscription helpers
 
 function base64Key(value: string) {
