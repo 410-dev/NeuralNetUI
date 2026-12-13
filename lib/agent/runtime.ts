@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { readHiddenModelIds } from "../hidden-models";
+import { readUserPreferences } from "../auth";
 import { readConfig } from "../config";
 import { db } from "../database";
 import { readConversation, writeConversation } from "../conversations";
@@ -91,8 +93,10 @@ export function updateAgentSettings(userId: string, patch: Partial<AgentSettings
 async function agentModel(userId: string, preferred: string | undefined, aliasBaseModelId?: string): Promise<{ model: ModelConfig; aliasBaseModelId?: string }> {
   const config = await readConfig();
   const { assertPlanAccess } = await import("../plans");
+  // A model the person hid for themselves is never used for them, by the chat or by the agent.
+  const hidden = readHiddenModelIds(readUserPreferences(userId));
   const usable = (model: ModelConfig | undefined) => {
-    if (!model || model.visible === false || model.imageGeneration || !agentModelAllowed(model, config.models)) return false;
+    if (!model || model.visible === false || model.imageGeneration || !agentModelAllowed(model, config.models) || hidden.includes(model.id)) return false;
     if (model.isAlias && model.ownerId && model.ownerId !== userId && model.isPublic !== true) return false;
     const base = model.isAlias ? config.models.find(item => !item.isAlias && (item.id === model.sourceModel || item.sourceModel === model.sourceModel)) : model;
     try { assertPlanAccess(userId, model.id, model.sourceModel); return Boolean(base && connectionForModel(config.connections, base)); } catch { return false; }
@@ -100,7 +104,7 @@ async function agentModel(userId: string, preferred: string | undefined, aliasBa
   const prefs = (db.prepare("SELECT preferences FROM users WHERE id = ?").get(userId) as { preferences?: string } | undefined)?.preferences;
   let defaultId: string | undefined; try { defaultId = JSON.parse(prefs || "{}").defaultModelId; } catch { /* none */ }
   const model = [preferred, defaultId].map(value => config.models.find(item => item.id === value)).find(usable) ?? config.models.find(usable);
-  if (!model) throw new Error("No model is available to the agent: an administrator has to switch on \"Usable by the agent\" for a model on this plan.");
+  if (!model) throw new Error(hidden.length ? "No model is available to the agent: every model it may use is hidden for this account (Settings > Models > Hide model), or an administrator has not switched on \"Usable by the agent\" for one on this plan." : "No model is available to the agent: an administrator has to switch on \"Usable by the agent\" for a model on this plan.");
   return { model, aliasBaseModelId: model.id === preferred ? aliasBaseModelId : undefined };
 }
 

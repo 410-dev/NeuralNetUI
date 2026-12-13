@@ -1,4 +1,5 @@
 import { progressEvent } from "./inference-progress";
+import { HIDDEN_MODEL_ERROR, modelHiddenFor } from "./hidden-models";
 import { readRoleTurns, wrapUserTurn, type RoleTurns } from "./role-turns";
 import { nativeChatResponse, observeLmStudioPrefill } from "./lm-studio-progress";
 import { CONTINUE_AFTER_DROP_PROMPT, contextOverflowDetails, DEFAULT_HARNESS_SETTINGS, estimateTokens, measuredContextInput, projectedInputTokens, rollingMessages, contextThresholdReached, usesCompactionThreshold, VISUAL_TOOL_CONTENT_PREFIX } from "./harness";
@@ -87,6 +88,7 @@ export type StartChatJobInput = {
 export function runtimeModel(config: Awaited<ReturnType<typeof readConfig>>, input: Pick<StartChatJobInput, "modelId" | "aliasBaseModelId">, userId: string) {
   const selected = config.models.find(model => model.id === input.modelId);
   if (!selected || !canUseModel(selected, { id: userId } as never)) throw new Error("The selected model is unavailable.");
+  if (modelHiddenFor(userId, selected.id)) throw new Error(HIDDEN_MODEL_ERROR);
   if (!selected.isAlias) return { selected, model: selected, base: selected };
   const base = aliasBaseModel(selected, config.models, input.aliasBaseModelId);
   if (!base || input.aliasBaseModelId && base.id !== input.aliasBaseModelId || base.visible === false || !canUseModel(base, { id: userId } as never)) throw new Error("The selected alias base model is unavailable.");

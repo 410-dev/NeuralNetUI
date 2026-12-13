@@ -292,6 +292,8 @@ export interface AppConfig {
     modelSystemPrompts?: Record<string, string>;
     /** The account's own inference parameters per model and template; used only while accounts may change them. */
     modelSamplingParams?: PersonalSampling;
+    /** Models this account hid for itself: out of its pickers and agent, and refused when requested. */
+    hiddenModelIds?: string[];
   };
   /** Workspace-wide, never overridden per account. */
   loginAppearance: LoginAppearance;

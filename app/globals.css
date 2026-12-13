@@ -2675,3 +2675,6 @@ select:focus-visible {
   .task-row { padding: 12px 10px; }
 }
 .chat-surface.agent-docked .conversation-stage.agent-tasks-stage { padding-right: 16px; }
+/* A model this account hid for itself: greyed, not struck (struck means an administrator hid it for everyone). */
+.model-column-list button.dimmed strong, .model-column-list button.dimmed small { color: var(--dim); }
+.model-column-list button.dimmed svg { opacity: .55; }
