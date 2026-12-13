@@ -7,6 +7,7 @@ import { ArrowUp, Check, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, Ci
 import { choicePrefix, readChoice, readThreadNotice, suggestionOf } from "@/lib/agent/choice";
 import type { StoredMessage, ToolEvent } from "@/lib/types";
 import type { AgentScheduleView } from "./agent-panel";
+import { Collapse, motionClass, useSlidingThumb, type Motion } from "./motion";
 
 /** A run on the task board, as GET /api/agent lists it. */
 export type AgentTaskView = {
@@ -44,7 +45,7 @@ export function TaskStatusIcon({ phase, size = 18 }: { phase: TaskPhase; size?: 
     : phase === "review" ? <Circle size={size} />
     : phase === "failed" ? <CircleAlert size={size} />
     : phase === "done" ? <CircleCheck size={size} /> : <CircleSlash size={size} />;
-  return <span className={`task-status-icon ${phase}`} aria-hidden="true">{icon}</span>;
+  return <span key={phase} className={`task-status-icon ${phase}`} aria-hidden="true">{icon}</span>;
 }
 
 /** The line under a task's title: its question, its current stage, or its outcome. */
@@ -143,14 +144,17 @@ export function ChoiceCard({ ko, title, body, options, answered, disabled, onCho
   const [sent, setSent] = useState<string>();
   const [hidden, setHidden] = useState(false);
   const chosen = answered ?? sent;
-  if (hidden && !chosen) return <button type="button" className="choice-card-restore" onClick={() => setHidden(false)}>{ko ? "제안 다시 보기" : "Show suggestion"}</button>;
-  return <section className={`choice-card ${compact ? "compact" : ""} ${chosen ? "answered" : ""}`} aria-label={title}>
-    <header><strong>{title}</strong>{!chosen && onChoose && <button type="button" className="choice-card-close" aria-label={ko ? "닫기" : "Dismiss"} onClick={() => setHidden(true)}><X size={16} /></button>}</header>
-    {body && <p>{body}</p>}
-    {chosen
-      ? <div className="choice-card-answer"><Check size={14} />{chosen}</div>
-      : <div className={`choice-card-options count-${Math.min(options.length, 4)}`}>{options.map((option, index) => <button key={option} type="button" className={index === 0 ? "primary" : ""} disabled={disabled || !onChoose} onClick={() => { setSent(option); onChoose?.(option); }}>{option}</button>)}</div>}
-  </section>;
+  const dismissed = hidden && !chosen;
+  return <>
+    <Collapse open={!dismissed} className="choice-card-collapse"><section className={`choice-card ${compact ? "compact" : ""} ${chosen ? "answered" : ""}`} aria-label={title}>
+      <header><strong>{title}</strong>{!chosen && onChoose && <button type="button" className="choice-card-close" aria-label={ko ? "닫기" : "Dismiss"} onClick={() => setHidden(true)}><X size={16} /></button>}</header>
+      {body && <p>{body}</p>}
+      {chosen
+        ? <div key="answer" className="choice-card-answer"><Check size={14} />{chosen}</div>
+        : <div key="options" className={`choice-card-options count-${Math.min(options.length, 4)}`}>{options.map((option, index) => <button key={option} type="button" className={index === 0 ? "primary" : ""} disabled={disabled || !onChoose} onClick={() => { setSent(option); onChoose?.(option); }}>{option}</button>)}</div>}
+    </section></Collapse>
+    {dismissed && <button type="button" className="choice-card-restore" onClick={() => setHidden(false)}>{ko ? "제안 다시 보기" : "Show suggestion"}</button>}
+  </>;
 }
 
 /** suggest_action in the main chat. */
@@ -193,7 +197,14 @@ export function AgentTasksView({ ko, tasks, schedules, selectedId, onSelect, onO
   onSelect: (id: string | undefined) => void; onOpenChat: (runId: string) => void; onOpenSchedule: (id: string) => void; onChanged: () => void;
 }) {
   const [tab, setTab] = useState<BoardTab>("all");
+  const [tabMotion, setTabMotion] = useState<Motion>("none");
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({ done: true });
+  // How the last change of view moved, so the view that comes in slides from the right side.
+  const [motion, setMotion] = useState<Motion>("none");
+  const select = (id: string | undefined, how: Motion) => { setMotion(how); onSelect(id); };
+  const tabsRef = useSlidingThumb<HTMLElement>();
+  const TABS: BoardTab[] = ["all", "attention", "scheduled"];
+  const changeTab = (next: BoardTab) => { if (next === tab) return; setTabMotion(TABS.indexOf(next) > TABS.indexOf(tab) ? "next" : "prev"); setTab(next); };
   const now = useNow();
   const attention = tasks.filter(task => ATTENTION.has(taskPhase(task)));
   const working = tasks.filter(task => taskPhase(task) === "working");
@@ -201,10 +212,10 @@ export function AgentTasksView({ ko, tasks, schedules, selectedId, onSelect, onO
   // The order the detail's previous/next buttons walk: the list as shown.
   const order = tab === "attention" ? attention : tab === "all" ? [...attention, ...working, ...(collapsed.done ? [] : finished)] : [];
   const selected = selectedId ? tasks.find(task => task.id === selectedId) : undefined;
-  useEffect(() => { if (wide && !selectedId && tab !== "scheduled" && order[0]) onSelect(order[0].id); }, [wide, selectedId, tab, order, onSelect]);
+  useEffect(() => { if (wide && !selectedId && tab !== "scheduled" && order[0]) { setMotion("none"); onSelect(order[0].id); } }, [wide, selectedId, tab, order, onSelect]);
   const row = (task: AgentTaskView) => {
     const phase = taskPhase(task);
-    return <li key={task.id}><button type="button" className={`task-row ${selected?.id === task.id ? "active" : ""}`} onClick={() => onSelect(task.id)}>
+    return <li key={task.id}><button type="button" className={`task-row ${selected?.id === task.id ? "active" : ""}`} onClick={() => select(task.id, "forward")}>
       <TaskStatusIcon phase={phase} />
       <span className="task-row-text"><strong>{task.title}</strong><small><em className={`task-phase ${phase}`}>{phaseLabel(phase, ko, task.status)}</em>{taskSubtitle(task, ko) && <> · {taskSubtitle(task, ko)}</>}</small></span>
       <span className="task-row-meta">{ATTENTION.has(phase) && <i className="task-dot" aria-label={ko ? "확인 필요" : "Needs you"} />}<time>{relativeTime(task.updatedAt || task.createdAt, now, ko)}</time></span>
@@ -212,16 +223,16 @@ export function AgentTasksView({ ko, tasks, schedules, selectedId, onSelect, onO
   };
   const group = (key: string, title: string, list: AgentTaskView[]) => list.length ? <section className="task-group" key={key}>
     <button type="button" className="task-group-head" aria-expanded={!collapsed[key]} onClick={() => setCollapsed(value => ({ ...value, [key]: !value[key] }))}>{title}<span>· {list.length}</span><ChevronDown size={14} className={collapsed[key] ? "" : "open"} /></button>
-    {!collapsed[key] && <ul className="task-list">{list.map(row)}</ul>}
+    <Collapse open={!collapsed[key]}><ul className="task-list">{list.map(row)}</ul></Collapse>
   </section> : null;
   const list = <div className="task-board-list">
-    <nav className="task-tabs" aria-label={ko ? "작업 보기" : "Task views"}>
-      {(["all", "attention", "scheduled"] as const).map(item => <button key={item} type="button" className={tab === item ? "active" : ""} onClick={() => setTab(item)}>
+    <nav className="task-tabs sliding-tabs" ref={tabsRef} aria-label={ko ? "작업 보기" : "Task views"}>
+      {TABS.map(item => <button key={item} type="button" className={tab === item ? "active" : ""} onClick={() => changeTab(item)}>
         {item === "all" ? (ko ? "전체" : "All") : item === "attention" ? (ko ? "확인 필요" : "Needs you") : (ko ? "예약됨" : "Scheduled")}
         {item === "attention" && attention.length > 0 && <em>{attention.length}</em>}
       </button>)}
     </nav>
-    <div className="task-board-scroll">
+    <div className="task-board-scroll"><div key={tab} className={`task-tab-pane ${motionClass(tabMotion)}`}>
       {tab === "scheduled"
         ? schedules.length ? <ul className="task-list">{schedules.map(item => <li key={item.id}><button type="button" className={`task-row ${item.enabled ? "" : "off"}`} onClick={() => onOpenSchedule(item.id)}>
             <span className="task-status-icon scheduled" aria-hidden="true">{item.kind === "recurring" ? <Repeat size={17} /> : <Timer size={17} />}</span>
@@ -232,12 +243,13 @@ export function AgentTasksView({ ko, tasks, schedules, selectedId, onSelect, onO
           ? attention.length ? <ul className="task-list">{attention.map(row)}</ul> : <p className="task-empty">{ko ? "확인할 작업이 없습니다." : "Nothing needs you right now."}</p>
           : tasks.length ? <>{group("attention", ko ? "확인 필요" : "Needs you", attention)}{group("working", ko ? "진행 중" : "In progress", working)}{group("done", ko ? "끝남" : "Finished", finished)}</>
             : <p className="task-empty">{ko ? "아직 작업이 없습니다. 채팅에서 일을 맡기면 여기에서 진행 상황을 볼 수 있어요." : "No tasks yet. Hand something over in the chat and follow it here."}</p>}
-    </div>
+    </div></div>
   </div>;
   const index = selected ? order.findIndex(task => task.id === selected.id) : -1;
-  const detail = selected ? <TaskDetail key={selected.id} ko={ko} task={selected} wide={wide} position={index >= 0 ? { index, total: order.length } : undefined}
-    onBack={() => onSelect(undefined)} onStep={step => { const next = order[index + step]; if (next) onSelect(next.id); }} onOpenChat={() => onOpenChat(selected.id)} onChanged={onChanged} /> : null;
-  if (!wide) return <div className="task-board narrow">{detail ?? list}</div>;
+  const detail = selected ? <TaskDetail key={selected.id} motion={motion} ko={ko} task={selected} wide={wide} position={index >= 0 ? { index, total: order.length } : undefined}
+    onBack={() => select(undefined, "back")} onStep={step => { const next = order[index + step]; if (next) select(next.id, step > 0 ? "next" : "prev"); }} onOpenChat={() => onOpenChat(selected.id)} onChanged={onChanged} /> : null;
+  // On a phone the list and a task take the screen in turn; going back slides the list in from the left.
+  if (!wide) return <div className="task-board narrow">{detail ?? <div key="list" className={`task-board-list-shell ${motion === "back" ? "motion-back" : ""}`}>{list}</div>}</div>;
   return <div className="task-board wide">{list}<div className="task-board-detail">{detail ?? <div className="task-empty center"><MessagesSquare size={22} /><p>{ko ? "작업을 고르면 진행 상황과 대화가 여기에 표시됩니다." : "Pick a task to see its progress and thread."}</p></div>}</div></div>;
 }
 
@@ -246,13 +258,14 @@ const interval = (minutes: number, ko: boolean) => minutes % 1440 === 0 ? (ko ? 
 type RunDetailBody = { run: AgentTaskView; conversation: { id: string; branches: Array<{ messages: StoredMessage[] }> } | null };
 
 /** One task: where it stands, its stages, its thread with the person, and a reply box. */
-function TaskDetail({ ko, task, wide, position, onBack, onStep, onOpenChat, onChanged }: {
-  ko: boolean; task: AgentTaskView; wide: boolean; position?: { index: number; total: number };
+function TaskDetail({ ko, task, wide, position, onBack, onStep, onOpenChat, onChanged, motion }: {
+  motion: Motion; ko: boolean; task: AgentTaskView; wide: boolean; position?: { index: number; total: number };
   onBack: () => void; onStep: (step: number) => void; onOpenChat: () => void; onChanged: () => void;
 }) {
   const [data, setData] = useState<RunDetailBody>();
   const [streamed, setStreamed] = useState<StoredMessage>();
   const [stepsOpen, setStepsOpen] = useState(false);
+  const [instructionsOpen, setInstructionsOpen] = useState(false);
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
   const [error, setError] = useState("");
@@ -312,7 +325,7 @@ function TaskDetail({ ko, task, wide, position, onBack, onStep, onOpenChat, onCh
     onChanged();
   };
   const reviewable = phase === "review" || phase === "failed";
-  return <article className="task-detail">
+  return <article className={`task-detail ${motionClass(motion === "back" ? "none" : motion)}`}>
     <header className="task-detail-bar">
       {!wide && <button type="button" className="task-icon-button" onClick={onBack} aria-label={ko ? "목록으로" : "Back to tasks"}><ChevronLeft size={19} /></button>}
       {!wide && <span className="task-detail-bar-title"><strong>{run.title}</strong><small className={`task-phase ${phase}`}>{phaseLabel(phase, ko, run.status)}</small></span>}
@@ -333,11 +346,11 @@ function TaskDetail({ ko, task, wide, position, onBack, onStep, onOpenChat, onCh
         <button type="button" className="task-link" onClick={onOpenChat}><MessageCircle size={13} />{ko ? "채팅 열기" : "Open chat"}</button></p>
       {steps.length > 0 && <ol className="task-steps">
         {steps.length > 1 && <li className="task-steps-toggle"><button type="button" onClick={() => setStepsOpen(value => !value)} aria-expanded={stepsOpen}><ChevronRight size={14} className={stepsOpen ? "open" : ""} />{ko ? `이전 단계 ${steps.length - 1}개` : `${steps.length - 1} earlier steps`}</button></li>}
-        {stepsOpen && steps.slice(0, -1).map((step, index) => <li key={index} className="task-step done"><CircleCheck size={15} /><span>{step.title}</span></li>)}
-        <li className={`task-step current ${phase}`}>{live ? <LoaderCircle size={15} className="spin" /> : phase === "input" || phase === "approval" ? <CircleDot size={15} /> : phase === "failed" ? <CircleAlert size={15} /> : <CircleCheck size={15} />}<span>{current.title}</span></li>
+        {steps.length > 1 && <li className="task-steps-earlier"><Collapse open={stepsOpen}><ol>{steps.slice(0, -1).map((step, index) => <li key={index} className="task-step done"><CircleCheck size={15} /><span>{step.title}</span></li>)}</ol></Collapse></li>}
+        <li key={current.title} className={`task-step current ${phase}`}>{live ? <LoaderCircle size={15} className="spin" /> : phase === "input" || phase === "approval" ? <CircleDot size={15} /> : phase === "failed" ? <CircleAlert size={15} /> : <CircleCheck size={15} />}<span>{current.title}</span></li>
       </ol>}
       {!data && !error && <p className="task-empty"><LoaderCircle size={15} className="spin" /></p>}
-      {instructions && <details className="task-instructions"><summary>{ko ? "맡긴 내용" : "Instructions"}</summary><div className="task-bubble-text">{(run.instructions || instructions.content).replace(/^\[[^\]]*\]\n/, "")}</div></details>}
+      {instructions && <div className="task-instructions"><button type="button" aria-expanded={instructionsOpen} onClick={() => setInstructionsOpen(value => !value)}><ChevronRight size={14} className={instructionsOpen ? "open" : ""} />{ko ? "맡긴 내용" : "Instructions"}</button><Collapse open={instructionsOpen}><div className="task-bubble-text">{(run.instructions || instructions.content).replace(/^\[[^\]]*\]\n/, "")}</div></Collapse></div>}
       <div className="task-thread">
         {thread.map(message => message.role === "user"
           ? <div key={message.id} className="task-bubble user"><div className="task-bubble-text">{message.content}</div></div>
@@ -376,7 +389,7 @@ function AssistantTurn({ ko, message, answer, open, busy, onChoose, onDecide, ru
   const cancelTool = async (id: string) => { if (runConversation) await api(`/api/chat/${runConversation}/tool-cancel`, { method: "POST", body: JSON.stringify({ toolCallId: id }) }).catch(() => undefined); };
   return <>
     {used.length > 0 && <div className="task-tools"><button type="button" onClick={() => setToolsOpen(value => !value)} aria-expanded={toolsOpen}><Wrench size={13} />{ko ? `도구 ${used.length}개 사용` : `${used.length} tool calls`}<ChevronDown size={13} className={toolsOpen ? "open" : ""} /></button>
-      {toolsOpen && <ul>{used.map(event => <li key={event.id}><code>{event.name}</code><em>{event.status}</em>{event.status === "calling" && <button type="button" onClick={() => void cancelTool(event.id)}><X size={11} />{ko ? "취소" : "Cancel"}</button>}</li>)}</ul>}</div>}
+      <Collapse open={toolsOpen}><ul>{used.map(event => <li key={event.id}><code>{event.name}</code><em>{event.status}</em>{event.status === "calling" && <button type="button" onClick={() => void cancelTool(event.id)}><X size={11} />{ko ? "취소" : "Cancel"}</button>}</li>)}</ul></Collapse></div>}
     {waiting.map(event => <div key={event.id} className="task-approval"><span><code>{event.name}</code>{ko ? " 도구를 써도 될까요?" : " — may the task use this tool?"}</span><button type="button" className="secondary-button" onClick={() => onDecide(event.id, "reject")}>{ko ? "거절" : "Reject"}</button><button type="button" className="save-button" onClick={() => onDecide(event.id, "approve")}>{ko ? "승인" : "Approve"}</button></div>)}
     {message.content && <div className="task-bubble"><div className="task-bubble-text markdown-body"><ReactMarkdown remarkPlugins={[remarkGfm]}>{message.content}</ReactMarkdown></div></div>}
     {questions.map(event => {

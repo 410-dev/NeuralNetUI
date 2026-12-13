@@ -16,6 +16,7 @@ import { PlanSettings, WeightInput } from "./plan-settings";
 import { AgentControlPanel, AgentSettingsDialog, ScheduleDialog, WorkboardDialog, type AgentState } from "./agent-panel";
 import { ATTENTION, AgentTasksView, AgentThreadProvider, SuggestionEventCard, TaskNotice, ThreadChip, taskPhase, threadIndex, type AgentTaskView } from "./agent-tasks";
 import { choicePrefix, readThreadNotice } from "@/lib/agent/choice";
+import { useSlidingThumb } from "./motion";
 import { McpSettings } from "./mcp-settings";
 import { ArtifactCard } from "./artifact-viewer";
 import { SyntaxHighlightedCode } from "./syntax-highlighted-code";
@@ -490,6 +491,10 @@ export default function Home() {
   // The agent screen shows its chat or its task board; on the board, the selected task's thread.
   const [agentView, setAgentView] = useState<"chat" | "tasks">("chat");
   const [agentTaskId, setAgentTaskId] = useState<string>();
+  // Set once the person switches between chat and tasks, so the view that comes in slides from its side (not on open).
+  const [agentViewMotion, setAgentViewMotion] = useState<"" | "to-tasks" | "to-chat">("");
+  const agentViewTabs = useSlidingThumb<HTMLDivElement>();
+  function switchAgentView(next: "chat" | "tasks") { setAgentView(current => { if (current !== next) setAgentViewMotion(next === "tasks" ? "to-tasks" : "to-chat"); return next; }); }
   const agentRevisionRef = useRef<number | undefined>(undefined);
   const agentWatchingRef = useRef(false);
   const agentSyncRef = useRef<() => void>(() => undefined);
@@ -1099,7 +1104,7 @@ export default function Home() {
     const index = threadIndex(messages);
     return {
       ko: locale === "ko", tasks: new Map((agentTasks || []).map(task => [task.id, task] as const)), ...index, busy: isGenerating,
-      openTask: (runId: string) => { setAgentTaskId(runId); setAgentView("tasks"); },
+      openTask: (runId: string) => { setAgentTaskId(runId); switchAgentView("tasks"); },
       choose: (cardId: string, label: string) => { void sendMessage(undefined, { text: label, contextPrefix: choicePrefix(cardId, label) }); },
       changed: () => { agentRevisionRef.current = undefined; agentSyncRef.current(); },
     };
@@ -1109,11 +1114,11 @@ export default function Home() {
   const agentAttention = (agentTasks || []).filter(task => ATTENTION.has(taskPhase(task))).length;
   /** Back to the agent chat at a task's latest notice there. */
   function showTaskInChat(runId: string) {
-    setAgentView("chat");
+    switchAgentView("chat");
     const noticeId = agentThread.latestNotice.get(runId);
     window.setTimeout(() => {
       const target = noticeId ? document.querySelector(`[data-message-id="${CSS.escape(noticeId)}"]`) : null;
-      if (target) { target.scrollIntoView({ block: "center" }); target.classList.add("flash"); window.setTimeout(() => target.classList.remove("flash"), 1400); }
+      if (target) { target.scrollIntoView({ block: "center", behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" }); target.classList.add("flash"); window.setTimeout(() => target.classList.remove("flash"), 1400); }
     }, 60);
   }
   const [greeting, setGreeting] = useState("");
@@ -1282,7 +1287,7 @@ export default function Home() {
   function openAgent(replaceUrl = false) {
     newChat(replaceUrl);
     agentOpenRef.current = true; setAgentOpen(true); setAgentState(null); setAgentError(""); agentRevisionRef.current = undefined; agentWatchingRef.current = false;
-    setAgentView("chat"); setAgentTaskId(undefined);
+    setAgentView("chat"); setAgentTaskId(undefined); setAgentViewMotion("");
     window.history.replaceState({}, "", "/?agent=1");
     window.setTimeout(() => agentSyncRef.current(), 0);
   }
@@ -2010,7 +2015,7 @@ export default function Home() {
       </aside>
       {mobileOpen && <button className="mobile-scrim" aria-label={c.closeMenu} onClick={() => setMobileOpen(false)} />}
 
-      <section className={`chat-surface ${agentOpen && agentState?.access.enabled ? `agent-mode ${agentDocked ? "agent-docked" : ""}` : ""}`}>
+      <section className={`chat-surface ${agentOpen && agentState?.access.enabled ? `agent-mode ${agentDocked ? "agent-docked" : ""}` : ""}`} data-view-motion={agentOpen ? agentViewMotion || undefined : undefined}>
         <div className="ambient-glow" />
         <div className="model-switcher">
           <button className="model-trigger" onClick={() => { if (!modelMenuOpen) setModelControlNotice(null); setModelMenuOpen((value) => !value); }}><span>{serversOffline ? c.serverOffline : selectedModel?.name || c.selectModel}</span><ChevronDown size={16} className={modelMenuOpen ? "rotate" : ""} /></button>
@@ -2019,12 +2024,12 @@ export default function Home() {
         </div>
 
         {agentOpen && !agentState?.access.enabled ? <div className="conversation-stage agent-stage"><div className="idle-center"><div className="welcome">{agentState ? <><h1>{locale === "ko" ? "에이전트를 쓸 수 없습니다" : "The agent is not available"}</h1><p>{locale === "ko" ? "지금 플랜에서는 에이전트가 꺼져 있습니다. 관리자에게 문의해 주세요." : "Your plan does not include the agent. Ask an administrator."}</p></> : <><LoaderCircle className="spin" size={22} />{agentError && <p className="agent-load-error">{locale === "ko" ? `에이전트를 불러오지 못했습니다: ${agentError}. 다시 시도하는 중입니다.` : `Could not load the agent: ${agentError}. Retrying.`}</p>}</>}</div></div></div> : <>
-        {agentOpen && agentState && <div className="agent-view-switch" role="tablist" aria-label={locale === "ko" ? "에이전트 보기" : "Agent view"}>
-          <button type="button" role="tab" aria-selected={agentView === "chat"} className={agentView === "chat" ? "active" : ""} onClick={() => setAgentView("chat")}><MessageCircle size={15} /><span>{locale === "ko" ? "채팅" : "Chat"}</span></button>
-          <button type="button" role="tab" aria-selected={agentView === "tasks"} className={agentView === "tasks" ? "active" : ""} onClick={() => setAgentView("tasks")}><ListChecks size={15} /><span>{locale === "ko" ? "작업" : "Tasks"}</span>{agentAttention > 0 && <em aria-label={locale === "ko" ? `확인 필요 ${agentAttention}개` : `${agentAttention} need you`}>{agentAttention}</em>}</button>
+        {agentOpen && agentState && <div className="agent-view-switch sliding-tabs" ref={agentViewTabs} role="tablist" aria-label={locale === "ko" ? "에이전트 보기" : "Agent view"}>
+          <button type="button" role="tab" aria-selected={agentView === "chat"} className={agentView === "chat" ? "active" : ""} onClick={() => switchAgentView("chat")}><MessageCircle size={15} /><span>{locale === "ko" ? "채팅" : "Chat"}</span></button>
+          <button type="button" role="tab" aria-selected={agentView === "tasks"} className={agentView === "tasks" ? "active" : ""} onClick={() => switchAgentView("tasks")}><ListChecks size={15} /><span>{locale === "ko" ? "작업" : "Tasks"}</span>{agentAttention > 0 && <em aria-label={locale === "ko" ? `확인 필요 ${agentAttention}개` : `${agentAttention} need you`}>{agentAttention}</em>}</button>
         </div>}
         {agentOpen && agentState && agentView === "tasks" && <div className="conversation-stage agent-tasks-stage"><AgentTasksView ko={locale === "ko"} wide={agentTasksWide} tasks={agentState.tasks || []} schedules={[...(agentState.reminders || []), ...(agentState.recurring || [])]} selectedId={agentTaskId} onSelect={setAgentTaskId} onOpenChat={showTaskInChat} onOpenSchedule={id => setAgentDialog({ kind: "schedule", runId: id })} onChanged={() => { agentRevisionRef.current = undefined; agentSyncRef.current(); }} /></div>}
-        {agentOpen && agentState && <AgentControlPanel docked={agentDocked && agentView === "chat"} ko={locale === "ko"} state={agentState} cache={lmfCache && lmfCache.conversationId === conversation?.id ? lmfCache : undefined} onChanged={() => { agentRevisionRef.current = undefined; agentSyncRef.current(); }} onOpen={(target, runId) => { if (target === "context") { setAgentView("chat"); setContextViewOpen(true); void refreshContextState(); } else if (target === "runs") { setAgentTaskId(runId); setAgentView("tasks"); } else setAgentDialog({ kind: target, runId }); }} />}
+        {agentOpen && agentState && <AgentControlPanel docked={agentDocked && agentView === "chat"} ko={locale === "ko"} state={agentState} cache={lmfCache && lmfCache.conversationId === conversation?.id ? lmfCache : undefined} onChanged={() => { agentRevisionRef.current = undefined; agentSyncRef.current(); }} onOpen={(target, runId) => { if (target === "context") { switchAgentView("chat"); setContextViewOpen(true); void refreshContextState(); } else if (target === "runs") { setAgentTaskId(runId); switchAgentView("tasks"); } else setAgentDialog({ kind: target, runId }); }} />}
         {!agentOpen && <div className="surface-actions">
           {temporaryActive
             ? conversation?.temporary !== true && messages.length === 0

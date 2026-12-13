@@ -6,7 +6,8 @@ import { Bell, BellOff, Braces, Brain, Cable, CalendarClock, Check, ChevronLeft,
 import type { ToolIcon } from "@/lib/tools/catalog";
 import { defaultAgentInstructions, defaultAgentMainPrompt, defaultSubagentTemplate, SUBAGENT_TASK_PLACEHOLDER } from "@/lib/agent/defaults";
 import type { ToolState } from "@/lib/tools/state";
-import { useModalFocus } from "@/lib/use-modal-focus";
+import { useModalTransition } from "@/lib/use-modal-focus";
+import { useSlidingThumb } from "./motion";
 import { SelectMenu } from "./select-menu";
 import { isNativeShell, nativePush } from "@/lib/native-bridge";
 import { BUILTIN_TOOL_PROVIDERS } from "@/lib/tools/catalog";
@@ -119,11 +120,12 @@ function relative(ms: number, ko: boolean) {
 }
 
 function Dialog({ title, subtitle, ko, onClose, children, footer, wide = false, onBack }: { title: string; subtitle?: string; ko: boolean; onClose: () => void; children: ReactNode; footer?: ReactNode; wide?: boolean; onBack?: () => void }) {
-  const ref = useModalFocus(onClose);
-  return createPortal(<div ref={ref} tabIndex={-1} className="harness-modal-layer agent-dialog-layer" role="dialog" aria-modal="true" aria-label={title}>
-    <button className="settings-backdrop" tabIndex={-1} onClick={onClose} aria-label={ko ? "닫기" : "Close"} />
+  // Closing plays the shared exit motion before the dialog goes; Back slides the previous view in.
+  const { ref, close, closing } = useModalTransition(onClose);
+  return createPortal(<div ref={ref} tabIndex={-1} className={`harness-modal-layer agent-dialog-layer ${closing ? "modal-closing" : ""}`} role="dialog" aria-modal="true" aria-label={title}>
+    <button className="settings-backdrop" tabIndex={-1} onClick={() => close()} aria-label={ko ? "닫기" : "Close"} />
     <section className={`harness-dialog agent-dialog ${wide ? "wide" : ""}`}>
-      <header><div className="agent-dialog-title">{onBack && <button type="button" onClick={onBack} aria-label={ko ? "뒤로" : "Back"}><ChevronLeft size={18} /></button>}<div><h2>{title}</h2>{subtitle && <p>{subtitle}</p>}</div></div><button type="button" onClick={onClose} aria-label={ko ? "닫기" : "Close"}><X size={20} /></button></header>
+      <header><div className="agent-dialog-title">{onBack && <button type="button" onClick={onBack} aria-label={ko ? "뒤로" : "Back"}><ChevronLeft size={18} /></button>}<div><h2>{title}</h2>{subtitle && <p>{subtitle}</p>}</div></div><button type="button" onClick={() => close()} aria-label={ko ? "닫기" : "Close"}><X size={20} /></button></header>
       <div className="agent-dialog-body">{children}</div>
       {footer && <footer>{footer}</footer>}
     </section>
@@ -148,16 +150,17 @@ export function WorkboardDialog({ ko, initialKind, onClose, onChanged }: { ko: b
     catch (caught) { setError(caught instanceof Error ? caught.message : String(caught)); return false; }
   };
   const remove = async (id: string) => { await api("/api/agent/items", { method: "DELETE", body: JSON.stringify({ id }) }).catch(() => undefined); load(); onChanged(); };
+  const tabsRef = useSlidingThumb<HTMLElement>();
   const labels: Record<ItemKind, string> = { memory: ko ? "기억" : "Memories", event: ko ? "일정" : "Events", todo: ko ? "할 일" : "To-dos" };
   return <Dialog ko={ko} title={ko ? "워크보드" : "Workboard"} subtitle={ko ? "에이전트가 쓰는 기억·일정·할 일입니다. 직접 고치면 에이전트도 그대로 봅니다." : "What the agent remembers and tracks. Your changes are what it sees next."} onClose={onClose} wide>
-    <nav className="agent-tabs">{(["memory", "event", "todo"] as ItemKind[]).map(item => <button key={item} type="button" className={kind === item ? "active" : ""} onClick={() => setKind(item)}>{labels[item]}</button>)}</nav>
+    <nav className="agent-tabs sliding-tabs" ref={tabsRef}>{(["memory", "event", "todo"] as ItemKind[]).map(item => <button key={item} type="button" className={kind === item ? "active" : ""} onClick={() => setKind(item)}>{labels[item]}</button>)}</nav>
     <form className="agent-item-form" onSubmit={async event => { event.preventDefault(); if (await save({ kind, title: draft.title, body: draft.body || undefined, startsAt: fromLocal(draft.startsAt) ?? undefined, endsAt: fromLocal(draft.endsAt) ?? undefined }, "POST")) setDraft({ title: "", body: "", startsAt: "", endsAt: "" }); }}>
       <input value={draft.title} onChange={event => setDraft({ ...draft, title: event.target.value })} placeholder={kind === "memory" ? (ko ? "기억할 내용" : "Something to remember") : kind === "event" ? (ko ? "일정 제목" : "Event title") : (ko ? "할 일" : "To-do")} maxLength={300} />
       {kind === "event" && <span className="agent-item-times"><input type="datetime-local" value={draft.startsAt} onChange={event => setDraft({ ...draft, startsAt: event.target.value })} aria-label={ko ? "시작" : "Starts"} /><input type="datetime-local" value={draft.endsAt} onChange={event => setDraft({ ...draft, endsAt: event.target.value })} aria-label={ko ? "끝" : "Ends"} /></span>}
       <button type="submit" className="subtle-action" disabled={!draft.title.trim() || (kind === "event" && !draft.startsAt)}><Plus size={14} />{ko ? "추가" : "Add"}</button>
     </form>
     {error && <p className="settings-notice">{error}</p>}
-    {!items ? <p className="agent-panel-empty"><LoaderCircle size={14} className="spin" /></p> : !items.length ? <p className="agent-panel-empty">{ko ? "비어 있습니다." : "Nothing here yet."}</p> : <ul className="agent-item-list">{items.map(item => editing === item.id
+    {!items ? <p className="agent-panel-empty"><LoaderCircle size={14} className="spin" /></p> : !items.length ? <p className="agent-panel-empty">{ko ? "비어 있습니다." : "Nothing here yet."}</p> : <ul key={kind} className="agent-item-list motion-fade">{items.map(item => editing === item.id
       ? <ItemEditor key={item.id} ko={ko} item={item} onCancel={() => setEditing(undefined)} onSave={async patch => { if (await save({ id: item.id, ...patch }, "PATCH")) setEditing(undefined); }} />
       : <li key={item.id} className={item.status === "done" ? "done" : ""}>
         {kind === "todo" && <button type="button" className={`agent-check ${item.status === "done" ? "on" : ""}`} aria-label={ko ? "완료 표시" : "Mark done"} onClick={() => void save({ id: item.id, status: item.status === "done" ? "open" : "done" }, "PATCH")}>{item.status === "done" && <Check size={12} />}</button>}

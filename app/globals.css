@@ -2678,3 +2678,72 @@ select:focus-visible {
 /* A model this account hid for itself: greyed, not struck (struck means an administrator hid it for everyone). */
 .model-column-list button.dimmed strong, .model-column-list button.dimmed small { color: var(--dim); }
 .model-column-list button.dimmed svg { opacity: .55; }
+
+/* ---------------------------------------------------------------- agent motion */
+/* Shared curves: things that arrive ease out with a light settle; heights and colours ease evenly. */
+:root { --ease-out: cubic-bezier(.22, .9, .3, 1); --ease-soft: cubic-bezier(.4, 0, .2, 1); }
+
+/* Segmented controls: the highlight slides to the chosen button once measured (app/motion.tsx). */
+/* The thumb is placed against the control itself: the chat/tasks switch is already absolute (relative on phones). */
+.sliding-tabs { isolation: isolate; }
+.task-tabs.sliding-tabs, .agent-tabs.sliding-tabs { position: relative; }
+.sliding-tabs > button { position: relative; z-index: 1; transition: color .2s var(--ease-soft), background .2s var(--ease-soft); }
+.sliding-tabs[data-thumb]::before { content: ""; position: absolute; z-index: 0; top: 3px; bottom: 3px; left: var(--thumb-x); width: var(--thumb-w); border-radius: var(--radius-pill); background: rgba(255,255,255,.1); pointer-events: none; }
+.task-tabs.sliding-tabs[data-thumb]::before { top: 0; bottom: 8px; background: rgba(255,255,255,.09); }
+.sliding-tabs[data-thumb="ready"]::before { transition: left .34s var(--spring), width .34s var(--spring); }
+.sliding-tabs[data-thumb] > button.active { background: transparent; }
+
+/* Chat ↔ tasks: the view you go to slides in from its side of the switch. */
+@keyframes view-from-right { from { opacity: 0; transform: translateX(28px); } to { opacity: 1; transform: none; } }
+@keyframes view-from-left { from { opacity: 0; transform: translateX(-28px); } to { opacity: 1; transform: none; } }
+@keyframes view-rise { from { opacity: 0; transform: translateY(10px) scale(.995); } to { opacity: 1; transform: none; } }
+@keyframes view-fade { from { opacity: 0; } to { opacity: 1; } }
+.chat-surface[data-view-motion="to-tasks"] > .agent-tasks-stage { animation: view-from-right .36s var(--ease-out) both; }
+.chat-surface[data-view-motion="to-chat"] > .conversation-stage:not([hidden]) { animation: view-from-left .36s var(--ease-out) both; }
+.chat-surface[data-view-motion] .agent-panel.desktop { animation: view-rise .32s var(--ease-out) both; }
+/* Only the gear fades: animating its wrapper would make a stacking context that drops the open menu under the chat. */
+.chat-surface[data-view-motion] .agent-gear:not(.open) { animation: view-fade .25s var(--ease-soft); }
+
+/* Board: list ↔ task on a phone, previous/next and picking another task beside the list. */
+.task-detail.motion-forward { animation: view-from-right .34s var(--ease-out) both; }
+.task-board.wide .task-detail.motion-forward { animation: view-rise .3s var(--ease-out) both; }
+.task-detail.motion-next { animation: view-from-right .3s var(--ease-out) both; }
+.task-detail.motion-prev { animation: view-from-left .3s var(--ease-out) both; }
+.task-board-list-shell { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.task-board-list-shell.motion-back { animation: view-from-left .34s var(--ease-out) both; }
+.task-tab-pane.motion-next { animation: view-from-right .28s var(--ease-out) both; }
+.task-tab-pane.motion-prev { animation: view-from-left .28s var(--ease-out) both; }
+.motion-fade { animation: view-fade .22s var(--ease-soft) both; }
+
+/* A row that appears (new, or moved to another group) arrives instead of popping in. */
+@keyframes row-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+.task-row { animation: row-in .3s var(--ease-out) both; }
+.task-row .task-status-icon, .task-step.current svg { animation: status-pop .32s var(--spring) both; }
+@keyframes status-pop { from { opacity: 0; transform: scale(.6); } to { opacity: 1; transform: none; } }
+.task-step.current { animation: row-in .3s var(--ease-out) both; }
+.task-phase, .thread-chip-state, .task-status-icon { transition: color .3s var(--ease-soft); }
+.task-bubble, .task-approval, .task-working { animation: message-enter .3s var(--ease-out) both; }
+
+/* Heights: groups, earlier steps, tool lists, instructions and dismissed cards open and close smoothly. */
+.collapse { display: grid; grid-template-rows: 0fr; opacity: 0; transition: grid-template-rows .32s var(--ease-soft), opacity .22s var(--ease-soft); }
+.collapse.open { grid-template-rows: 1fr; opacity: 1; }
+.collapse-inner { min-height: 0; overflow: hidden; }
+.task-steps-earlier ol { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.task-steps-earlier .collapse.open .collapse-inner > ol { padding-top: 0; }
+.task-steps-earlier .collapse:not(.open) { margin-bottom: -8px; transition: grid-template-rows .32s var(--ease-soft), opacity .22s var(--ease-soft), margin .32s var(--ease-soft); }
+.task-instructions > button { display: inline-flex; align-items: center; gap: 6px; padding: 0; color: var(--dim); font-size: 12.5px; }
+.task-instructions > button svg { transition: transform .25s var(--spring); }
+.task-instructions > button svg.open { transform: rotate(90deg); }
+.task-instructions .collapse-inner > .task-bubble-text { margin-top: 8px; }
+.task-group-head svg, .task-steps-toggle svg, .task-tools > button svg:last-child { transition: transform .28s var(--spring); }
+.choice-card-collapse .collapse-inner { padding: 2px 0; margin: -2px 0; }
+.choice-card-answer, .choice-card-options { animation: view-fade .24s var(--ease-soft) both; }
+.choice-card-restore { animation: view-fade .3s var(--ease-soft) .12s both; }
+.choice-card { transition: background .3s var(--ease-soft), border-color .3s var(--ease-soft); }
+
+/* Dialogs: tab content swaps with a short fade. */
+.agent-dialog-body { transition: opacity .2s var(--ease-soft); }
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-surface[data-view-motion] *, .task-board *, .collapse, .choice-card, .choice-card *, .motion-fade, .sliding-tabs::before { animation: none !important; transition: none !important; }
+}
