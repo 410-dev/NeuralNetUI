@@ -2755,10 +2755,14 @@ select:focus-visible {
 .subpage-group { display: contents; }
 .empty-state { padding: 16px 18px; text-align: center; }
 @media (max-width: 720px) {
-  .split-model-editor :is(.model-column-list, .model-column-group) { display: grid; grid-template-columns: minmax(0, 1fr) 44px; column-gap: 4px; align-items: center; }
+  /* Each row spans the full width; its pencil shares the row's grid line and sits over its right end. */
+  .split-model-editor :is(.model-column-list, .model-column-group) { display: grid; grid-template-columns: minmax(0, 1fr) 48px; align-items: center; }
   .split-model-editor :is(.model-column-list, .model-column-group) > :not(button) { grid-column: 1 / -1; }
-  .split-model-editor :is(.model-column-list, .model-column-group) > button.model-row-edit { display: grid; place-items: center; width: 40px; height: 40px; min-height: 0; padding: 0; margin: 0 2px 0 0; border-radius: var(--radius-pill); color: var(--muted); background: rgba(255,255,255,.05); }
-  .split-model-editor :is(.model-column-list, .model-column-group) > button.model-row-edit:active { background: rgba(255,255,255,.12); color: var(--text); }
+  .split-model-editor :is(.model-column-list, .model-column-group) > button:not(.model-row-edit) { grid-column: 1 / -1; padding-right: 52px; }
+  .split-model-editor :is(.model-column-list, .model-column-group) > button.model-row-edit { grid-column: 2; z-index: 1; display: grid; place-items: center; justify-self: center; align-self: center; width: 40px; height: 40px; min-height: 0; padding: 0; margin: 0; border-radius: var(--radius-pill); color: var(--dim); background: transparent; }
+  .split-model-editor :is(.model-column-list, .model-column-group) > button.model-row-edit:hover { background: transparent; }
+  .split-model-editor :is(.model-column-list, .model-column-group) > button.model-row-edit:active { color: var(--text); background: rgba(255,255,255,.08); }
+  .split-model-editor :is(.model-column-list, .model-column-group) > button.active + button.model-row-edit { color: var(--text); }
   /* An item's editor is a screen of its own: the list and the section's heading step aside (its actions stay). */
   .settings-panel.mobile-detail .split-model-editor .model-column { display: none; }
   .settings-panel.mobile-detail .settings-content:has(.split-model-editor) .section-title > :not(.order-actions) { display: none; }
