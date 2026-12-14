@@ -16,7 +16,8 @@ import { PlanSettings, WeightInput } from "./plan-settings";
 import { AgentControlPanel, AgentSettingsDialog, ScheduleDialog, WorkboardDialog, type AgentState } from "./agent-panel";
 import { ATTENTION, AgentTasksView, AgentThreadProvider, SuggestionEventCard, TaskNotice, ThreadChip, taskPhase, threadIndex, type AgentTaskView } from "./agent-tasks";
 import { choicePrefix, readThreadNotice } from "@/lib/agent/choice";
-import { useSlidingThumb } from "./motion";
+import { animateIn, animateOut, animateRemove, Collapse, usePresence, useSlidingThumb } from "./motion";
+import { useMediaQuery, useMobileSubpages } from "./settings-subpages";
 import { McpSettings } from "./mcp-settings";
 import { ArtifactCard } from "./artifact-viewer";
 import { SyntaxHighlightedCode } from "./syntax-highlighted-code";
@@ -135,7 +136,8 @@ type ToolMenu = { state: ToolState; providers: ToolProviderManifest[]; setEnable
 const ToolCancelContext = createContext<((toolCallId: string) => void) | undefined>(undefined);
 const ToolMenuContext = createContext<ToolMenu>({ state: DEFAULT_TOOL_STATE, providers: [], setEnabled: () => undefined, setOption: () => undefined, setFunctions: () => undefined });
 /** On a phone a settings list and its editor take turns on screen; choosing an item opens its editor. */
-const SettingsDetailContext = createContext<(open: boolean) => void>(() => undefined);
+/** Phones: opens (or closes) one list item's editor as its own screen, titled with the item's name. */
+const SettingsDetailContext = createContext<(open: boolean, title?: string) => void>(() => undefined);
 
 const translations = {
   en: {
@@ -1399,6 +1401,8 @@ export default function Home() {
       if (id === conversation?.id) { await fetch(`/api/chat/${id}`, { method: "DELETE" }).catch(() => undefined); newChat(); }
       const response = await fetch(`/api/conversations/${id}`, { method: "DELETE" });
       if (!response.ok) { const body = await response.json().catch(() => ({})); throw new Error(body.error || c.deleteChat); }
+      // The row folds away before the list closes the gap.
+      await animateRemove(document.querySelector(`.history-row[data-history-id="${CSS.escape(id)}"]`));
       setHistories((current) => current.filter((item) => item.id !== id));
     } catch (caught) { setError(caught instanceof Error ? caught.message : c.deleteChat); }
   }
@@ -2197,6 +2201,9 @@ function Composer(props: { hideTools?: boolean; lmfCache?: { expiresAt: number; 
   const activeToolCount = enabledProviderCount(toolMenu.state, menuTools);
   const activeSkillCount = enabledProviderCount(toolMenu.state, menuSkills);
   const [menuFlyout, setMenuFlyout] = useState<"tools" | "skills" | null>(null);
+  // A submenu that closes on its own plays its exit before it goes.
+  const flyout = usePresence(menuFlyout, 150);
+  const shownFlyout = flyout.value;
   useEffect(() => { if (!addMenuOpen) setMenuFlyout(null); }, [addMenuOpen]);
   const hoverFlyout = (event: React.PointerEvent, value: "tools" | "skills" | null) => { if (event.pointerType === "mouse") setMenuFlyout(value); };
   const[toolGroups,setToolGroups]=useState<Record<string,boolean>>({internet:true,awareness:true,agent:true,interaction:true,workspace:true,mcp:true});
@@ -2225,16 +2232,18 @@ function Composer(props: { hideTools?: boolean; lmfCache?: { expiresAt: number; 
     element.style.height = "auto";
     element.style.height = `${Math.min(190, Math.max(30, element.scrollHeight))}px`;
   }, [draft, expanded, shellWidth]);
+  const shownError = usePresence(error || null, 180);
+  const shownNotice = usePresence(notice || null, 180);
   return <div className="composer-wrap">
-    {error && <div className="error-toast"><span>{error}</span><button aria-label={c.cancel} onClick={clearError}><X size={15} /></button></div>}
-    {notice && !error && <div className="error-toast info-toast" role="status"><span>{notice}</span><button aria-label={c.cancel} onClick={clearNotice}><X size={15} /></button></div>}
+    {shownError.value && <div className={`error-toast ${shownError.closing ? "closing" : ""}`}><span>{shownError.value}</span><button aria-label={c.cancel} onClick={clearError}><X size={15} /></button></div>}
+    {shownNotice.value && !shownError.value && <div className={`error-toast info-toast ${shownNotice.closing ? "closing" : ""}`} role="status"><span>{shownNotice.value}</span><button aria-label={c.cancel} onClick={clearNotice}><X size={15} /></button></div>}
     {repetition && <RepetitionAlertCard key={repetition.id} c={c} finding={repetition} onStop={onRepetitionStop} onRetry={onRepetitionRetry} onIgnore={onRepetitionIgnore} />}
     {pendingChoice && <MultipleChoiceComposer key={pendingChoice.id} c={c} event={pendingChoice} onSubmit={(value) => onChoiceSubmit(pendingChoice.id, value)} />}
     {pendingApproval && (pendingApprovalKind(pendingApproval)==="mcp"?<McpApprovalComposer key={pendingApproval.id} c={c} event={pendingApproval} onSubmit={(value)=>onChoiceSubmit(pendingApproval.id,value)}/>:pendingApprovalKind(pendingApproval)==="elicitation"?<McpElicitationComposer key={pendingApproval.id} ko={c===translations.ko} event={pendingApproval} onSubmit={(value)=>onChoiceSubmit(pendingApproval.id,value)}/>:null)}
     <form ref={formRef} className={`composer ${expanded ? "expanded" : ""}`} onSubmit={sendMessage}>
       <input ref={fileRef} className="visually-hidden" type="file" accept={`image/jpeg,image/png,image/gif,image/webp,image/avif,application/pdf,${TEXT_ATTACHMENT_ACCEPT}`} multiple onChange={(event) => { onFiles(Array.from(event.target.files || [])); event.target.value = ""; }} />
-      {queuedPrompts.length > 0 && <div className="queued-prompts"><p><span>{c.queuedMessages}</span><b>{queuedPrompts.length}</b></p>{queuedPrompts.map((prompt, index) => <div key={prompt.id}><b>{index + 1}</b><span><strong>{prompt.content || c.imageChat}</strong>{prompt.attachments.length > 0 && <small>{prompt.attachments.length} {c.imagesAttached}</small>}</span><button type="button" title={c.removeQueuedMessage} aria-label={c.removeQueuedMessage} onClick={() => onRemoveQueuedPrompt(prompt.id)}><X size={13} /></button></div>)}</div>}
-      {attachments.length > 0 && <div className="draft-attachments">{attachments.map((attachment) => <div className={`draft-image ${attachment.mimeType.startsWith("image/") ? "" : "pdf"}`} key={attachment.id}>{attachment.thumbnailUrl ? <img src={attachment.thumbnailUrl} alt={attachment.name} loading="lazy" decoding="async" /> : <span><FileText size={23} /><small>{attachment.name}</small></span>}<button type="button" title={c.removeImage} onClick={() => onRemoveAttachment(attachment)}><X size={13} /></button></div>)}</div>}
+      {queuedPrompts.length > 0 && <div className="queued-prompts"><p><span>{c.queuedMessages}</span><b>{queuedPrompts.length}</b></p>{queuedPrompts.map((prompt, index) => <div key={prompt.id}><b>{index + 1}</b><span><strong>{prompt.content || c.imageChat}</strong>{prompt.attachments.length > 0 && <small>{prompt.attachments.length} {c.imagesAttached}</small>}</span><button type="button" title={c.removeQueuedMessage} aria-label={c.removeQueuedMessage} onClick={event => animateOut(event.currentTarget.parentElement, () => onRemoveQueuedPrompt(prompt.id))}><X size={13} /></button></div>)}</div>}
+      {attachments.length > 0 && <div className="draft-attachments">{attachments.map((attachment) => <div className={`draft-image ${attachment.mimeType.startsWith("image/") ? "" : "pdf"}`} key={attachment.id}>{attachment.thumbnailUrl ? <img src={attachment.thumbnailUrl} alt={attachment.name} loading="lazy" decoding="async" /> : <span><FileText size={23} /><small>{attachment.name}</small></span>}<button type="button" title={c.removeImage} onClick={event => animateOut(event.currentTarget.parentElement, () => onRemoveAttachment(attachment))}><X size={13} /></button></div>)}</div>}
       {uploadingImages && <div className="uploading-images"><LoaderCircle size={14} />{c.uploadingImages}</div>}
       <div className="composer-lead" ref={leadRef}>
         <div className="add-menu-wrap" ref={addMenuRef}>
@@ -2249,14 +2258,14 @@ function Composer(props: { hideTools?: boolean; lmfCache?: { expiresAt: number; 
               <button type="button" className={`add-menu-action add-menu-branch ${menuFlyout === "skills" ? "open" : ""}`} aria-expanded={menuFlyout === "skills"} onPointerEnter={event => hoverFlyout(event, "skills")} onClick={() => setMenuFlyout(current => current === "skills" ? null : "skills")}><Sparkles size={17} /><span><strong>{c.skills}</strong></span>{activeSkillCount > 0 && <em>{activeSkillCount}</em>}<ChevronRight size={15} /></button>
             </>}
           </div>}
-          {addMenuMounted && !props.hideTools && menuFlyout && <div key={menuFlyout} className={`popover add-menu-popover add-menu-flyout ${addMenuClosing ? "closing" : ""}`} role="group" aria-label={menuFlyout === "tools" ? c.tools : c.skills}>
-            <p>{menuFlyout === "tools" ? c.tools : c.skills}</p>
+          {addMenuMounted && !props.hideTools && shownFlyout && <div key={shownFlyout} className={`popover add-menu-popover add-menu-flyout ${addMenuClosing || flyout.closing ? "closing" : ""}`} role="group" aria-label={shownFlyout === "tools" ? c.tools : c.skills}>
+            <p>{shownFlyout === "tools" ? c.tools : c.skills}</p>
             {/* On a phone the list covers the menu: its title goes back to it. */}
-            <button type="button" className="add-menu-back" onClick={() => setMenuFlyout(null)}><ChevronLeft size={16} /><span>{menuFlyout === "tools" ? c.tools : c.skills}</span></button>
-            {menuFlyout === "tools" ? TOOL_SECTION_ORDER.map(section => {
+            <button type="button" className="add-menu-back" onClick={() => setMenuFlyout(null)}><ChevronLeft size={16} /><span>{shownFlyout === "tools" ? c.tools : c.skills}</span></button>
+            {shownFlyout === "tools" ? TOOL_SECTION_ORDER.map(section => {
               const providers = menuTools.filter(manifest => manifest.section === section).sort((left, right) => left.order - right.order);
               if (!providers.length) return null;
-              return <section key={section} className={`composer-tool-group ${section === "mcp" ? "mcp-tool-group" : ""}`}><button type="button" aria-expanded={toolGroups[section]} onClick={() => toggleToolGroup(section)}><span>{TOOL_SECTION_LABELS[section][locale]}</span><ChevronDown size={14} /></button>{toolGroups[section] && <div>{providers.map(manifest => <ToolProviderEntry key={manifest.id} manifest={manifest} c={c} locale={locale} />)}</div>}</section>;
+              return <section key={section} className={`composer-tool-group ${section === "mcp" ? "mcp-tool-group" : ""}`}><button type="button" aria-expanded={toolGroups[section]} onClick={() => toggleToolGroup(section)}><span>{TOOL_SECTION_LABELS[section][locale]}</span><ChevronDown size={14} /></button><Collapse open={Boolean(toolGroups[section])} lazy><div>{providers.map(manifest => <ToolProviderEntry key={manifest.id} manifest={manifest} c={c} locale={locale} />)}</div></Collapse></section>;
             }) : menuSkills.length ? menuSkills.map(manifest => <ToolProviderEntry key={manifest.id} manifest={manifest} c={c} locale={locale} />) : <small className="add-menu-empty">{c.noSkills}</small>}
           </div>}
         </div>
@@ -2363,7 +2372,7 @@ function ToolProviderEntry({ manifest, c, locale }: { manifest: ToolProviderMani
   const booleanOptions = (manifest.options || []).filter(field => field.kind === "boolean");
   return <div className={`mcp-composer-entry tool-provider-entry ${open ? "open" : ""}`}>
     <div className="tool-toggle-row"><Icon size={17} /><span><strong>{label}</strong><small>{manifest.description[locale]}</small></span><button className="mcp-session-fold" type="button" aria-label={locale === "ko" ? `${label} 세부 항목 펼치기` : `Expand ${label} details`} aria-expanded={open} onClick={() => setOpen(value => !value)}><ChevronDown size={15} /></button><button type="button" role="switch" aria-label={label} aria-checked={enabled} className={`toggle ${enabled ? "on" : ""}`} onClick={() => setEnabled(manifest, !enabled)}><i /></button></div>
-    {open && <div className="mcp-session-tools">
+    <Collapse open={open} lazy><div className="mcp-session-tools">
       {booleanOptions.map(field => {
         const value = options[field.key] === true;
         const paired = manifest.options?.find(other => other.kind === "integer" && other.pairedWith === field.key);
@@ -2380,7 +2389,7 @@ function ToolProviderEntry({ manifest, c, locale }: { manifest: ToolProviderMani
         return <div className="mcp-session-tool" key={item.name}><span><strong>{functionSwitches ? item.title : item.name}</strong><small>{item.description}</small></span>
           {functionSwitches && <button type="button" role="switch" disabled={!enabled || item.blocked} aria-label={item.title} aria-checked={active} className={`toggle ${active ? "on" : ""}`} onClick={() => setFunctions(manifest, active ? selected.filter(name => name !== item.name) : [...selected, item.name])}><i /></button>}</div>;
       })}
-    </div>}
+    </div></Collapse>
   </div>;
 }
 
@@ -2400,7 +2409,7 @@ function HistoryRow({ item, active, afterPinned, revealed, onReveal, c, locale, 
   }, [revealed]);
   const renameLabel = locale === "ko" ? "제목 변경" : "Rename chat";
   const act = (action: () => void) => () => { onReveal(false); action(); };
-  return <div ref={rowRef} className={`history-row long-press-target ${active ? "active" : ""} ${item.pinnedAt ? "pinned" : ""} ${afterPinned ? "after-pinned" : ""} ${revealed ? "revealed" : ""}`} {...longPress}>
+  return <div ref={rowRef} data-history-id={item.id} className={`history-row long-press-target ${active ? "active" : ""} ${item.pinnedAt ? "pinned" : ""} ${afterPinned ? "after-pinned" : ""} ${revealed ? "revealed" : ""}`} {...longPress}>
     <button className="history-item" onClick={() => { if (suppressClick.current) { suppressClick.current = false; return; } onOpen(); }}>{item.pinnedAt && <Pin className="history-pin-mark" size={12} aria-label={c.pinnedChat} />}<span>{item.title}</span></button>
     <div className="history-row-actions">
       <button className="history-pin" onClick={act(onPin)} title={item.pinnedAt ? c.unpinChat : c.pinChat} aria-label={`${item.pinnedAt ? c.unpinChat : c.pinChat}: ${item.title}`} aria-pressed={Boolean(item.pinnedAt)}>{item.pinnedAt ? <PinOff size={13}/> : <Pin size={13}/>}</button>
@@ -2897,7 +2906,7 @@ function ReasoningStep({ c, locale, text, seconds, startedAt, promptSeconds, pro
   const shown = live || open;
   return <div className={`thinking-block ${live ? "streaming" : ""}`}>
     <button onClick={() => !live && setOpen((value) => !value)} aria-expanded={shown}><Lightbulb size={15} /> <ThinkingLabel locale={locale} seconds={shownThought} live={thinkingLive} promptSeconds={appearance.thinkingShowsPromptTime && (shownPrompt >= 1 || stageLive) ? shownPrompt : undefined} promptLive={stageLive} /> {!live && <ChevronRight size={14} className={open ? "disclosure-open" : ""} />}</button>
-    {shown && <LivePreview c={c} live={live} follow={follow}>{text}</LivePreview>}
+    <Collapse open={shown} lazy><LivePreview c={c} live={live} follow={follow}>{text}</LivePreview></Collapse>
   </div>;
 }
 
@@ -2962,12 +2971,12 @@ function CompactionStep({ c, locale, step, live }: { c: CopySet; locale: Locale;
   const shown = live || open && hasOutput;
   return <div className={`thinking-block compaction-block ${live ? "streaming" : ""}`}>
     <button onClick={() => !live && hasOutput && setOpen(value => !value)} aria-expanded={shown} disabled={!live && !hasOutput}><Minimize2 size={15} /> <CompactionLabel locale={locale} seconds={seconds} live={live} savedTokens={step.savedTokens} /> {!live && hasOutput && <ChevronRight size={14} className={open ? "disclosure-open" : ""} />}</button>
-    {shown && <LivePreview c={c} live={live} follow={follow}>
+    <Collapse open={shown} lazy><LivePreview c={c} live={live} follow={follow}>
       {step.reasoning && <span className="compaction-thought">{step.reasoning}</span>}
       {step.reasoning && step.summary && "\n\n"}
       {step.summary && <span className="compaction-summary">{step.summary}</span>}
       {live && !hasOutput && <span className="typing"><i /><i /><i /></span>}
-    </LivePreview>}
+    </LivePreview></Collapse>
   </div>;
 }
 
@@ -3032,7 +3041,13 @@ function SettingsPanel({ initial, serverStates, onClose, onSaved, onLogout, onAc
   // Phones show the section list first, then one section, then (in list-and-editor sections) one item's editor.
   const [mobileSection, setMobileSection] = useState(false);
   const [mobileDetail, setMobileDetail] = useState(false);
+  // The editor's screen is titled with the item it edits; a long section's part is titled with the part.
+  const [mobileDetailTitle, setMobileDetailTitle] = useState("");
+  const [mobileSub, setMobileSub] = useState<number | null>(null);
   const contentRef = useRef<HTMLDivElement>(null);
+  const navRef = useRef<HTMLElement>(null);
+  const phone = useMediaQuery("(max-width: 720px)");
+  const openDetail = useCallback((open: boolean, title?: string) => { setMobileDetail(open); if (title !== undefined) setMobileDetailTitle(title); }, []);
   // Aliases are not tied to a connection: they stay listed (and editable) whatever happens to their base's server.
   const availableDraftModels = useMemo(() => { const connected = new Set(connectedModels(draft.models, draft.connections, draftServerStates)); return draft.models.filter(model => model.isAlias || connected.has(model)); }, [draft.models, draft.connections, draftServerStates]);
   const activeModel = availableDraftModels.find((model) => model.id === activeModelId);
@@ -3061,13 +3076,26 @@ function SettingsPanel({ initial, serverStates, onClose, onSaved, onLogout, onAc
   const currentSection = sections.find(section => section.id === tab);
   function openSection(id: SettingsTab) {
     if (id === "reasoning") openReasoning(); else setTab(id);
-    setMobileSection(true); setMobileDetail(false);
+    setMobileSection(true); setMobileDetail(false); setMobileSub(null);
     contentRef.current?.scrollTo({ top: 0 });
   }
   function mobileBack() {
-    if (mobileDetail) setMobileDetail(false); else setMobileSection(false);
+    if (mobileDetail) setMobileDetail(false); else if (mobileSub !== null) setMobileSub(null); else setMobileSection(false);
     contentRef.current?.scrollTo({ top: 0 });
   }
+  const subpages = useMobileSubpages(contentRef, phone && mobileSection, tab, mobileSub);
+  const mobileTitle = mobileDetail && mobileDetailTitle ? mobileDetailTitle : mobileSub !== null && subpages[mobileSub] ? subpages[mobileSub].title : currentSection?.label;
+  // Every move between screens slides: deeper screens come from the right, going back from the left. On a wide
+  // window a new section fades in.
+  const depth = !mobileSection ? 0 : mobileDetail ? 3 : mobileSub !== null ? 2 : 1;
+  const lastNav = useRef({ depth, tab });
+  useLayoutEffect(() => {
+    const previous = lastNav.current; lastNav.current = { depth, tab };
+    if (phone) {
+      if (previous.depth === depth && previous.tab === tab) return;
+      animateIn(depth === 0 ? navRef.current : contentRef.current, depth > previous.depth ? "forward" : depth < previous.depth ? "back" : "fade");
+    } else if (previous.tab !== tab) animateIn(contentRef.current, "fade", 260);
+  }, [depth, tab, phone]);
   function updateModel(patch: Partial<ModelConfig>) { setDraft((current) => {
     const models = current.models.map(model => model.id === activeModelId ? normalizeReasoning({ ...model, ...patch }) : model);
     const connections = reconcileConnectionEdits(current.connections, models);
@@ -3127,13 +3155,13 @@ ${c.detectFailedDetail}: ${failure.detail}` : ""}` });
   return createPortal(<div ref={modalRef} tabIndex={-1} className={`settings-layer ${closing ? "modal-closing" : ""}`} role="dialog" aria-modal="true" aria-label={c.settings}>
     <button tabIndex={-1} className="settings-backdrop" onClick={() => closeSettings()} aria-label={c.cancel}/>
     <section className={`settings-panel ${mobileSection ? "mobile-section" : "mobile-root"} ${mobileDetail ? "mobile-detail" : ""} ${dirty ? "dirty" : ""}`}>
-      <header><button className="settings-back" onClick={mobileBack} aria-label={mobileDetail ? currentSection?.label : ko ? "설정 목록" : "All settings"}><ChevronLeft size={22}/></button><div><span>{c.workspace}</span><h2><b className="settings-title-root">{c.settings}</b><b className="settings-title-section">{currentSection?.label}</b></h2></div><button aria-label={c.cancel} onClick={() => closeSettings()}><X size={20}/></button></header>
-      <SettingsDetailContext.Provider value={setMobileDetail}>
+      <header><button className="settings-back" onClick={mobileBack} aria-label={mobileDetail || mobileSub !== null ? currentSection?.label : ko ? "설정 목록" : "All settings"}><ChevronLeft size={22}/></button><div><span>{c.workspace}</span><h2><b className="settings-title-root">{c.settings}</b><b key={mobileTitle} className="settings-title-section">{mobileTitle}</b></h2></div><button aria-label={c.cancel} onClick={() => closeSettings()}><X size={20}/></button></header>
+      <SettingsDetailContext.Provider value={openDetail}>
       <div className="settings-body">
-        <nav aria-label={c.settings}>
+        <nav aria-label={c.settings} ref={navRef}>
           {sections.map(section => <button key={section.id} className={tab===section.id?"active":""} onClick={()=>openSection(section.id)}><span className="settings-nav-icon">{section.icon}</span><span className="settings-nav-label">{section.label}</span><ChevronRight size={17} className="settings-nav-chevron" aria-hidden="true"/></button>)}
         </nav>
-        <div className="settings-content" ref={contentRef}>
+        <div className={`settings-content ${subpages.length ? mobileSub === null ? "subpage-menu-open" : "subpage-open" : ""}`} ref={contentRef}>
           {tab==="general"&&<GeneralSettings c={c} draft={draft} setDraft={setDraft} admin={admin} onExport={exportSettings} onImport={importSettings} importing={saving}/>}
           {tab==="appearance"&&<AppearanceSettings c={c} draft={draft} setDraft={setDraft} admin={admin}/>}
           {tab==="connection"&&admin&&<ConnectionSettings c={c} draft={draft} setDraft={setDraft} onDetect={detect} detectingConnectionId={detectingConnectionId} statusNonce={statusNonce} initialServerStates={serverStates} onServerStates={setDraftServerStates}/>}
@@ -3142,6 +3170,7 @@ ${c.detectFailedDetail}: ${failure.detail}` : ""}` });
           {tab==="models"&&<ModelSettings c={c} draft={draft} availableModels={availableDraftModels} setDraft={setDraft} activeModelId={activeModelId} setActiveModelId={setActiveModelId} activeModel={activeModel} updateModel={updateModel} addAlias={addAlias} account={initial.account}/>}
           {tab==="reasoning"&&<ReasoningSettings c={c} draft={draft} availableModels={availableDraftModels} setDraft={setDraft} activeModelId={activeModelId} setActiveModelId={setActiveModelId} activeModel={activeModel} updateModel={updateModel} addPreset={addPreset} account={initial.account}/>}
           {tab==="users"&&admin&&<UsersSettings c={c} draft={draft} setDraft={setDraft}/>} {tab==="plans"&&admin&&<PlanSettings models={draft.models} ko={draft.preferences.language==="ko"}/>} {tab==="data"&&admin&&<DataManagementSettings ko={draft.preferences.language==="ko"} superadmin={initial.account?.role==="superadmin"}/>} {tab==="account"&&<><AccountSettings c={c} account={initial.account} draft={draft} setDraft={setDraft} onLogout={onLogout}/><AccountBackupSettings ko={draft.preferences.language==="ko"}/></>}
+          {subpages.length > 0 && mobileSub === null && <div className="settings-subpage-menu" role="navigation" data-subpage-keep aria-label={currentSection?.label}>{subpages.map((page, index) => <button key={`${index}-${page.title}`} type="button" onClick={() => { setMobileSub(index); contentRef.current?.scrollTo({ top: 0 }); }}><span><strong>{page.title}</strong>{page.description && <small>{page.description}</small>}</span><ChevronRight size={17} /></button>)}</div>}
         </div>
       </div>
       </SettingsDetailContext.Provider>
@@ -3242,14 +3271,18 @@ function AppearanceSettings({ c, draft, setDraft, admin }: { c: CopySet; draft: 
     </button>)}</div>;
   return <div className="settings-section">
     <SectionTitle icon={<Palette size={19} />} title={c.appearanceTitle} description={c.appearanceDesc} />
+    {/* Parts of this long section; on a phone each is its own screen (settings-subpages). */}
+    <div className="subpage-group" data-subpage={locale === "ko" ? "목록과 텍스트" : "Lists and text"} data-subpage-desc={locale === "ko" ? "모델 이름·식별자, 취소선, 가중치, 서버 이름 표시" : "Model identifiers, strikethrough, weights, server names"}>
     <div className="general-setting-card general-toggle-card"><div><strong>{c.showModelIdentifiers}</strong><small>{c.showModelIdentifiersHelp}</small></div><button role="switch" aria-checked={draft.preferences.showModelIdentifiers !== false} aria-label={c.showModelIdentifiers} className={`toggle ${draft.preferences.showModelIdentifiers !== false ? "on" : ""}`} onClick={() => togglePreference("showModelIdentifiers")}><i /></button></div>
     <div className="general-setting-card general-toggle-card"><div><strong>{c.renderStrikethrough}</strong><small>{c.renderStrikethroughHelp}</small></div><button role="switch" aria-checked={draft.preferences.renderStrikethrough !== false} aria-label={c.renderStrikethrough} className={`toggle ${draft.preferences.renderStrikethrough !== false ? "on" : ""}`} onClick={() => togglePreference("renderStrikethrough")}><i /></button></div>
     {admin && <div className="general-setting-card general-toggle-card"><div><strong>{c.showModelWeights}</strong><small>{c.showModelWeightsDesc}</small></div><button role="switch" aria-checked={draft.showModelWeights === true} aria-label={c.showModelWeights} className={`toggle ${draft.showModelWeights ? "on" : ""}`} onClick={() => setDraft((current) => ({ ...current, showModelWeights: !current.showModelWeights }))}><i /></button></div>}
     {admin && <div className="general-setting-card general-toggle-card"><div><strong>{c.showModelConnectionNames}</strong><small>{c.showModelConnectionNamesDesc}</small></div><button role="switch" aria-checked={draft.showModelConnectionNames === true} aria-label={c.showModelConnectionNames} className={`toggle ${draft.showModelConnectionNames ? "on" : ""}`} onClick={() => setDraft((current) => ({ ...current, showModelConnectionNames: !current.showModelConnectionNames }))}><i /></button></div>}
-    <AccentPicker c={c} label={c.accentTitle} help={c.accentHelp} palette={appearance.accentPalette} color={appearance.accentColor} onChange={patch} />
     {draft.models.some((model) => model.routerModel) && <div className="general-setting-card general-toggle-card"><div><strong>{c.lmfShowAllWindows}</strong><small>{c.lmfShowAllWindowsHelp}</small></div><button type="button" role="switch" aria-checked={appearance.lmfShowAllWindows === true} aria-label={c.lmfShowAllWindows} className={`toggle ${appearance.lmfShowAllWindows === true ? "on" : ""}`} onClick={() => patch({ lmfShowAllWindows: appearance.lmfShowAllWindows !== true })}><i /></button></div>}
+    </div><div className="subpage-group" data-subpage={locale === "ko" ? "색상" : "Colours"} data-subpage-desc={locale === "ko" ? "강조 색상, 배경 색, 로그인 화면 색상" : "Accent, background glow, sign-in colour"}>
+    <AccentPicker c={c} label={c.accentTitle} help={c.accentHelp} palette={appearance.accentPalette} color={appearance.accentColor} onChange={patch} />
     <div className="general-setting-card general-toggle-card"><div><strong>{c.chatBackgroundGlow}</strong><small>{c.chatBackgroundGlowHelp}</small></div><button type="button" role="switch" aria-checked={appearance.chatBackgroundGlow !== false} aria-label={c.chatBackgroundGlow} className={`toggle ${appearance.chatBackgroundGlow !== false ? "on" : ""}`} onClick={() => patch({ chatBackgroundGlow: appearance.chatBackgroundGlow === false })}><i /></button></div>
     {admin && <AccentPicker c={c} label={c.loginAccentTitle} help={c.loginAccentHelp} palette={loginAppearance.accentPalette} color={loginAppearance.accentColor} onChange={patchLogin} />}
+    </div><div className="subpage-group" data-subpage={locale === "ko" ? "환영 메시지" : "Greetings"} data-subpage-desc={locale === "ko" ? "시간대별 메인 화면 문구" : "Main screen greetings by time of day"}>
     <div className="general-setting-card greeting-settings">
       <div><strong>{locale === "ko" ? "환영 메시지" : "Greetings"}</strong><small>{locale === "ko" ? "메인 화면을 열 때마다 시간대에 맞는 문구를 무작위로 표시합니다." : "Show a random greeting for the time of day whenever the home screen opens."}</small></div>
       <p className="settings-help">{locale === "ko" ? "현재 언어의 문구를 편집합니다. {name}은 이름으로 바뀌며, 비워 두면 기본 문구를 사용합니다." : "Edit greetings for the current language. {name} becomes your name; leave blank to use the default."}</p>
@@ -3265,6 +3298,7 @@ function AppearanceSettings({ c, draft, setDraft, admin }: { c: CopySet; draft: 
         </details>;
       })}
     </div>
+    </div><div className="subpage-group" data-subpage={locale === "ko" ? "응답 표시" : "Responses"} data-subpage-desc={locale === "ko" ? "추론 설명, 생각 시간, 진행률, 스트리밍 표시" : "Reasoning notes, thinking time, progress, streaming"}>
     <div className="general-setting-card">
       <div><strong>{c.reasoningNotesTitle}</strong><small>{c.reasoningNotesHelp}</small></div>
       <div className="reasoning-notes-head">
@@ -3303,6 +3337,7 @@ function AppearanceSettings({ c, draft, setDraft, admin }: { c: CopySet; draft: 
       ], (id) => patch({ streamReveal: id as AppearancePreferences["streamReveal"] }))}
       {appearance.streamReveal === "fade" && <><p className="settings-help">{c.streamFadeDurationHelp}</p><div className="appearance-slider"><input type="range" min={80} max={800} step={20} aria-label={c.streamFadeDuration} value={appearance.streamFadeDurationMs} onChange={(event) => patch({ streamFadeDurationMs: Number(event.target.value) })} /><b>{appearance.streamFadeDurationMs} ms</b></div></>}
     </div>
+  </div>
   </div>;
 }
 
@@ -3421,13 +3456,17 @@ function ModelColumn({ c, models, connections, items, label, active, onChange, s
       return;
     }
     setSelection([]); anchorRef.current = id;
-    onChange(id); openDetail(true);
+    // Choosing a row only selects it (on a phone the order buttons then act on it); its pencil opens the editor.
+    onChange(id);
   }
   const toggle = () => setHideHidden(value => { const next = !value; try { window.localStorage.setItem(HIDE_HIDDEN_MODELS_KEY, next ? "1" : "0"); } catch { /* private mode */ } return next; });
   const row = (item: ColumnItem) => <button key={item.id} draggable={Boolean(onMove)} className={`${item.id === active ? "active" : ""} ${selected.has(item.id) ? "selected" : ""} ${item.hidden ? "struck" : item.dimmed ? "dimmed" : ""}`} aria-pressed={onMove && selected.size ? selected.has(item.id) : undefined} title={item.hidden ? (ko ? "메인 인터페이스에 표시하지 않는 모델" : "Not shown in the main interface") : undefined} onClick={(event) => clickRow(event, item.id)} onDragStart={(event) => { const ids = selected.has(item.id) ? shown.map(row => row.id).filter(id => selected.has(id)) : [item.id]; if (!selected.has(item.id)) setSelection([]); event.dataTransfer.effectAllowed = "move"; event.dataTransfer.setData("text/plain", JSON.stringify(ids)); }} onDragOver={(event) => { if (onMove) { event.preventDefault(); event.dataTransfer.dropEffect = "move"; } }} onDrop={(event) => { if (!onMove) return; event.preventDefault(); let ids: unknown; try { ids = JSON.parse(event.dataTransfer.getData("text/plain")); } catch { return; } if (Array.isArray(ids) && ids.every(id => typeof id === "string")) onMove(ids, item.id); }}><span className="model-type-icon">{item.icon}{item.status && <i className={`server-status-dot ${item.status}`} role="img" aria-label={item.statusLabel} title={item.statusLabel} />}</span><span><strong>{item.name}</strong>{item.detail && <small>{item.detail}</small>}</span></button>;
+  // Phones only: the pencil at the end of each row opens that item's editor on its own screen.
+  const editButton = (item: ColumnItem) => <button key={`${item.id}-edit`} type="button" className="model-row-edit" aria-label={ko ? `${item.name} 설정 편집` : `Edit ${item.name}`} onClick={() => { setSelection([]); onChange(item.id); openDetail(true, item.name); }}><Pencil size={15} /></button>;
+  const rowWithEdit = (item: ColumnItem) => [row(item), editButton(item)];
   return <aside className="model-column"><div className="model-column-head"><span>{label || c.models}</span>{action}</div>
     {hiddenCount > 0 && <div className="model-column-filter"><span>{ko ? `가린 모델 안보이기 (${hiddenCount})` : `Hide hidden models (${hiddenCount})`}</span><button type="button" role="switch" aria-checked={hideHidden} aria-label={ko ? "가린 모델 안보이기" : "Hide hidden models"} className={`toggle small ${hideHidden ? "on" : ""}`} onClick={toggle}><i /></button></div>}
-    <div className="model-column-list">{groups.map((group, index) => group.name ? <section key={`${group.name}-${index}`} className="model-column-group"><h5>{group.name}<small>{group.rows.length}</small></h5>{group.rows.map(row)}</section> : group.rows.map(row))}</div></aside>;
+    <div className="model-column-list">{groups.map((group, index) => group.name ? <section key={`${group.name}-${index}`} className="model-column-group"><h5>{group.name}<small>{group.rows.length}</small></h5>{group.rows.map(rowWithEdit)}</section> : group.rows.map(rowWithEdit))}</div></aside>;
 }
 
 function ModelSettings({ c, draft, availableModels, setDraft, activeModelId, setActiveModelId, activeModel, updateModel, addAlias, account }: ModelEditorProps & { c: CopySet; availableModels: ModelConfig[]; setDraft: React.Dispatch<React.SetStateAction<PublicConfig>>; updateModel: (patch: Partial<ModelConfig>) => void; addAlias: () => void; account?: AccountInfo }) {
