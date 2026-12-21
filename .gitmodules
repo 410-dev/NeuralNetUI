@@ -1,0 +1,3 @@
+[submodule "vm-agent/full-computer"]
+	path = vm-agent/full-computer
+	url = https://github.com/410-dev/FullComputer.git
