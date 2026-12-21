@@ -4,6 +4,17 @@ NeuralNetUI의 릴리스별 변경 사항입니다. 설치와 사용 방법은 [
 
 ## Release 2.0 (개발 중)
 
+- **Full Computer**: XFCE 데스크톱과 Google Chrome을 갖춘 가상 컴퓨터 [FullComputer](https://github.com/410-dev/FullComputer)를 `vm-agent/full-computer` 서브모듈로 추가했습니다. Docker(amd64·arm64)와 Docker 없는 LXC 설치를 모두 지원해요.
+  - **브라우저:** 등록하면 `browser_*` 도구가 그 컴퓨터의 실제 Chrome을 [NoHeadless](https://github.com/410-dev/NoHeadlessMCP)로 씁니다. 채팅마다 자기 탭을 쓰고, 로그인은 Chrome에 그대로 남아요.
+  - **함께 쓰기:** 같은 컴퓨터를 Claude나 ChatGPT 같은 다른 AI도 MCP(OAuth)로 함께 씁니다.
+  - **화면 보기:** 가상 컴퓨터 카드에 브라우저가 "Google Chrome (NoHeadless) · 연결됨"으로 표시되고, Cookies 버튼 대신 웹 데스크톱(noVNC) 링크가 나옵니다.
+- **가상 컴퓨터 서버 1.2.0**:
+  - `NNUI_VM_SHARED_USER`를 설정하면 모든 호출자가 리눅스 계정 하나의 홈, 화면, 브라우저를 함께 써요.
+  - `NNUI_VM_BROWSER=noheadless`를 설정하면 브라우저 세션이 NoHeadless 게이트웨이를 거쳐 실제 Chrome을 씁니다. NeuralNetUI가 직접 부르는 `browser_fill`과 `browser_markdown`도 그대로 동작해요.
+  - 이 모드에서는 쿠키를 Chrome이 관리하므로 `/browser-cookies`가 409(`browser_managed`)를 돌려줍니다.
+  - 내려받기(`/browser-download`)는 Chrome이 받은 파일을 그대로 전달합니다.
+  - `computer_info`에 브라우저 종류와 연결 상태, 공유 작업 공간 여부가 나와요.
+
 - **LMFuseFramework 드라이버**: `설정 > 연결`에 **LMFuseFramework**를 추가했습니다(기본 주소 `http://localhost:8700/v1`, 키가 비어 있으면 `LMF_API_KEY`). 채팅마다 LMFuseFramework 세션을 이어 쓰며(`X-LMF-Session`, 마이그레이션 30 `lmf_sessions`), 서버가 닫은 세션은 새 세션으로 자동으로 바꿉니다. 모델 로드·언로드·상주 관리는 하지 않습니다.
 - **LMFuseFramework 0.3.4 이상 필요**: 세션 기록 동기화가 기록 해시로 바뀌어 분기 전환·편집도 감지하고, `?purge=1` 삭제로 서버 기록까지 지웁니다. 일반 턴, 도구 호출 턴, 도구 다음 턴에서 NeuralNetUI가 보내는 기록이 세션을 그대로 잇는 것을 확인했습니다.
 - **LMF 세션 정리**: 채팅을 삭제하면 그 채팅의 LMFuseFramework 세션을 서버에서 바로 삭제합니다(`DELETE /v1/lmf/sessions/{id}?purge=1`). 관리자가 연결마다 정하는 **세션 유지 시간**(기본 24시간) 동안 이어지지 않은 채팅도 서버 세션만 삭제하고, 채팅은 그대로 둡니다. 서버에 닿지 못하면 1분마다 다시 시도합니다.

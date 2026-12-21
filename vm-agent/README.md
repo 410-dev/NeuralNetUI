@@ -48,6 +48,27 @@ GUI=1 NNUI_VM_KEY=... CLOUDFLARE_TUNNEL_TOKEN='...' docker compose up -d --build
 
 `NNUI_VM_KEY`를 비우면 키를 만들어 로그(`docker compose logs vm`)와 `/var/lib/neuralnetui-vm/key`에 남깁니다.
 
+### Full Computer (데스크톱 + Google Chrome)
+
+`vm-agent/full-computer`(서브모듈, [FullComputer](https://github.com/410-dev/FullComputer))는 XFCE 데스크톱과 Google Chrome을 갖춘 가상 컴퓨터예요. Docker나 LXC에서 돌릴 수 있어요.
+
+- **브라우저:** `browser_*` 도구가 Obscura 대신 그 컴퓨터의 실제 Chrome을 써요. [NoHeadless](https://github.com/410-dev/NoHeadlessMCP)로 연결되고, 채팅마다 자기 탭을 씁니다.
+- **함께 쓰기:** Claude나 ChatGPT 같은 다른 AI도 같은 컴퓨터를 MCP(`/mcp`, OAuth)로 함께 써요.
+- **사람용 화면:** 웹 데스크톱(`/desktop/`)으로 화면을 보고 직접 조작할 수 있어요.
+- **등록:** 주소는 `https://<호스트>/vm/mcp`이고, 키는 처음 시작할 때 출력됩니다.
+
+```bash
+git submodule update --init --recursive vm-agent/full-computer
+cd vm-agent/full-computer && scripts/build-local.sh && docker compose up -d
+```
+
+이 서버를 Full Computer처럼 쓰게 하는 설정 (1.2.0):
+
+| 환경 변수 | 뜻 |
+| --- | --- |
+| `NNUI_VM_SHARED_USER=<계정>` | 호출자마다 작업 공간을 나누지 않고, 모든 호출자가 이 리눅스 계정의 홈, 화면, 브라우저를 함께 씁니다. |
+| `NNUI_VM_BROWSER=noheadless` | `/browser/<세션>`이 NoHeadless 게이트웨이(`NNUI_VM_NOHEAD_URL`, 키는 `NNUI_VM_NOHEAD_KEY` 또는 `NNUI_VM_NOHEAD_KEY_FILE`)로 실제 Chrome을 써요. 쿠키는 Chrome이 직접 관리해서, `/browser-cookies`는 409(`browser_managed`)를 돌려줍니다. |
+
 ## 보안
 
 - 모든 요청에 `Authorization: Bearer <키>`가 필요합니다. 키는 설정 파일(권한 600)에만 저장됩니다.

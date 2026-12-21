@@ -1,6 +1,6 @@
 "use client";
 
-import { Cable, ChevronDown, CirclePlus, Cookie, Copy, LogIn, Info, LoaderCircle, Monitor, Pencil, PlugZap, Save, Settings, ShieldCheck, Trash2, X } from "lucide-react";
+import { AppWindow, Cable, ChevronDown, CirclePlus, Cookie, Copy, LogIn, Info, LoaderCircle, Monitor, Pencil, PlugZap, Save, Settings, ShieldCheck, Trash2, X } from "lucide-react";
 import { FormEvent, useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import type { McpAuthType, McpConnection, McpEntitlement, McpToolInfo, McpToolPolicy } from "@/lib/types";
@@ -132,7 +132,10 @@ function McpConnectionDialog({ ko, initial, onClose, onSaved }: { ko: boolean; i
   </div>,document.body);
 }
 
-type VmInfo = { distribution?: string; os?: string; architecture?: string; environment?: string; gui?: { available: boolean; control: boolean; reason?: string | null }; browser?: { version?: string | null; stealth?: boolean }; workspace?: { home?: string; account?: string | null } };
+type VmInfo = { distribution?: string; os?: string; architecture?: string; environment?: string; gui?: { available: boolean; control: boolean; reason?: string | null }; browser?: { engine?: string; via?: string; version?: string | null; stealth?: boolean; online?: boolean }; workspace?: { home?: string; account?: string | null; shared?: boolean } };
+
+/** A Full Computer serves the virtual computer at …/vm/mcp and its web desktop at …/desktop/ on the same address. */
+const desktopUrl = (endpoint: string) => /\/vm\/mcp\/?$/.test(endpoint) ? endpoint.replace(/\/vm\/mcp\/?$/, "/desktop/") : "";
 
 /** The URL people paste may be the server root or its /mcp endpoint; the connection stores the endpoint. */
 const vmEndpoint = (value: string) => { const trimmed = value.trim().replace(/\/+$/, ""); return !trimmed ? "" : /\/mcp$/.test(trimmed) ? trimmed : `${trimmed}/mcp`; };
@@ -217,16 +220,17 @@ function VirtualComputerCard({ ko, connection, onChanged, onPermissions, onRemov
       {!info ? <span className="vm-info"><LoaderCircle size={13} className="spin" />{ko ? "확인 중" : "Checking"}</span> : detail ? <span className="vm-info">
         <span>{detail.distribution || detail.os} · {detail.architecture} · {detail.environment}</span>
         <span>{detail.gui?.available ? (detail.gui.control ? (ko ? "GUI: 화면·마우스·키보드 사용 가능" : "GUI: screen, mouse and keyboard") : (ko ? "GUI: 화면 캡처만" : "GUI: screenshots only")) : (ko ? "GUI 없음 (셸·파일·브라우저만)" : "No GUI (shell, files, browser)")}</span>
-        <span>{detail.browser?.version ? `${detail.browser.version}${detail.browser.stealth ? " · stealth" : ""}` : (ko ? "브라우저 없음" : "No browser")}</span>
+        <span>{detail.browser?.engine === "chrome" ? `Google Chrome (NoHeadless) · ${detail.browser.online ? (ko ? "연결됨" : "connected") : (ko ? "연결 안 됨" : "not connected")}` : detail.browser?.version ? `${detail.browser.version}${detail.browser.stealth ? " · stealth" : ""}` : (ko ? "브라우저 없음" : "No browser")}</span>
       </span> : <span className="vm-info error">{info.error || (ko ? "연결할 수 없습니다." : "Not reachable.")}</span>}
-      <span className="vm-actions"><button type="button" className="subtle-action" onClick={() => onPermissions(connection)}><ShieldCheck size={14} />{ko ? "도구 권한" : "Tool permissions"}</button><button type="button" className="subtle-action" onClick={() => setCookies(true)}><Cookie size={14} />Cookies</button><button type="button" className="subtle-action" onClick={() => setEditing(true)}><Pencil size={14} />{ko ? "수정" : "Edit"}</button><button type="button" className="subtle-action danger" onClick={() => onRemove(connection)}><Trash2 size={14} />{ko ? "삭제" : "Delete"}</button></span>
+      <span className="vm-actions"><button type="button" className="subtle-action" onClick={() => onPermissions(connection)}><ShieldCheck size={14} />{ko ? "도구 권한" : "Tool permissions"}</button>{detail?.browser?.engine === "chrome" ? desktopUrl(connection.url) && <a className="subtle-action" href={desktopUrl(connection.url)} target="_blank" rel="noreferrer"><AppWindow size={14} />{ko ? "웹 데스크톱" : "Web desktop"}</a> : <button type="button" className="subtle-action" onClick={() => setCookies(true)}><Cookie size={14} />Cookies</button>}<button type="button" className="subtle-action" onClick={() => setEditing(true)}><Pencil size={14} />{ko ? "수정" : "Edit"}</button><button type="button" className="subtle-action danger" onClick={() => onRemove(connection)}><Trash2 size={14} />{ko ? "삭제" : "Delete"}</button></span>
     </div>}
     {cookies && <VmCookiesDialog ko={ko} onClose={() => setCookies(false)} />}
     {open && editing && <form className="vm-form" onSubmit={save}>
       <div className="vm-install"><span>{ko ? "1. 가상 컴퓨터로 쓸 리눅스(LXC·Docker·실제 컴퓨터)나 macOS에서 설치합니다. 끝나면 주소와 키가 출력됩니다." : "1. Install on the Linux machine (LXC, Docker or bare metal) or Mac you want to use. It prints an address and a key."}</span>
         <code>{command}</code>
         <button type="button" className="subtle-action" onClick={() => { void navigator.clipboard?.writeText(command).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1500); }); }}><Copy size={13} />{copied ? (ko ? "복사됨" : "Copied") : (ko ? "명령 복사" : "Copy command")}</button>
-        <small>{ko ? "터널 없이 같은 네트워크에서 쓰려면 --tunnel-token 대신 --bind 0.0.0.0 을, 화면 제어 도구까지 설치하려면 --gui 를 붙입니다. Docker는 저장소의 vm-agent 폴더(docker compose up -d)를 쓰면 됩니다." : "Without a tunnel on the same network, use --bind 0.0.0.0 instead of --tunnel-token; add --gui for screen and input tools. For Docker, use the repository's vm-agent folder (docker compose up -d)."}</small></div>
+        <small>{ko ? "터널 없이 같은 네트워크에서 쓰려면 --tunnel-token 대신 --bind 0.0.0.0 을, 화면 제어 도구까지 설치하려면 --gui 를 붙입니다. Docker는 저장소의 vm-agent 폴더(docker compose up -d)를 쓰면 됩니다." : "Without a tunnel on the same network, use --bind 0.0.0.0 instead of --tunnel-token; add --gui for screen and input tools. For Docker, use the repository's vm-agent folder (docker compose up -d)."}</small>
+        <small>{ko ? "데스크톱과 Google Chrome을 갖춘 Full Computer(Docker·LXC)는 저장소의 vm-agent/full-computer 폴더에 있습니다. 주소는 https://<호스트>/vm/mcp 이고, 같은 컴퓨터를 Claude·ChatGPT 같은 다른 AI도 MCP로 함께 쓸 수 있습니다." : "Full Computer (Docker or LXC), with a desktop and Google Chrome, is in the repository's vm-agent/full-computer folder. Its address is https://<host>/vm/mcp, and other AIs such as Claude or ChatGPT can use the same computer over MCP."}</small></div>
       <label className="field"><span>{ko ? "2. 주소" : "2. Address"}</span><input value={url} onChange={event => setUrl(event.target.value)} placeholder="https://vm.example.com/mcp" /></label>
       <label className="field"><span>{ko ? "3. 키" : "3. Key"}</span><input type="password" value={key} onChange={event => setKey(event.target.value)} placeholder={connection?.hasCredential ? (ko ? "저장된 키 유지" : "Keep the saved key") : ""} /></label>
       <label className="field"><span>{ko ? "도구 정의 전달 방식" : "Tool definitions sent to the model"}</span><SelectMenu label={ko ? "도구 정의 전달 방식" : "Tool definitions"} value={definitions} options={[{ value: "on_demand", label: ko ? "필요할 때만 (기본)" : "On demand (default)" }, { value: "trimmed", label: ko ? "길이 제한" : "Length-capped" }, { value: "full", label: ko ? "전체" : "Full" }]} onChange={value => setDefinitions(value as McpDraft["toolDefinitions"])} /><small>{definitions === "on_demand" ? (ko ? "셸·파일·브라우저·입력 카드 도구 약 50개(전체 약 2만 1천 자)를 이름과 한 줄 설명만 보내고, 모델이 쓰려는 도구의 정의를 그때 받습니다(browser_* 처럼 묶음으로도). shell_run, browser_navigate, browser_markdown은 항상 전체 정의를 보냅니다." : "About 50 shell, file, browser and input-card tools (about 21,000 characters in full) go as names and one-line summaries; the model fetches the definitions it needs (also as a group, e.g. browser_*). shell_run, browser_navigate and browser_markdown always go in full.") : definitions === "full" ? (ko ? "모든 도구의 설명과 입력 형식을 그대로 보냅니다." : "Every tool's description and argument schema goes as is.") : (ko ? "도구 설명은 1,000자, 입력 항목 설명은 300자에서 자릅니다." : "Descriptions are cut at 1,000 characters and field descriptions at 300.")}</small></label>

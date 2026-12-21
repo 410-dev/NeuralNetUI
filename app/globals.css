@@ -600,6 +600,7 @@ button.usage-lmf-name:hover { color:#fff; }
 .connection-test strong, .reason-capability strong { font-size: 12px; }.connection-test small, .reason-capability small { color: var(--dim); margin-top: 4px; font-size: 10px; line-height: 1.45; }
 .connection-test button, .subtle-action { display: flex; align-items: center; gap: 7px; white-space: nowrap; height: 36px; border-radius: var(--radius-pill); background: rgba(255,255,255,.06); color: var(--text); padding: 0 15px; font-size: 11px; transition: background .16s; }
 .connection-test button:hover, .subtle-action:hover { background: rgba(255,255,255,.1); }
+a.subtle-action { text-decoration: none; }
 .connection-list { display: grid; gap: 12px; }
 .connection-card { display: grid; gap: 13px; padding: 15px; border: 1px solid var(--border); border-radius: var(--radius-md); background: rgba(255,255,255,.018); }
 .connection-card[draggable="true"] { cursor: default; }

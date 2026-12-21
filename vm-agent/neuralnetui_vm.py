@@ -6,8 +6,9 @@ One file, Python 3.9+ standard library only. It turns a Linux machine (LXC, Dock
 "virtual computer" a NeuralNetUI model can use:
 
   POST /mcp                     MCP (Streamable HTTP): computer info, shell, background jobs, screen and input
-  POST /browser/<session>       MCP proxy to an Obscura headless browser, one process per session
-  GET  /browser-download        a file fetched by Obscura with the account's cookies
+  POST /browser/<session>       MCP proxy to the browser: an Obscura headless browser, one process per session, or
+                                (NNUI_VM_BROWSER=noheadless) the computer's real Chrome through a NoHeadless gateway
+  GET  /browser-download        a file fetched by the browser with the account's cookies
   GET|PUT /browser-cookies      the account browser's cookies as cookies.txt (Netscape format); kept only here
   GET|PUT /files?path=...       file transfer with the caller's workspace
 
@@ -22,6 +23,11 @@ Configuration (environment variables override the JSON config file given with --
   NNUI_VM_HOME      data folder (workspaces, browser profiles)
   NNUI_VM_OBSCURA   path to the obscura binary (default: next to this file in bin/, else on PATH)
   NNUI_VM_ACCOUNTS  0 keeps workspaces as folders instead of separate Linux accounts
+  NNUI_VM_SHARED_USER  one Linux account every caller shares (its home, its desktop, its browser) instead of a
+                    workspace per caller; Full Computer runs this way
+  NNUI_VM_BROWSER   "obscura" (default) or "noheadless": the browser tools drive Chrome on this computer through
+                    the NoHeadless gateway at NNUI_VM_NOHEAD_URL (default http://127.0.0.1:7333) with the API key
+                    in NNUI_VM_NOHEAD_KEY (or the file NNUI_VM_NOHEAD_KEY_FILE)
   DISPLAY           X display for screen and input tools on Linux (no display means no GUI tools)
 """
 import argparse
@@ -42,11 +48,13 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-VERSION = "1.1.1"
+VERSION = "1.2.0"
 PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"]
 MAX_OUTPUT = 100_000
 SYSTEM = platform.system()  # "Linux" or "Darwin"
@@ -76,6 +84,20 @@ class Config:
         # Obscura renders pages itself; stealth is on unless turned off.
         self.stealth = str(os.environ.get("NNUI_VM_STEALTH", data.get("stealth", "1"))).lower() not in ("0", "false", "no")
         self.idle_minutes = int(os.environ.get("NNUI_VM_BROWSER_IDLE_MINUTES") or data.get("browserIdleMinutes") or 10)
+        self.shared_user = os.environ.get("NNUI_VM_SHARED_USER") or data.get("sharedUser") or None
+        self.browser = (os.environ.get("NNUI_VM_BROWSER") or data.get("browser") or "obscura").lower()
+        self.nohead_url = (os.environ.get("NNUI_VM_NOHEAD_URL") or data.get("noheadUrl") or "http://127.0.0.1:7333").rstrip("/")
+        self.nohead_key_file = os.environ.get("NNUI_VM_NOHEAD_KEY_FILE") or data.get("noheadKeyFile") or None
+        self._nohead_key = os.environ.get("NNUI_VM_NOHEAD_KEY") or data.get("noheadKey") or ""
+
+    @property
+    def nohead_key(self):
+        """Read on use: Full Computer writes the key file when the gateway first starts, possibly after this server."""
+        if self._nohead_key: return self._nohead_key
+        try:
+            with open(self.nohead_key_file, encoding="utf-8") as handle: return handle.read().strip()
+        except (OSError, TypeError):
+            return ""
 
 
 CONFIG = None
@@ -98,10 +120,22 @@ class Workspace:
     def __init__(self, caller):
         if not USER_ID.match(caller or ""):
             raise PermissionError("Missing or invalid X-NNUI-User header.")
+        if CONFIG.shared_user:
+            caller = "shared"
         digest = hashlib.sha256(caller.encode()).hexdigest()[:12]
         self.caller = caller
         self.account = None
         useradd, runuser = system_tool("useradd"), system_tool("runuser")
+        if CONFIG.shared_user:
+            # Everyone uses the one desktop account: the same home, screen and browser profile.
+            exists = subprocess.run([system_tool("id") or "id", "-u", CONFIG.shared_user], capture_output=True).returncode == 0
+            if not exists: raise RuntimeError(f"The shared account {CONFIG.shared_user} does not exist.")
+            if IS_ROOT and runuser and SYSTEM == "Linux":
+                self.account, self.runuser = CONFIG.shared_user, runuser
+            self.home = os.path.expanduser(f"~{CONFIG.shared_user}")
+            self.state = os.path.join(CONFIG.home, "state", digest)
+            os.makedirs(self.state, mode=0o700, exist_ok=True)
+            return
         # NNUI_VM_ACCOUNTS=0 keeps workspaces as folders even as root (e.g. when testing on a shared machine).
         if IS_ROOT and SYSTEM == "Linux" and useradd and runuser and os.environ.get("NNUI_VM_ACCOUNTS", "1") != "0":
             account = f"nnui-{digest}"
@@ -151,6 +185,8 @@ _workspaces = {}
 
 
 def workspace_for(caller):
+    if CONFIG.shared_user and USER_ID.match(caller or ""):
+        caller = "shared"
     with _workspace_lock:
         found = _workspaces.get(caller)
     if found:
@@ -381,8 +417,22 @@ def computer_info(ws):
         distro = f"macOS {platform.mac_ver()[0]}"
     kind = "docker" if os.path.exists("/.dockerenv") else "lxc" if os.environ.get("container") == "lxc" or os.path.exists("/run/host/container-manager") else "machine"
     return {"server_version": VERSION, "os": SYSTEM, "distribution": distro, "kernel": platform.release(), "architecture": platform.machine(), "hostname": platform.node(),
-            "environment": kind, "gui": gui, "browser": {"engine": "obscura", "version": obscura_version(), "stealth": CONFIG.stealth},
-            "workspace": {"home": ws.home, "account": ws.account}, "python": platform.python_version(), "cpus": os.cpu_count()}
+            "environment": kind, "gui": gui, "browser": browser_info(),
+            "workspace": {"home": ws.home, "account": ws.account, "shared": bool(CONFIG.shared_user)}, "python": platform.python_version(), "cpus": os.cpu_count()}
+
+
+def browser_info():
+    if CONFIG.browser == "noheadless":
+        info = {"engine": "chrome", "via": "noheadless", "cookies": "managed in Chrome", "online": False}
+        try:
+            with urllib.request.urlopen(urllib.request.Request(f"{CONFIG.nohead_url}/health"), timeout=5) as response:
+                health = json.loads(response.read() or b"{}")
+            info["online"] = "chrome" in (health.get("browsers") or [])
+            info["gateway"] = health.get("version")
+        except Exception as error:
+            info["error"] = str(error)
+        return info
+    return {"engine": "obscura", "version": obscura_version(), "stealth": CONFIG.stealth}
 
 
 TOOLS = {
@@ -702,7 +752,179 @@ class Browsers:
             for _, item in done: item.close()
 
 
+# ------------------------------------------------------------------------------------------------ Chrome through NoHeadless
+
+# With NNUI_VM_BROWSER=noheadless the browser is the computer's real Google Chrome, driven by the NoHeadless extension
+# through its gateway. /browser/<session> stays an MCP endpoint: each session is a persistent NoHeadless browser session
+# (its own tabs in its own window; tabs outlive a reconnect), its tools carry the browser_ prefix NeuralNetUI expects,
+# and a few names NeuralNetUI calls itself (browser_fill, browser_markdown) are mapped onto NoHeadless tools. Chrome keeps
+# its own cookies and logins, shared by every session and by people using the desktop.
+
+NOHEAD_HIDDEN = {"browsers_list", "browser_select"}  # one Chrome on this computer: nothing to choose
+
+
+def nohead_session_name(ws, session):
+    base = f"nnui-{session}" if ws.caller == "shared" else f"nnui-{ws.caller[:8]}-{session}"
+    return re.sub(r"[^\w.:-]", "_", base)[:48]
+
+
+class NoheadError(RuntimeError):
+    pass
+
+
+class NoheadBrowser:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.sessions = {}  # session name -> gateway MCP session id
+        self.ids = iter(range(1, 1 << 62))
+
+    def _post(self, name, message, sid=None, timeout=180):
+        if not CONFIG.nohead_key: raise NoheadError("The NoHeadless gateway key is not available yet.")
+        headers = {"Authorization": f"Bearer {CONFIG.nohead_key}", "Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+                   "X-Nohead-Session": name, "X-Nohead-Browser": "chrome", "MCP-Protocol-Version": PROTOCOL_VERSIONS[0]}
+        if sid: headers["Mcp-Session-Id"] = sid
+        request = urllib.request.Request(f"{CONFIG.nohead_url}/mcp", data=json.dumps(message).encode(), headers=headers, method="POST")
+        try:
+            response = urllib.request.urlopen(request, timeout=timeout)
+        except urllib.error.HTTPError as error:
+            body = error.read().decode("utf-8", "replace")
+            if error.code in (400, 404) and sid: raise KeyError("session expired")
+            raise NoheadError(f"The browser gateway answered {error.code}: {body[:300]}")
+        except urllib.error.URLError as error:
+            raise NoheadError(f"The browser gateway is not reachable: {error.reason}")
+        with response:
+            new_sid = response.headers.get("Mcp-Session-Id") or sid
+            if "id" not in message: return None, new_sid
+            kind = response.headers.get("Content-Type") or ""
+            if "text/event-stream" not in kind:
+                raw = response.read()
+                return (json.loads(raw) if raw else None), new_sid
+            data = []
+            for line in response:
+                line = line.decode("utf-8", "replace").rstrip("\r\n")
+                if line.startswith("data:"): data.append(line[5:].lstrip())
+                elif not line and data:
+                    payload = json.loads("\n".join(data)); data = []
+                    if payload.get("id") == message["id"] and ("result" in payload or "error" in payload): return payload, new_sid
+            raise NoheadError("The browser gateway closed the stream without an answer.")
+
+    def _open(self, name):
+        init = {"jsonrpc": "2.0", "id": next(self.ids), "method": "initialize", "params": {"protocolVersion": PROTOCOL_VERSIONS[0], "capabilities": {}, "clientInfo": {"name": "neuralnetui-vm", "version": VERSION}}}
+        response, sid = self._post(name, init)
+        if not sid: raise NoheadError("The browser gateway did not open a session.")
+        self._post(name, {"jsonrpc": "2.0", "method": "notifications/initialized"}, sid)
+        with self.lock: self.sessions[name] = sid
+        return sid, (response or {}).get("result") or {}
+
+    def request(self, name, method, params, timeout=180):
+        """One MCP request on the session `name`, opening (or reopening an expired) gateway session as needed."""
+        for attempt in range(2):
+            with self.lock: sid = self.sessions.get(name)
+            if not sid: sid, _ = self._open(name)
+            try:
+                response, _ = self._post(name, {"jsonrpc": "2.0", "id": next(self.ids), "method": method, "params": params}, sid, timeout)
+                if response and "error" in response: raise NoheadError(response["error"].get("message") or "browser error")
+                return (response or {}).get("result") or {}
+            except KeyError:
+                with self.lock: self.sessions.pop(name, None)
+                if attempt: raise NoheadError("The browser session could not be reopened.")
+
+    def call(self, name, tool, args, timeout=180):
+        return self.request(name, "tools/call", {"name": tool, "arguments": args}, timeout)
+
+    def tools(self, name):
+        tools = []
+        for tool in self.request(name, "tools/list", {}).get("tools", []):
+            if tool["name"] in NOHEAD_HIDDEN: continue
+            tool = dict(tool)
+            if not tool["name"].startswith("browser_"): tool["name"] = "browser_" + tool["name"]
+            tool["description"] = f"[Chrome on the virtual computer] {tool.get('description') or ''}".strip()
+            tools.append(tool)
+        tools.append({"name": "browser_markdown", "description": "[Chrome on the virtual computer] Open a URL in your tab (or use the current page) and return the page as markdown. Shortcut for browser_navigate + browser_get_content.",
+                      "inputSchema": {"type": "object", "additionalProperties": False, "properties": {"url": {"type": "string", "description": "URL to open first (default: the current page)"}, "max_chars": {"type": "integer"}, "tab": {"type": "integer"}}},
+                      "annotations": {"readOnlyHint": True}})
+        tools.append({"name": "browser_fill", "description": "[Chrome on the virtual computer] Replace the value of an input (ref from browser_snapshot, or a CSS selector).",
+                      "inputSchema": {"type": "object", "additionalProperties": False, "required": ["value"], "properties": {"ref": {"type": "string"}, "selector": {"type": "string"}, "value": {"type": "string"}, "tab": {"type": "integer"}}}})
+        return tools
+
+    def ensure_tab(self, name, args):
+        """Navigation without a tab of its own opens one (NoHeadless works in the session's own tabs)."""
+        listed = self.call(name, "tabs_list", {})
+        text = "".join(part.get("text", "") for part in listed.get("content", []) if part.get("type") == "text")
+        try: info = json.loads(text)
+        except ValueError: info = {}
+        if info.get("current") is None:
+            return self.call(name, "tab_open", {"url": args.get("url"), **({"wait": args["wait"]} if args.get("wait") else {})})
+        return None
+
+    def run(self, name, tool, args):
+        args = dict(args or {})
+        if tool == "browser_markdown":
+            if args.get("url"):
+                opened = self.ensure_tab(name, args)
+                if not opened or opened.get("isError"):
+                    result = self.call(name, "navigate", {"url": args["url"], **({"tab": args["tab"]} if args.get("tab") else {})})
+                    if result.get("isError"): return result
+            return self.call(name, "get_content", {"format": "markdown", **{k: args[k] for k in ("max_chars", "tab") if args.get(k) is not None}})
+        if tool == "browser_fill":
+            return self.call(name, "type", {"text": str(args.get("value") or ""), "clear": True, **{k: args[k] for k in ("ref", "selector", "tab") if args.get(k)}})
+        source = tool[len("browser_"):] if tool.startswith("browser_") and tool != "browser_select" else tool
+        if source == "navigate" and not args.get("tab"):
+            opened = self.ensure_tab(name, args)
+            if opened and not opened.get("isError"): return opened
+        return self.call(name, source, args, timeout=600 if source in ("download_media", "wait_for") else 180)
+
+    def handle(self, ws, session, message):
+        """An MCP message from NeuralNetUI for the browser session `session`; returns the response (None for a notification)."""
+        name = nohead_session_name(ws, session)
+        method, ident, params = message.get("method"), message.get("id"), message.get("params") or {}
+        if ident is None: return None
+        try:
+            if method == "initialize":
+                version = params.get("protocolVersion") if params.get("protocolVersion") in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0]
+                with self.lock: known = name in self.sessions
+                upstream = {} if known else self._open(name)[1]
+                return {"jsonrpc": "2.0", "id": ident, "result": {"protocolVersion": version, "capabilities": {"tools": {"listChanged": False}}, "serverInfo": {"name": "neuralnetui-vm-chrome", "version": VERSION},
+                        "instructions": "Google Chrome on the virtual computer (the same browser people see on its desktop, with its logins). " + (upstream.get("instructions") or "")}}
+            if method == "ping": return {"jsonrpc": "2.0", "id": ident, "result": {}}
+            if method == "tools/list": return {"jsonrpc": "2.0", "id": ident, "result": {"tools": self.tools(name)}}
+            if method == "tools/call": return {"jsonrpc": "2.0", "id": ident, "result": self.run(name, params.get("name") or "", params.get("arguments") or {})}
+            return {"jsonrpc": "2.0", "id": ident, "error": {"code": -32601, "message": f"Method not found: {method}"}}
+        except NoheadError as error:
+            if method == "tools/call": return {"jsonrpc": "2.0", "id": ident, "result": {"content": [{"type": "text", "text": f"Error: {error}"}], "isError": True}}
+            return {"jsonrpc": "2.0", "id": ident, "error": {"code": -32000, "message": str(error)}}
+
+    def rpc(self, name, method, params, timeout=900):
+        """A NoHeadless JSON-RPC call (downloads) in the session `name`."""
+        request = urllib.request.Request(f"{CONFIG.nohead_url}/v1/rpc", data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode(),
+                                         headers={"Authorization": f"Bearer {CONFIG.nohead_key}", "Content-Type": "application/json", "X-Nohead-Session": name, "X-Nohead-Browser": "chrome"}, method="POST")
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response: body = json.loads(response.read() or b"{}")
+        except urllib.error.URLError as error:
+            raise NoheadError(f"The browser gateway is not reachable: {getattr(error, 'reason', error)}")
+        if "error" in body: raise NoheadError(body["error"].get("message") or "browser error")
+        return body.get("result") or {}
+
+    def download(self, ws, session, url, out):
+        """Chrome (with its cookies) saves the file on this computer; it is streamed into `out` and deleted."""
+        result = self.rpc(nohead_session_name(ws, session), "media.download", {"urls": [url], "dir": f"nnui-{uuid.uuid4().hex[:8]}", "method": "auto", "streams": "skip"})
+        item = next(iter(result.get("results") or []), {})
+        if not item.get("ok") or not item.get("path"): raise NoheadError(item.get("error") or "The browser could not download the file.")
+        path = item["path"]
+        try:
+            total = 0
+            with open(path, "rb") as handle:
+                for chunk in iter(lambda: handle.read(65536), b""):
+                    total += len(chunk); out(chunk)
+            return total
+        finally:
+            try:
+                os.remove(path); os.rmdir(os.path.dirname(path))
+            except OSError: pass
+
+
 BROWSERS = None
+NOHEAD = None
 
 
 def cleanup_browser_profiles():
@@ -799,6 +1021,8 @@ class Handler(BaseHTTPRequestHandler):
                 with open(target, "rb") as handle: shutil.copyfileobj(handle, self.wfile, 1 << 16)
             except PermissionError as error: self.reply(403, {"error": str(error)})
             return
+        if url.path == "/browser-cookies" and NOHEAD:
+            return self.reply(409, {"error": "This computer's browser is Google Chrome, which keeps its own cookies: sign in on its desktop instead.", "code": "browser_managed"})
         if url.path == "/browser-cookies":
             with jar_lock(ws): cookies = read_cookies(account_profile(ws))
             return self.reply(200, {"cookiesTxt": cookies_to_netscape(cookies), "count": len(cookies)})
@@ -810,7 +1034,7 @@ class Handler(BaseHTTPRequestHandler):
             def write(chunk):
                 self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
             try:
-                browser_download(ws, session or "default", target, write)
+                (NOHEAD.download if NOHEAD else browser_download)(ws, session or "default", target, write)
                 self.wfile.write(b"0\r\n\r\n")
             except Exception as error:
                 # A failure after the headers went out is signalled by a trailer-less abort: close without the final chunk.
@@ -824,6 +1048,8 @@ class Handler(BaseHTTPRequestHandler):
         if not self.authorized(): return
         ws = self.workspace()
         if not ws: return
+        if url.path == "/browser-cookies" and NOHEAD:
+            return self.reply(409, {"error": "This computer's browser is Google Chrome, which keeps its own cookies: sign in on its desktop instead.", "code": "browser_managed"})
         if url.path == "/browser-cookies": return self.put_cookies(ws)
         if url.path != "/files": return self.reply(404, {"error": "Not found."})
         try:
@@ -889,7 +1115,7 @@ class Handler(BaseHTTPRequestHandler):
             requested = params.get("protocolVersion")
             version = requested if requested in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0]
             result = {"protocolVersion": version, "capabilities": {"tools": {"listChanged": False}}, "serverInfo": {"name": "neuralnetui-vm", "version": VERSION},
-                      "instructions": "A virtual computer: run shell scripts, background jobs and (when it has a screen) screen and input tools in your own workspace. For web pages prefer the browser_* tools NeuralNetUI offers with this computer: they use the account's shared cookies. If you run obscura from the shell instead, copy ~/.neuralnetui/browser/account to a new folder and pass --storage-dir after the subcommand (obscura --stealth fetch URL --storage-dir DIR); placed before the subcommand it is ignored and no cookies are used."}
+                      "instructions": ("A virtual computer with a desktop and Google Chrome: run shell scripts, background jobs, and use screen_capture, mouse and keyboard for any app on the screen. For web pages prefer the browser_* tools NeuralNetUI offers with this computer: they drive the same Chrome, with its logins." if NOHEAD else "A virtual computer: run shell scripts, background jobs and (when it has a screen) screen and input tools in your own workspace. For web pages prefer the browser_* tools NeuralNetUI offers with this computer: they use the account's shared cookies. If you run obscura from the shell instead, copy ~/.neuralnetui/browser/account to a new folder and pass --storage-dir after the subcommand (obscura --stealth fetch URL --storage-dir DIR); placed before the subcommand it is ignored and no cookies are used.")}
             return self.reply(200, {"jsonrpc": "2.0", "id": ident, "result": result}, headers={"Mcp-Session-Id": uuid.uuid4().hex})
         if method == "ping": return self.reply(200, {"jsonrpc": "2.0", "id": ident, "result": {}})
         if method == "tools/list": return self.reply(200, {"jsonrpc": "2.0", "id": ident, "result": {"tools": available_tools()}})
@@ -920,6 +1146,10 @@ class Handler(BaseHTTPRequestHandler):
             return {"content": [{"type": "text", "text": f"Error: {error}"}], "isError": True}
 
     def browser(self, ws, session, message):
+        if NOHEAD:
+            response = NOHEAD.handle(ws, session, message)
+            if response is None: return self.reply(202)
+            return self.reply(200, response, headers={"Mcp-Session-Id": session} if message.get("method") == "initialize" else {})
         if message.get("id") is None:
             try: BROWSERS.get(ws, session).send(message)
             except Exception: pass
@@ -933,7 +1163,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    global CONFIG, BROWSERS
+    global CONFIG, BROWSERS, NOHEAD
     parser = argparse.ArgumentParser(description="NeuralNetUI virtual computer server")
     parser.add_argument("--config", default=os.environ.get("NNUI_VM_CONFIG", "/etc/neuralnetui-vm/config.json" if IS_ROOT else os.path.expanduser("~/.neuralnetui-vm/config.json")))
     parser.add_argument("--print-info", action="store_true", help="print what this computer offers and exit")
@@ -947,9 +1177,10 @@ def main():
     try: cleanup_browser_profiles()
     except Exception as error: log("browser profile cleanup failed:", repr(error))
     BROWSERS = Browsers()
+    if CONFIG.browser == "noheadless": NOHEAD = NoheadBrowser()
     server = ThreadingHTTPServer((CONFIG.bind, CONFIG.port), Handler)
     server.daemon_threads = True
-    log(f"NeuralNetUI virtual computer {VERSION} on http://{CONFIG.bind}:{CONFIG.port} ({SYSTEM}, gui: {gui_status()['available']}, obscura: {bool(CONFIG.obscura)})")
+    log(f"NeuralNetUI virtual computer {VERSION} on http://{CONFIG.bind}:{CONFIG.port} ({SYSTEM}, gui: {gui_status()['available']}, browser: {'chrome via NoHeadless at ' + CONFIG.nohead_url if CONFIG.browser == 'noheadless' else 'obscura' if CONFIG.obscura else 'none'}{', shared account ' + CONFIG.shared_user if CONFIG.shared_user else ''})")
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     try: server.serve_forever()
     except (KeyboardInterrupt, SystemExit): pass
