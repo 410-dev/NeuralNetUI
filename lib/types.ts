@@ -304,6 +304,8 @@ export interface AppConfig {
    * the organization's administrators can see conversations (not in temporary chats).
    */
   organizationMode: boolean;
+  /** Workspace-wide rules for accounts (Settings > Policies). */
+  policies: import("./policies").WorkspacePolicies;
   /** Workspace-wide: show connection/server names below models in the chat picker. */
   showModelConnectionNames: boolean;
   /** Workspace-wide: standard accounts may set their own inference parameters per model and template. */
@@ -532,6 +534,8 @@ export type PublicConfig = Omit<AppConfig, "connections"> & {
   /** Executables installed in Harness settings that tools depend on. */
   managedTools?: { browser?: boolean; youtube?: boolean };
   /** Runtime-only, user-owned MCP records. Credentials are never included. */
+  /** The workspace's policies as they apply to this account. */
+  userPolicies?: import("./policies").EffectivePolicies;
   mcpConnections: McpConnection[];
   mcpEntitlement: McpEntitlement;
 };

@@ -18,6 +18,9 @@ services:
       - "${NEURAL_CHAT_PORT:-3000}:3000"
     volumes:
       - "${NEURAL_CHAT_DATA_PATH:-./data}:/app/data"
+      # More disks: attach one on the server under this folder and it can hold the database or the files
+      # (Settings > global settings > Harness settings > Storage management). It appears as /app/disks/<name>.
+      - "${NEURAL_CHAT_DISKS_PATH:-./disks}:/app/disks"
       # Keys kept out of data backups, e.g. firebase-admin.json for the mobile app's notifications.
       - "${NEURAL_CHAT_SECRETS_PATH:-./secrets}:/app/secrets:ro"
     extra_hosts:

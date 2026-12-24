@@ -25,7 +25,7 @@ NEURAL_CHAT_UID=${NEURAL_CHAT_UID:-$(id -u)}
 NEURAL_CHAT_GID=${NEURAL_CHAT_GID:-$(id -g)}
 export NEURAL_CHAT_PORT NEURAL_CHAT_UID NEURAL_CHAT_GID
 
-mkdir -p data
+mkdir -p data disks
 
 echo "[1/2] Building and deploying Neural Chat with Docker..."
 docker compose up --detach --build --remove-orphans

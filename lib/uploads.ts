@@ -8,6 +8,7 @@ import { completeStorageMigration, dataDir, db, storageMigrationCompleted } from
 import { resolvedVisionSettings } from "./vision-settings.ts";
 import { isEditableStorageFile } from "./storage-file-view.ts";
 import { isTextAttachmentType, textAttachmentMimeType } from "./text-attachments.ts";
+import { countedChatBytes, usedStorageBytes } from "./storage-usage.ts";
 
 const uploadsDir = path.join(dataDir, "uploads");
 const legacyMigrationName = "legacy-uploads-v1";
@@ -110,7 +111,7 @@ function insertWithinQuota(row: { id:string; name:string; mimeType:string; size:
     const quota = db.prepare("SELECT storage_quota_bytes AS quota FROM users WHERE id = ?").get(row.userId) as { quota: number } | undefined;
     if (!quota) throw new Error("Storage owner not found.");
     if(row.reservationId){const reservation=db.prepare("SELECT size,completed_upload_id AS completedUploadId FROM storage_upload_sessions WHERE id=? AND user_id=?").get(row.reservationId,row.userId) as {size:number;completedUploadId:string|null}|undefined;if(!reservation||reservation.size!==row.size)throw new Error("Upload reservation not found.");if(reservation.completedUploadId)throw new Error("Upload is already complete.");}
-    const used = (db.prepare("SELECT COALESCE(SUM(size), 0) AS bytes FROM uploads WHERE user_id = ? AND deleted_at IS NULL").get(row.userId) as { bytes: number }).bytes;
+    const used = usedStorageBytes(row.userId);
     const pending=(db.prepare("SELECT COALESCE(SUM(size),0) AS bytes FROM storage_upload_sessions WHERE user_id=? AND completed_upload_id IS NULL AND (? IS NULL OR id<>?)").get(row.userId,row.reservationId??null,row.reservationId??null) as {bytes:number}).bytes;
     if (used + pending + row.size > quota.quota) throw new Error(`Storage quota exceeded (${used + pending + row.size} / ${quota.quota} bytes).`);
     db.prepare(`INSERT INTO uploads(id, name, mime_type, size, width, height, created_at, user_id, retained) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
@@ -122,7 +123,7 @@ function insertWithinQuota(row: { id:string; name:string; mimeType:string; size:
 function assertQuotaPreflight(userId:string,size:number,reservationId?:string){
   const quota=db.prepare("SELECT storage_quota_bytes AS quota FROM users WHERE id = ?").get(userId) as {quota:number}|undefined;
   if(!quota)throw new Error("Storage owner not found.");
-  const used=(db.prepare("SELECT COALESCE(SUM(size), 0) AS bytes FROM uploads WHERE user_id = ? AND deleted_at IS NULL").get(userId) as {bytes:number}).bytes;
+  const used=usedStorageBytes(userId);
   const pending=(db.prepare("SELECT COALESCE(SUM(size),0) AS bytes FROM storage_upload_sessions WHERE user_id=? AND completed_upload_id IS NULL AND (? IS NULL OR id<>?)").get(userId,reservationId??null,reservationId??null) as {bytes:number}).bytes;
   if(used+pending+size>quota.quota)throw new Error(`Storage quota exceeded (${used+pending+size} / ${quota.quota} bytes).`);
 }
@@ -131,7 +132,7 @@ function assertQuotaPreflight(userId:string,size:number,reservationId?:string){
 export function remainingStorageBytes(userId:string){
   const quota=db.prepare("SELECT storage_quota_bytes AS quota FROM users WHERE id = ?").get(userId) as {quota:number}|undefined;
   if(!quota)return 0;
-  const used=(db.prepare("SELECT COALESCE(SUM(size), 0) AS bytes FROM uploads WHERE user_id = ? AND deleted_at IS NULL").get(userId) as {bytes:number}).bytes;
+  const used=usedStorageBytes(userId);
   const pending=(db.prepare("SELECT COALESCE(SUM(size),0) AS bytes FROM storage_upload_sessions WHERE user_id=? AND completed_upload_id IS NULL").get(userId) as {bytes:number}).bytes;
   return Math.max(0,quota.quota-used-pending);
 }
@@ -249,7 +250,7 @@ export async function saveArtifactFile(title:string,kind:ArtifactKind,content:st
       if(!conversation)throw new Error("Artifact conversation not found.");
       const account=db.prepare("SELECT storage_quota_bytes AS quota FROM users WHERE id=?").get(userId) as {quota:number}|undefined;
       if(!account)throw new Error("Storage owner not found.");
-      const used=(db.prepare("SELECT COALESCE(SUM(size),0) AS bytes FROM uploads WHERE user_id=? AND deleted_at IS NULL").get(userId) as {bytes:number}).bytes;
+      const used=usedStorageBytes(userId);
       const pending=(db.prepare("SELECT COALESCE(SUM(size),0) AS bytes FROM storage_upload_sessions WHERE user_id=? AND completed_upload_id IS NULL").get(userId) as {bytes:number}).bytes;
       const linked=db.prepare(`SELECT u.id,u.name,u.mime_type,u.size,u.width,u.height FROM artifact_storage_links l JOIN uploads u ON u.id=l.upload_id WHERE l.user_id=? AND l.conversation_id=? AND l.artifact_key=? AND u.user_id=? AND u.deleted_at IS NULL`).get(userId,conversationId,artifactKey,userId) as UploadRow|undefined;
       const stamp=new Date().toISOString();
@@ -364,7 +365,7 @@ export async function storageSummary(userId: string) {
     FROM uploads u WHERE u.user_id = ? AND u.deleted_at IS NULL ORDER BY u.created_at DESC
   `).all(userId) as UploadRow[];
   const mapped: StorageFile[] = files.map(row=>({ ...toAttachment(row), createdAt: row.created_at!, referenceCount: row.reference_count || 0, retained: row.retained === 1 }));
-  return { quotaBytes: account.quotaBytes, usedBytes: mapped.reduce((sum,file)=>sum+file.size,0), files: mapped };
+  return { quotaBytes: account.quotaBytes, usedBytes: mapped.reduce((sum,file)=>sum+file.size,countedChatBytes(userId)), files: mapped };
 }
 
 export async function managedStorageFiles(userId:string){await ensureLegacyUploadsMigrated();const rows=db.prepare("SELECT id,name,mime_type,size,width,height,created_at,deleted_at,retained,(SELECT COUNT(DISTINCT m.conversation_id) FROM message_attachments ma JOIN messages m ON m.id=ma.message_id JOIN conversations c ON c.id=m.conversation_id WHERE ma.upload_id=uploads.id AND c.deleted_at IS NULL) AS reference_count FROM uploads WHERE user_id=? ORDER BY created_at DESC").all(userId) as UploadRow[];return rows.map(row=>({...toAttachment(row),createdAt:row.created_at!,referenceCount:row.reference_count||0,retained:row.retained===1,...(row.deleted_at?{deletedAt:row.deleted_at}:{})})) as StorageFile[];}
@@ -381,7 +382,7 @@ export async function storagePage(userId:string,input:{page?:number;pageSize?:nu
   const order:{[key in StorageSort]:string}={created_desc:"u.created_at DESC,u.id",created_asc:"u.created_at ASC,u.id",name_asc:"LOWER(u.name) ASC,u.id",name_desc:"LOWER(u.name) DESC,u.id",size_asc:"u.size ASC,u.id",size_desc:"u.size DESC,u.id"};
   const rows=db.prepare(`SELECT u.id,u.name,u.mime_type,u.size,u.width,u.height,u.created_at,u.deleted_at,u.retained,(SELECT COUNT(DISTINCT m.conversation_id) FROM message_attachments ma JOIN messages m ON m.id=ma.message_id JOIN conversations c ON c.id=m.conversation_id WHERE ma.upload_id=u.id AND c.deleted_at IS NULL) AS reference_count FROM uploads u WHERE u.user_id=? ${stateSql} ${attachableSql} ${searchSql} ORDER BY ${order[sort]} LIMIT ? OFFSET ?`).all(userId,...filterArgs,pageSize,(page-1)*pageSize) as UploadRow[];
   const files:StorageFile[]=rows.map(row=>({...toAttachment(row),createdAt:row.created_at!,referenceCount:row.reference_count||0,retained:row.retained===1,...(row.deleted_at?{deletedAt:row.deleted_at}:{})}));
-  return{quotaBytes:account.quotaBytes,usedBytes:account.usedBytes,trashQuotaBytes:account.trashQuotaBytes,trashUsedBytes:account.trashUsedBytes,total,page,pageSize,pageCount,sort,query,state,files};
+  const chatUsedBytes=countedChatBytes(userId);return{quotaBytes:account.quotaBytes,usedBytes:account.usedBytes+chatUsedBytes,chatUsedBytes,trashQuotaBytes:account.trashQuotaBytes,trashUsedBytes:account.trashUsedBytes,total,page,pageSize,pageCount,sort,query,state,files};
 }
 
 export async function readUpload(id: string, userId: string) {
@@ -416,7 +417,7 @@ async function replaceStoredTextFileUnlocked(id:string,userId:string,content:str
       if(!row)throw Object.assign(new Error("Attachment not found."),{code:"ENOENT"});
       const account=db.prepare("SELECT storage_quota_bytes AS quota FROM users WHERE id=?").get(userId) as {quota:number}|undefined;
       if(!account)throw new Error("Storage owner not found.");
-      const used=(db.prepare("SELECT COALESCE(SUM(size),0) AS bytes FROM uploads WHERE user_id=? AND deleted_at IS NULL").get(userId) as {bytes:number}).bytes;
+      const used=usedStorageBytes(userId);
       if(used-row.size+data.length>account.quota)throw new Error("Storage quota exceeded by the edited file.");
     })();
     await fs.rename(paths.original,backup);originalMoved=true;
@@ -426,7 +427,7 @@ async function replaceStoredTextFileUnlocked(id:string,userId:string,content:str
       if(!row)throw Object.assign(new Error("Attachment not found."),{code:"ENOENT"});
       const account=db.prepare("SELECT storage_quota_bytes AS quota FROM users WHERE id=?").get(userId) as {quota:number}|undefined;
       if(!account)throw new Error("Storage owner not found.");
-      const used=(db.prepare("SELECT COALESCE(SUM(size),0) AS bytes FROM uploads WHERE user_id=? AND deleted_at IS NULL").get(userId) as {bytes:number}).bytes;
+      const used=usedStorageBytes(userId);
       if(used-row.size+data.length>account.quota)throw new Error("Storage quota exceeded by the edited file.");
       const result=db.prepare("UPDATE uploads SET size=? WHERE id=? AND user_id=? AND deleted_at IS NULL").run(data.length,id,userId);
       if(!result.changes)throw Object.assign(new Error("Attachment not found."),{code:"ENOENT"});
@@ -528,7 +529,7 @@ export async function moveUploadsToTrash(ids: string[], userId: string) {
   })();
 }
 
-export async function restoreUpload(id:string,userId:string){await ensureLegacyUploadsMigrated();assertId(id);db.transaction(()=>{const row=db.prepare("SELECT size FROM uploads WHERE id=? AND user_id=? AND deleted_at IS NOT NULL").get(id,userId) as {size:number}|undefined;if(!row)throw Object.assign(new Error("Deleted file not found."),{code:"ENOENT"});const account=db.prepare("SELECT storage_quota_bytes AS quota FROM users WHERE id=?").get(userId) as {quota:number};const used=(db.prepare("SELECT COALESCE(SUM(size),0) AS bytes FROM uploads WHERE user_id=? AND deleted_at IS NULL").get(userId) as {bytes:number}).bytes;if(used+row.size>account.quota)throw new Error("Storage quota exceeded; increase the active quota before restoring this file.");db.prepare("UPDATE uploads SET deleted_at=NULL WHERE id=? AND user_id=? AND deleted_at IS NOT NULL").run(id,userId);})();}
+export async function restoreUpload(id:string,userId:string){await ensureLegacyUploadsMigrated();assertId(id);db.transaction(()=>{const row=db.prepare("SELECT size FROM uploads WHERE id=? AND user_id=? AND deleted_at IS NOT NULL").get(id,userId) as {size:number}|undefined;if(!row)throw Object.assign(new Error("Deleted file not found."),{code:"ENOENT"});const account=db.prepare("SELECT storage_quota_bytes AS quota FROM users WHERE id=?").get(userId) as {quota:number};const used=usedStorageBytes(userId);if(used+row.size>account.quota)throw new Error("Storage quota exceeded; increase the active quota before restoring this file.");db.prepare("UPDATE uploads SET deleted_at=NULL WHERE id=? AND user_id=? AND deleted_at IS NOT NULL").run(id,userId);})();}
 
 export async function permanentlyDeleteUpload(id:string,userId:string){await ensureLegacyUploadsMigrated();assertId(id);const row=db.prepare("SELECT 1 FROM uploads WHERE id=? AND user_id=? AND deleted_at IS NOT NULL").get(id,userId);if(!row)throw Object.assign(new Error("Deleted file not found."),{code:"ENOENT"});const references=(db.prepare("SELECT COUNT(*) AS count FROM message_attachments WHERE upload_id=?").get(id) as {count:number}).count;if(references)throw new Error("Delete or permanently remove the referenced conversation first.");db.prepare("DELETE FROM uploads WHERE id=? AND user_id=? AND deleted_at IS NOT NULL").run(id,userId);await deleteUploadFiles(id);}
 

@@ -25,6 +25,7 @@ if not defined NEURAL_CHAT_UID set "NEURAL_CHAT_UID=1000"
 if not defined NEURAL_CHAT_GID set "NEURAL_CHAT_GID=1000"
 
 if not exist "data" mkdir "data"
+if not exist "disks" mkdir "disks"
 
 echo [1/2] Building and deploying Neural Chat with Docker...
 docker compose up --detach --build --remove-orphans

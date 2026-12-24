@@ -5,6 +5,7 @@ import { searchConversations, deleteAllConversations, deleteConversations, delet
 import { createZipArchive, type ZipEntry } from "@/lib/zip-archive";
 import { authErrorResponse, requireUser } from "@/lib/auth";
 import { readConfig } from "@/lib/config";
+import { policiesFor } from "@/lib/policies";
 import { disposeConversationTools } from "@/lib/tools";
 
 export const runtime = "nodejs";
@@ -38,6 +39,7 @@ export async function GET(request: Request) {
     const config=await readConfig();await purgeExpiredConversations(user.id,config.userStorageSettings.trashRetentionDays);
     const params = new URL(request.url).searchParams;
     if (params.get("download") === "archive") {
+      if (!policiesFor(config, user.role).allowChatExport) return NextResponse.json({ error: "관리자가 채팅 내보내기를 허용하지 않았습니다." }, { status: 403 });
       const archive = await conversationArchive(user.id, params.get("reasoning") !== "0");
       if (!archive) return NextResponse.json({ error: "내보낼 채팅이 없습니다." }, { status: 404 });
       const stream = createReadStream(archive.path);

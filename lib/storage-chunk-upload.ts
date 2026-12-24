@@ -5,6 +5,7 @@ import { pipeline } from "node:stream/promises";
 import { createHash, randomUUID } from "node:crypto";
 import type { StoredAttachment } from "./types.ts";
 import { dataDir, db } from "./database.ts";
+import { usedStorageBytes } from "./storage-usage.ts";
 import { readUpload, saveStagedUpload } from "./uploads.ts";
 
 export const STORAGE_UPLOAD_CHUNK_BYTES=8*1024*1024;
@@ -35,7 +36,7 @@ export async function cleanupStorageUploadSessions(now=Date.now()){
 export async function beginStorageUpload(input:{name?:unknown;size?:unknown},userId:string){
   await cleanupStorageUploadSessions();const name=String(input.name||"").normalize("NFC").replace(/[\u0000-\u001f\u007f]/g,"").replace(/[\\/]+/g,"-").trim().slice(0,240);const size=Number(input.size);
   if(!name||name==="."||name==="..")throw new Error("A valid file name is required.");if(!Number.isSafeInteger(size)||size<0)throw new Error("The file size is not supported.");
-  const id=randomUUID(),totalChunks=Math.ceil(size/STORAGE_UPLOAD_CHUNK_BYTES),createdAt=new Date().toISOString();db.transaction(()=>{const account=db.prepare("SELECT storage_quota_bytes AS quota FROM users WHERE id=?").get(userId) as {quota:number}|undefined;if(!account)throw new Error("Storage owner not found.");const used=(db.prepare("SELECT COALESCE(SUM(size),0) AS bytes FROM uploads WHERE user_id=? AND deleted_at IS NULL").get(userId) as {bytes:number}).bytes;const pending=(db.prepare("SELECT COALESCE(SUM(size),0) AS bytes FROM storage_upload_sessions WHERE user_id=? AND completed_upload_id IS NULL").get(userId) as {bytes:number}).bytes;if(used+pending+size>account.quota)throw new Error("The selected file exceeds the remaining storage capacity.");db.prepare("INSERT INTO storage_upload_sessions(id,user_id,size,created_at) VALUES(?,?,?,?)").run(id,userId,size,createdAt);})();
+  const id=randomUUID(),totalChunks=Math.ceil(size/STORAGE_UPLOAD_CHUNK_BYTES),createdAt=new Date().toISOString();db.transaction(()=>{const account=db.prepare("SELECT storage_quota_bytes AS quota FROM users WHERE id=?").get(userId) as {quota:number}|undefined;if(!account)throw new Error("Storage owner not found.");const used=usedStorageBytes(userId);const pending=(db.prepare("SELECT COALESCE(SUM(size),0) AS bytes FROM storage_upload_sessions WHERE user_id=? AND completed_upload_id IS NULL").get(userId) as {bytes:number}).bytes;if(used+pending+size>account.quota)throw new Error("The selected file exceeds the remaining storage capacity.");db.prepare("INSERT INTO storage_upload_sessions(id,user_id,size,created_at) VALUES(?,?,?,?)").run(id,userId,size,createdAt);})();
   const manifest:UploadManifest={id,userId,name,size,chunkSize:STORAGE_UPLOAD_CHUNK_BYTES,totalChunks,createdAt};try{await fs.mkdir(sessionDir(id),{recursive:false,mode:0o700});await writeManifest(manifest);return{id,chunkSize:manifest.chunkSize,totalChunks};}catch(error){db.prepare("DELETE FROM storage_upload_sessions WHERE id=? AND user_id=?").run(id,userId);await fs.rm(sessionDir(id),{recursive:true,force:true}).catch(()=>undefined);throw error;}
 }
 

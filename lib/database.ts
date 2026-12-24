@@ -1,14 +1,14 @@
 import Database from "better-sqlite3";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
+import { applyStorageMoves } from "./storage-locations.ts";
 
 export const dataDir = path.resolve(
   /* turbopackIgnore: true */ process.env.NEURAL_CHAT_DATA_DIR || path.join(process.cwd(), "data"),
 );
 
-const databasePath = path.resolve(
-  /* turbopackIgnore: true */ process.env.NEURAL_CHAT_DB_PATH || path.join(dataDir, "neural-chat.sqlite3"),
-);
+/** Set by the environment, the database's place is not the administrator's to change in the settings. */
+export const fixedDatabasePath = process.env.NEURAL_CHAT_DB_PATH ? path.resolve(/* turbopackIgnore: true */ process.env.NEURAL_CHAT_DB_PATH) : undefined;
 
 declare global {
   // Keep one connection across route bundles and development reloads.
@@ -16,6 +16,8 @@ declare global {
 }
 
 function openDatabase() {
+  mkdirSync(dataDir, { recursive: true });
+  const databasePath = applyStorageMoves(dataDir, fixedDatabasePath);
   mkdirSync(path.dirname(databasePath), { recursive: true });
   const connection = new Database(databasePath);
   connection.pragma("foreign_keys = ON");
@@ -875,6 +877,36 @@ function openDatabase() {
         created_at TEXT NOT NULL
       );`);
     connection.prepare("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)").run(44, new Date().toISOString());
+  })();
+  // How many bytes each chat takes, kept up to date by triggers: adding it up from the messages takes seconds. Also
+  // people waiting for an administrator to accept their sign-up. New tables and triggers only, as above.
+  const usageVersion = connection.prepare("SELECT COALESCE(MAX(version), 0) AS version FROM schema_migrations").get() as { version: number };
+  if (usageVersion.version < 45) connection.transaction(() => {
+    const size = (row: string) => `octet_length(${row}.content) + COALESCE(octet_length(${row}.reasoning), 0) + COALESCE(octet_length(${row}.tool_events), 0) + COALESCE(octet_length(${row}.steps), 0)`;
+    connection.exec(`
+      CREATE TABLE IF NOT EXISTS conversation_sizes (conversation_id TEXT PRIMARY KEY, bytes INTEGER NOT NULL DEFAULT 0);
+      INSERT OR REPLACE INTO conversation_sizes(conversation_id, bytes) SELECT m.conversation_id, SUM(${size("m")}) FROM messages m GROUP BY m.conversation_id;
+      CREATE TRIGGER IF NOT EXISTS message_size_insert AFTER INSERT ON messages BEGIN
+        INSERT INTO conversation_sizes(conversation_id, bytes) SELECT NEW.conversation_id, 0 WHERE NOT EXISTS (SELECT 1 FROM conversation_sizes WHERE conversation_id = NEW.conversation_id);
+        UPDATE conversation_sizes SET bytes = bytes + ${size("NEW")} WHERE conversation_id = NEW.conversation_id;
+      END;
+      CREATE TRIGGER IF NOT EXISTS message_size_update AFTER UPDATE OF content, reasoning, tool_events, steps ON messages BEGIN
+        UPDATE conversation_sizes SET bytes = MAX(0, bytes + (${size("NEW")}) - (${size("OLD")})) WHERE conversation_id = NEW.conversation_id;
+      END;
+      CREATE TRIGGER IF NOT EXISTS message_size_delete AFTER DELETE ON messages BEGIN
+        UPDATE conversation_sizes SET bytes = MAX(0, bytes - (${size("OLD")})) WHERE conversation_id = OLD.conversation_id;
+      END;
+      CREATE TRIGGER IF NOT EXISTS conversation_size_delete AFTER DELETE ON conversations BEGIN
+        DELETE FROM conversation_sizes WHERE conversation_id = OLD.id;
+      END;
+      CREATE TABLE IF NOT EXISTS signup_requests (
+        id TEXT PRIMARY KEY,
+        username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        display_name TEXT NOT NULL,
+        password_hash TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );`);
+    connection.prepare("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)").run(45, new Date().toISOString());
   })();
   return connection;
 }

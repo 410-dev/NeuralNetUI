@@ -47,7 +47,7 @@ case "$NEURAL_CHAT_RELAY_PORT" in
     ;;
 esac
 
-mkdir -p data
+mkdir -p data disks
 
 echo "[1/2] Building and deploying Neural Chat with host networking..."
 docker compose -f docker-compose.netsync.yml up --detach --build --remove-orphans

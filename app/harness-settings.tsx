@@ -5,6 +5,7 @@ import type { HarnessSettings, PublicConfig } from "@/lib/types";
 import { DEFAULT_HARNESS_SETTINGS } from "@/lib/harness";
 import { normalizeRepetitionSettings, REPETITION_KINDS, REPETITION_LIMITS, type RepetitionKind } from "@/lib/repetition";
 import { SectionTitle } from "./section-title";
+import { StoragePlaces } from "./storage-places";
 import { SelectMenu } from "./select-menu";
 import { TextDialog } from "./text-dialog";
 
@@ -18,7 +19,7 @@ function OptionCards({ label, options, value, onSelect }: { label:string; option
   return <div className="option-cards" role="radiogroup" aria-label={label}>{options.map(option => <button key={option.id} type="button" role="radio" aria-checked={value===option.id} className={value===option.id ? "active" : ""} onClick={()=>onSelect(option.id)}><span className="option-card-icon">{option.icon}</span><div><strong>{option.title}</strong><small>{option.description}</small></div>{value===option.id && <Check size={16}/>}</button>)}</div>;
 }
 
-export function StorageSettingsPanel({draft,setDraft}: {draft:PublicConfig;setDraft:React.Dispatch<React.SetStateAction<PublicConfig>>}) {
+export function StorageSettingsPanel({draft,setDraft,superadmin}: {superadmin:boolean;draft:PublicConfig;setDraft:React.Dispatch<React.SetStateAction<PublicConfig>>}) {
   const ko=draft.preferences.language==="ko";
   const harness=draft.harnessSettings||DEFAULT_HARNESS_SETTINGS;
   const quotaUnit=(bytes:number):"MB"|"GB"=>bytes>=1024**3&&bytes%1024**3===0?"GB":"MB";
@@ -30,6 +31,10 @@ export function StorageSettingsPanel({draft,setDraft}: {draft:PublicConfig;setDr
   const quotaBytes=(value:number,unit:"MB"|"GB")=>Math.round(value*(unit==="GB"?1024**3:1024**2));
   return <div className="settings-section wide storage-settings-section">
     <SectionTitle icon={<HardDrive size={19}/>} title={ko?"저장소 관리":"Storage management"} description={ko?<><span>사용자 저장소·휴지통의 기본 할당량과 삭제 보존 기간을 관리합니다.</span><span>할당량이 0인 사용자는 이 기본값을 자동으로 따릅니다.</span></>:<><span>Manage workspace defaults for user storage, trash, and deleted-item retention.</span><span>Users whose quota is set to zero automatically inherit these values.</span></>}/>
+    <div className="settings-group">
+      <h4>{ko?"디스크와 데이터 위치":"Disks and where data is kept"}</h4>
+      <StoragePlaces ko={ko} superadmin={superadmin}/>
+    </div>
     <div className="settings-group">
       <h4>{ko?"아티팩트 저장":"Artifact storage"}</h4>
       <div className="general-setting-card general-toggle-card">

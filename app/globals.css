@@ -1647,7 +1647,7 @@ a.subtle-action { text-decoration: none; }
 .message-dialog-confirm:hover { filter: brightness(1.08); }
 .message-dialog-confirm:disabled { opacity: .45; cursor: not-allowed; filter: none; }
 .message-dialog-input textarea { padding: 10px 13px; resize: vertical; min-height: 92px; line-height: 1.55; }
-.audit-lock-card { display: flex; align-items: center; gap: 12px; padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--field); }
+.audit-lock-card { margin-bottom: 12px; display: flex; align-items: center; gap: 12px; padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--field); }
 .audit-lock-card > div { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
 .audit-lock-card strong { font-size: 12.5px; }
 .audit-lock-card small { color: var(--muted); font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
@@ -1985,6 +1985,9 @@ select:focus-visible {
   .settings-panel > footer > div { flex: 1; }
   .settings-panel > footer > div > button { flex: 1 1 0; height: 46px; justify-content: center; font-size: 14px; }
   .settings-panel:not(.dirty) > footer:not(:has(> span:not(:empty))) { display: none; }
+  /* The section list keeps the footer for administrators: it holds the global settings switch. */
+  .settings-panel.mobile-root > footer:has(.scope-switch) { display: flex !important; }
+  .settings-panel.mobile-root:not(.dirty) > footer > div > button:not(.scope-switch), .settings-panel.mobile-section > footer .scope-switch { display: none; }
 }
 
 /* Repetitive-output detection: one row per kind, with its threshold next to its switch. */
@@ -2868,3 +2871,90 @@ details[open]::details-content { height: auto; opacity: 1; }
 .approve-card p, .approve-card li { margin: 0; color: var(--muted); font-size: 12.5px; line-height: 1.65; }
 .approve-card ul { margin: 0; padding-left: 18px; }
 .approve-card .vm-actions { margin-top: 4px; }
+
+/* Global settings mode: an administrator edits the workspace instead of their own account */
+.scope-switch { display: inline-flex; align-items: center; gap: 8px; margin-right: 4px; padding: 0 6px 0 12px; border-radius: var(--radius-pill); background: none; color: var(--muted); font-size: 12px; white-space: nowrap; }
+.scope-switch:hover { color: var(--text); }
+.scope-switch[aria-checked="true"] { color: var(--text); background: rgb(var(--accent-rgb) / .16); }
+.scope-switch .toggle { flex: none; pointer-events: none; }
+.settings-panel.global-mode { border-color: rgb(var(--accent-rgb) / .6); }
+.settings-panel.global-mode > header { background: rgb(var(--accent-rgb) / .1); }
+.scope-banner { display: flex; align-items: flex-start; gap: 9px; margin: 0 0 18px; padding: 11px 14px; border: 1px solid rgb(var(--accent-rgb) / .35); border-radius: var(--radius-md); background: rgb(var(--accent-rgb) / .08); color: var(--muted); font-size: 12px; line-height: 1.6; }
+.scope-banner svg { flex: none; margin-top: 2px; }
+.global-mode .scoped-settings .general-setting-card:not(.settings-transfer-card):not(.app-version-card) > div:first-child > strong::after { content: var(--scope-default); display: inline-block; margin-left: 8px; padding: 1px 8px; border-radius: var(--radius-pill); background: rgba(255,255,255,.08); color: var(--muted); font-size: 10px; font-weight: 500; vertical-align: 1px; }
+.global-mode .scoped-settings .general-setting-card[data-forced] > div:first-child > strong::after { content: var(--scope-forced) !important; background: rgb(var(--accent-rgb) / .38) !important; color: var(--text) !important; }
+
+/* Disks */
+.disk-usage { display: flex; flex-direction: column; gap: 14px; margin: 18px 0; padding: 18px; border: 1px solid var(--border); border-radius: var(--radius-card); background: rgba(255,255,255,.018); }
+.disk-usage > header { display: flex; gap: 10px; }
+.disk-usage h4 { margin: 0; font-size: 13px; }
+.disk-usage header p { margin: 4px 0 0; color: var(--dim); font-size: 11px; line-height: 1.5; }
+.disk-bar { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.disk-bar small { color: var(--dim); font-size: 10.5px; overflow-wrap: anywhere; }
+.disk-bar.missing strong, .disk-bar.missing span { color: #ff9b9b; }
+.disk-bar-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; font-size: 12.5px; }
+.disk-bar-head > span { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.disk-bar-head em { color: var(--dim); font-style: normal; font-size: 11px; }
+.disk-bar-head .warning { color: #f0b45e; } .disk-bar-head .danger { color: #ff8585; }
+.disk-bar > i { display: flex; height: 14px; overflow: hidden; border-radius: var(--radius-pill); background: rgba(255,255,255,.07); }
+.disk-bar > i > b { height: 100%; }
+.disk-bar > ul { display: flex; flex-wrap: wrap; gap: 6px 16px; margin: 0; padding: 0; list-style: none; color: var(--muted); font-size: 11px; }
+.disk-bar > ul > li { display: inline-flex; align-items: center; gap: 6px; }
+.disk-bar > ul b { width: 9px; height: 9px; border-radius: 3px; }
+.disk-bar > ul span { color: var(--text); font-variant-numeric: tabular-nums; }
+.segment-chats { background: #45b97c; } .segment-files { background: #4a8fe7; } .segment-trash { background: #ee9a3d; } .segment-app { background: #9b82d8; } .segment-own { background: #4a8fe7; } .segment-other { background: #6d6f78; } .segment-free { background: rgba(255,255,255,.12); } .segment-danger { background: #e5534b; }
+.reservation { display: flex; flex-direction: column; gap: 10px; padding: 14px; border: 1px solid var(--border); border-radius: var(--radius-md); }
+.reservation.over { border-color: #e5534b99; background: #e5534b14; }
+.reservation-lines { display: flex; flex-direction: column; gap: 7px; font-size: 11px; color: var(--muted); }
+.reservation-lines > div { display: grid; grid-template-columns: 118px minmax(0,1fr) 72px; align-items: center; gap: 10px; }
+.reservation-lines i { height: 8px; border-radius: var(--radius-pill); background: rgba(255,255,255,.07); overflow: hidden; }
+.reservation-lines b { display: block; height: 100%; border-radius: inherit; }
+.reservation-lines em { color: var(--text); font-style: normal; text-align: right; font-variant-numeric: tabular-nums; }
+.reservation > small { color: var(--dim); font-size: 11px; }
+.reservation > p { display: flex; gap: 8px; margin: 0; color: #ffb0ab; font-size: 12px; line-height: 1.6; } .reservation > p svg { flex: none; margin-top: 2px; }
+.storage-places { display: flex; flex-direction: column; gap: 14px; }
+.storage-place { display: flex; flex-direction: column; gap: 8px; padding: 14px; border: 1px solid var(--border); border-radius: var(--radius-md); }
+.storage-place > button { align-self: flex-start; }
+.field > span.storage-place-input { display: flex; align-items: center; gap: 8px; margin: 0; } .storage-place-input input { flex: 1; min-width: 0; }
+.storage-place-candidates { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; color: var(--muted); font-size: 11px; }
+.storage-place-parts { display: flex; flex-direction: column; gap: 8px; }
+.storage-place-part { display: flex; align-items: center; gap: 12px; padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--radius-md); }
+.storage-place-part > svg { flex: none; color: var(--muted); }
+.storage-place-part > div:first-of-type { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.storage-place-part strong { font-size: 12.5px; } .storage-place-part small { color: var(--dim); font-size: 10.5px; line-height: 1.5; overflow-wrap: anywhere; } .storage-place-part .pending { display: flex; align-items: center; gap: 4px; color: #f0b45e; }
+.storage-place-restart { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 12px 14px; border: 1px solid rgb(var(--accent-rgb) / .5); border-radius: var(--radius-md); font-size: 12px; }
+.storage-place-restart .save-button { display: inline-flex; align-items: center; gap: 6px; }
+
+/* Policies, users, plans, trash */
+.policy-group > h4 { display: flex; align-items: center; gap: 7px; }
+.policy-group .general-setting-card + .general-setting-card { margin-top: 10px; }
+.policy-note { color: var(--accent-text, var(--muted)) !important; }
+.policy-reset { margin-top: 6px; padding: 0; background: none; color: var(--muted); font-size: 10.5px; text-decoration: underline; }
+.policy-soon { display: flex; align-items: center; justify-content: space-between; gap: 14px; opacity: .65; } .policy-soon > span { flex: none; padding: 3px 10px; border-radius: var(--radius-pill); background: rgba(255,255,255,.08); font-size: 11px; }
+.users-launchers > .user-manager-launch > span, .plan-detail-launch > span { min-width: 0; font-size: 12.5px; }
+.users-launchers { display: grid; gap: 8px; margin-bottom: 14px; }
+.signup-requests { display: flex; flex-direction: column; gap: 8px; margin-bottom: 16px; padding: 14px; border: 1px solid rgb(var(--accent-rgb) / .5); border-radius: var(--radius-card); }
+.signup-requests h4 { display: flex; align-items: center; gap: 7px; margin: 0 0 2px; font-size: 13px; }
+.signup-requests > div { display: flex; align-items: center; gap: 10px; } .signup-requests .directory-user-name { flex: 1; min-width: 0; }
+.users-credit > summary { padding: 12px 2px; color: var(--muted); font-size: 12.5px; cursor: pointer; }
+.managed-user-subtitle { margin: 16px 0 10px; font-size: 12.5px; }
+.reset-credit-form .plan-editor-actions { margin-top: 14px; }
+.managed-user-dialog .credit-fields .field > input { height: 40px; padding: 0 15px; border: 1px solid var(--border-strong); border-radius: var(--radius-pill); background: var(--field); font-size: 12.5px; }
+.managed-user-editor-actions > .danger-button { font-size: 12px; }
+.plan-editor > .reset-credit-form { margin-top: 8px; padding-top: 22px; border-top: 1px solid var(--border); }
+.plan-detail-launch { margin-top: 12px; }
+.plan-detail-dialog { display: flex; flex-direction: column; }
+.plan-detail-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 2px; }
+.trash-dialog { width: min(620px, calc(100vw - 32px)); }
+.trash-list { display: flex; flex-direction: column; gap: 6px; margin-top: 12px; }
+.trash-list article { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-md); }
+.trash-list article > svg { flex: none; color: var(--muted); } .trash-list article > div { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.trash-list strong { font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .trash-list small { color: var(--dim); font-size: 10.5px; }
+.auth-notice { padding: 10px 12px; border-radius: var(--radius-sm); background: rgb(var(--accent-rgb) / .14); font-size: 12.5px; line-height: 1.5; }
+.auth-card > .auth-switch { margin-top: 14px; background: none; color: var(--muted); font-size: 12.5px; } .auth-card > .auth-switch:hover { color: var(--text); }
+@media (max-width: 720px) {
+  .settings-panel > footer > div { flex-wrap: wrap; }
+  .settings-panel > footer > div > .scope-switch { flex: 1 0 100%; height: 40px; margin: 0; justify-content: space-between; }
+  .storage-place-part, .storage-place-restart { flex-wrap: wrap; }
+  .reservation-lines > div { grid-template-columns: 100px minmax(0,1fr) 64px; }
+}

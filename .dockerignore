@@ -14,3 +14,5 @@ installer/output
 tsconfig.tsbuildinfo
 mobile
 secrets
+disks
+data/storage-locations.json

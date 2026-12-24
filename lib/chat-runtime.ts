@@ -40,6 +40,7 @@ import type { ToolExecution, ToolRequestContext } from "./tools/types";
 import type { ChatWaitPhase, Conversation, MessageStep, ModelConfig, StoredMessage, ToolEvent, ToolSettings, UserRole } from "./types";
 import type { ModelContentPart } from "./document-processing";
 import { promises as fs } from "node:fs";
+import { assertRoomForChat } from "./storage-usage";
 import { acquirePlanAdmission, assertPlanAccess, planDisabledToolIds, clearLiveTokenUsage, recordTokenUsage, releasePlanAdmission, remainingPlanOutputTokens, setLiveTokenUsage } from "./plans";
 import { generateCompatibleImage } from "./image-generation";
 import { createThinkingSplitter, effectiveThinkingTags, normalizeThinkingTags, type ThinkingTag } from "./thinking-tags";
@@ -1054,6 +1055,7 @@ export async function startChatJob(input: StartChatJobInput, userId: string, use
   if (!conversation.branches.some((branch) => branch.id === input.branchId)) throw new Error("Conversation branch not found.");
   existing = jobs.get(input.conversationId);
   if (existing && existing.userId === userId && ["running", "waiting"].includes(existing.status)) return snapshot(existing);
+  assertRoomForChat(userId);
   const config=await readConfig();const {base}=runtimeModel(config,input,userId);
   // Agent sessions run beside the person's own chats, so they do not take the one-reply-at-a-time slot; limits still apply.
   if (options.agent) assertPlanAccess(userId, base.id, base.sourceModel); else acquirePlanAdmission(userId,base.id,base.sourceModel);

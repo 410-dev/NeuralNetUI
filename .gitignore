@@ -16,3 +16,5 @@ installer/*/bin/
 installer/*/obj/
 .wix/
 secrets/
+/disks/
+data/storage-locations.json

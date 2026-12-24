@@ -1,6 +1,7 @@
 import { createHash, randomBytes, randomUUID, scrypt as scryptCallback, timingSafeEqual } from "node:crypto";
 import { promisify } from "node:util";
 import { db } from "./database";
+import { chatsCount } from "./storage-usage";
 import { discardChatJobs } from "./chat-disposal";
 import { deleteUploadFiles } from "./uploads";
 import type { AccountInfo, UserRole, UserSummary } from "./types";
@@ -163,13 +164,13 @@ export async function authenticate(username: string, password: string) {
 
 export function listUsers(): UserSummary[] {
   return (db.prepare(`
-    SELECT u.id, u.username, u.display_name, u.role, u.created_at, u.storage_quota_bytes, u.trash_quota_bytes, u.audit_enabled, u.storage_quota_uses_default, u.trash_quota_uses_default, u.plan_id,
+    SELECT ${chatsCount() ? "COALESCE((SELECT SUM(s.bytes) FROM conversations c JOIN conversation_sizes s ON s.conversation_id = c.id WHERE c.user_id = u.id AND c.deleted_at IS NULL), 0)" : "0"} AS chat_bytes, u.id, u.username, u.display_name, u.role, u.created_at, u.storage_quota_bytes, u.trash_quota_bytes, u.audit_enabled, u.storage_quota_uses_default, u.trash_quota_uses_default, u.plan_id,
            COALESCE(SUM(CASE WHEN up.deleted_at IS NULL THEN up.size ELSE 0 END), 0) AS storage_used_bytes,
            COALESCE(SUM(CASE WHEN up.deleted_at IS NOT NULL THEN up.size ELSE 0 END), 0) AS trash_used_bytes
     FROM users u LEFT JOIN uploads up ON up.user_id = u.id
     GROUP BY u.id ORDER BY u.created_at
-  `).all() as Array<Pick<UserRow, "id" | "username" | "display_name" | "role" | "created_at" | "storage_quota_bytes" | "trash_quota_bytes" | "audit_enabled" | "storage_quota_uses_default" | "trash_quota_uses_default" | "plan_id"> & { storage_used_bytes: number; trash_used_bytes: number }>)
-    .map((row) => ({ id: row.id, username: row.username, displayName: row.display_name, role: row.role, canAudit: row.role === "superadmin" || row.role === "admin" && row.audit_enabled === 1, auditEnabled: row.audit_enabled === 1, createdAt: row.created_at, storageQuotaBytes: row.storage_quota_bytes, storageUsedBytes: row.storage_used_bytes, trashQuotaBytes: row.trash_quota_bytes, trashUsedBytes: row.trash_used_bytes, storageQuotaUsesDefault:row.storage_quota_uses_default===1, trashQuotaUsesDefault:row.trash_quota_uses_default===1, ...(row.plan_id ? { planId: row.plan_id } : {}) }));
+  `).all() as Array<Pick<UserRow, "id" | "username" | "display_name" | "role" | "created_at" | "storage_quota_bytes" | "trash_quota_bytes" | "audit_enabled" | "storage_quota_uses_default" | "trash_quota_uses_default" | "plan_id"> & { storage_used_bytes: number; trash_used_bytes: number; chat_bytes: number }>)
+    .map((row) => ({ id: row.id, username: row.username, displayName: row.display_name, role: row.role, canAudit: row.role === "superadmin" || row.role === "admin" && row.audit_enabled === 1, auditEnabled: row.audit_enabled === 1, createdAt: row.created_at, storageQuotaBytes: row.storage_quota_bytes, storageUsedBytes: row.storage_used_bytes + row.chat_bytes, trashQuotaBytes: row.trash_quota_bytes, trashUsedBytes: row.trash_used_bytes, storageQuotaUsesDefault:row.storage_quota_uses_default===1, trashQuotaUsesDefault:row.trash_quota_uses_default===1, ...(row.plan_id ? { planId: row.plan_id } : {}) }));
 }
 
 export async function createUser(input: { username?: string; displayName?: string; password?: string; role?: string }, defaults = {storage:512*1024**2,trash:1024*1024**2}) {
@@ -177,15 +178,21 @@ export async function createUser(input: { username?: string; displayName?: strin
   if (!/^[a-zA-Z0-9._-]{3,40}$/.test(username)) throw new AuthError("사용자 이름은 영문, 숫자, ., _, -로 3~40자여야 합니다.", 400);
   if (!displayName || displayName.length > 80) throw new AuthError("표시 이름을 확인해 주세요.", 400);
   const role: UserRole = input.role === "admin" ? "admin" : "user";
-  const passwordHash = await hashPassword(String(input.password || "")); const stamp = new Date().toISOString();
+  return insertUser({ username, displayName, role, passwordHash: await hashPassword(String(input.password || "")) }, defaults);
+}
+
+/** Adds an account whose password is already hashed (created by an administrator, or an accepted sign-up). */
+export function insertUser({ username, displayName, role, passwordHash }: { username: string; displayName: string; role: UserRole; passwordHash: string }, defaults = {storage:512*1024**2,trash:1024*1024**2}) {
+  const id = randomUUID(), stamp = new Date().toISOString();
   const defaultPlan=(db.prepare("SELECT id,storage_quota_bytes AS storage,trash_quota_bytes AS trash FROM plans ORDER BY created_at LIMIT 1").get() as {id:string;storage:number;trash:number}|undefined);
   try {
     db.prepare("INSERT INTO users(id, username, display_name, password_hash, role, preferences, storage_quota_bytes, trash_quota_bytes, storage_quota_uses_default, trash_quota_uses_default, audit_enabled, plan_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, '{}', ?, ?, 0, ?, 0, ?, ?, ?)")
-      .run(randomUUID(), username, displayName, passwordHash, role, defaultPlan?.storage||defaults.storage, defaultPlan?.trash||defaults.trash, defaultPlan?0:1, defaultPlan?.id||null, stamp, stamp);
+      .run(id, username, displayName, passwordHash, role, defaultPlan?.storage||defaults.storage, defaultPlan?.trash||defaults.trash, defaultPlan?0:1, defaultPlan?.id||null, stamp, stamp);
   } catch (error) {
     if (String(error).includes("UNIQUE")) throw new AuthError("이미 사용 중인 사용자 이름입니다.", 409);
     throw error;
   }
+  return id;
 }
 
 export function updateManagedUser(actor: AuthUser, userId: string, input: { displayName?: string; role?: string; storageQuotaBytes?: number; trashQuotaBytes?: number; auditEnabled?: boolean; planId?: string }, defaults:{storage:number;trash:number}) {

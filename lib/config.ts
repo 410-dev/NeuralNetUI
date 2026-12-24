@@ -6,7 +6,7 @@ import path from "node:path";
 import { z } from "zod";
 import type { AppConfig, CompactedEditMode, ConnectionConfig, MessageEditMode, ConnectionDriver, ModelConfig, PublicConfig, ReasoningPreset, ToolSettings } from "./types";
 import type { AuthUser } from "./auth";
-import { updateUserPreferences } from "./auth";
+import { readUserPreferences, updateUserPreferences } from "./auth";
 import { normalizeRepetitionSettings } from "./repetition";
 import { planDisabledToolIds, planModelWeights } from "./plans";
 import { managedToolsInstalled } from "./managed-tools";
@@ -19,6 +19,7 @@ import { mergeModelPresets } from "./model-edits";
 import { canPersonalizeSystemPrompt, MAX_SYSTEM_PROMPT_OVERRIDE_LENGTH, readModelSystemPrompts } from "./system-prompt";
 import { inferReasoning, normalizeReasoning, offeredPresets, presetVisibleTo } from "./reasoning-capabilities";
 import { connectionRoot, envApiKey, resolveConnectionModels, scopedModelId } from "./connection-drivers";
+import { DEFAULT_POLICIES, policiesFor } from "./policies";
 import { normalizeSamplingParams, readPersonalSampling } from "./sampling-params";
 
 // Out-of-range or unreadable values are dropped rather than rejected, so an empty field always saves.
@@ -88,9 +89,10 @@ const loginAppearanceSchema = z.object({
   accentColor: z.string().regex(/^#[0-9a-fA-F]{6}$/).default(DEFAULT_LOGIN_APPEARANCE.accentColor),
 }).default(DEFAULT_LOGIN_APPEARANCE);
 const userStorageSettingsSchema = z.object({ defaultQuotaBytes: z.number().int().min(1024 * 1024).max(10 * 1024 ** 4).default(512 * 1024 * 1024), defaultTrashQuotaBytes: z.number().int().min(1024 * 1024).max(20 * 1024 ** 4).default(1024 * 1024 * 1024), trashRetentionDays: z.number().int().min(1).max(60).default(60) }).default({ defaultQuotaBytes: 512 * 1024 * 1024, defaultTrashQuotaBytes: 1024 * 1024 * 1024, trashRetentionDays: 60 });
-export const configSchema = z.object({ connections: z.array(connectionSchema).min(1).max(32), profile: z.object({ name: z.string().min(1) }), preferences: preferencesSchema, loginAppearance: loginAppearanceSchema, showModelWeights: z.boolean().default(false), organizationMode: z.boolean().default(false), showModelConnectionNames: z.boolean().default(false), samplingUserEditable: z.boolean().default(false), userStorageSettings: userStorageSettingsSchema, toolSettings: toolSettingsSchema, harnessSettings: harnessSettingsSchema, models: z.array(modelSchema) });
+const policiesSchema = z.object({ chatsCountTowardStorage: z.boolean().default(true), allowChatExport: z.boolean().nullable().default(null), allowStorageExport: z.boolean().nullable().default(null), allowStorageDownload: z.boolean().nullable().default(null), showTrash: z.boolean().default(false), signup: z.enum(["blocked", "request", "open"]).default("blocked") }).default(DEFAULT_POLICIES);
+export const configSchema = z.object({ connections: z.array(connectionSchema).min(1).max(32), profile: z.object({ name: z.string().min(1) }), preferences: preferencesSchema, loginAppearance: loginAppearanceSchema, showModelWeights: z.boolean().default(false), organizationMode: z.boolean().default(false), policies: policiesSchema, showModelConnectionNames: z.boolean().default(false), samplingUserEditable: z.boolean().default(false), userStorageSettings: userStorageSettingsSchema, toolSettings: toolSettingsSchema, harnessSettings: harnessSettingsSchema, models: z.array(modelSchema) });
 
-const defaults: AppConfig = { connections: [{ id: "openai-default", name: "OpenAI API", driver: "openai", baseUrl: "http://localhost:8888/v1", apiKey: "", models: [] }], profile: { name: "User" }, preferences: { sendReasoningToModel: false, exportReasoning: true, language: "en", onDemand: false, showModelIdentifiers: true, renderStrikethrough: true, appearance: DEFAULT_APPEARANCE }, loginAppearance: DEFAULT_LOGIN_APPEARANCE, showModelWeights: false, organizationMode: false, showModelConnectionNames: false, userStorageSettings: { defaultQuotaBytes: 512 * 1024 * 1024, defaultTrashQuotaBytes: 1024 * 1024 * 1024, trashRetentionDays: 60 }, toolSettings: DEFAULT_TOOL_SETTINGS, models: [] };
+const defaults: AppConfig = { connections: [{ id: "openai-default", name: "OpenAI API", driver: "openai", baseUrl: "http://localhost:8888/v1", apiKey: "", models: [] }], profile: { name: "User" }, preferences: { sendReasoningToModel: false, exportReasoning: true, language: "en", onDemand: false, showModelIdentifiers: true, renderStrikethrough: true, appearance: DEFAULT_APPEARANCE }, loginAppearance: DEFAULT_LOGIN_APPEARANCE, showModelWeights: false, organizationMode: false, policies: DEFAULT_POLICIES, showModelConnectionNames: false, userStorageSettings: { defaultQuotaBytes: 512 * 1024 * 1024, defaultTrashQuotaBytes: 1024 * 1024 * 1024, trashRetentionDays: 60 }, toolSettings: DEFAULT_TOOL_SETTINGS, models: [] };
 const configPath = path.join(dataDir, "config.json");
 
 function normalizeConfig(config: AppConfig): AppConfig {
@@ -105,7 +107,7 @@ function migrateConfig(input: unknown): AppConfig {
   if (!legacy.success) throw current.error;
   const connection: ConnectionConfig = { id: "openai-default", name: "OpenAI API", driver: "openai", ...legacy.data.server, models: legacy.data.models.filter((model) => !model.isAlias).map((model) => ({ ...model, connectionId: "openai-default" })) };
   const aliases = legacy.data.models.filter((model) => model.isAlias).map((model) => ({ ...model, connectionId: "openai-default" }));
-  return normalizeConfig({ connections: [connection], profile: legacy.data.profile, preferences: legacy.data.preferences, loginAppearance: DEFAULT_LOGIN_APPEARANCE, showModelWeights: false, organizationMode: false, showModelConnectionNames: false, userStorageSettings: { defaultQuotaBytes: 512 * 1024 * 1024, defaultTrashQuotaBytes: 1024 * 1024 * 1024, trashRetentionDays: 60 }, toolSettings: legacy.data.toolSettings, harnessSettings: legacy.data.harnessSettings, models: aliases });
+  return normalizeConfig({ connections: [connection], profile: legacy.data.profile, preferences: legacy.data.preferences, loginAppearance: DEFAULT_LOGIN_APPEARANCE, showModelWeights: false, organizationMode: false, policies: DEFAULT_POLICIES, showModelConnectionNames: false, userStorageSettings: { defaultQuotaBytes: 512 * 1024 * 1024, defaultTrashQuotaBytes: 1024 * 1024 * 1024, trashRetentionDays: 60 }, toolSettings: legacy.data.toolSettings, harnessSettings: legacy.data.harnessSettings, models: aliases });
 }
 
 function claimLegacyCustomizations(config: AppConfig) {
@@ -156,26 +158,58 @@ export function publicConfig(config: AppConfig, user: AuthUser): PublicConfig {
   const weights = badges ? planModelWeights(user.id) : {};
   const chargeId = (model: ModelConfig) => model.isAlias ? config.models.find(item => !item.isAlias && (item.id === model.sourceModel || item.sourceModel === model.sourceModel))?.id || model.sourceModel : model.id;
   const modelWeights = badges ? Object.fromEntries(config.models.map(model => [model.id, weights[chargeId(model)] || 1]).filter(([, weight]) => weight !== 1)) : undefined;
-  return { ...config, ...(modelWeights ? { modelWeights } : {}), planModelIds:planModels, planDisabledToolIds:planDisabledToolIds(user.id), managedTools:managedToolsInstalled(user.id), harnessSettings, loginAppearance: normalizeLoginAppearance(config.loginAppearance), profile: { name: user.displayName }, preferences, models: config.models.filter((model) => canUseModel(model, user)&&(exposeAllModels||planAllows(model))).map((model) => ({ ...model, ...hiddenPrompt(model), reasoningPresets: offeredPresets(model, model.reasoningPresets.filter((preset) => visiblePreset(preset, user))) })), connections: config.connections.map((connection) => ({ ...connection, models: connection.models.filter(model=>exposeAllModels||planAllows(model)).map((model) => ({ ...model, ...hiddenPrompt(model), reasoningPresets: model.reasoningPresets.filter((preset) => visiblePreset(preset, user)) })), apiKey: "", hasApiKey: Boolean(!connection.clearApiKey && (connection.apiKey || envApiKey(connection.driver))) })), mcpConnections:listMcpConnections(user.id),mcpEntitlement:mcpEntitlement(user.id), account: { id: user.id, username: user.username, displayName: user.displayName, role: user.role, canAudit:user.canAudit, ...(user.planId ? { planId:user.planId } : {}) } };
+  return { ...config, ...(modelWeights ? { modelWeights } : {}), planModelIds:planModels, planDisabledToolIds:planDisabledToolIds(user.id), managedTools:managedToolsInstalled(user.id), harnessSettings, loginAppearance: normalizeLoginAppearance(config.loginAppearance), profile: { name: user.displayName }, preferences, models: config.models.filter((model) => canUseModel(model, user)&&(exposeAllModels||planAllows(model))).map((model) => ({ ...model, ...hiddenPrompt(model), reasoningPresets: offeredPresets(model, model.reasoningPresets.filter((preset) => visiblePreset(preset, user))) })), connections: config.connections.map((connection) => ({ ...connection, models: connection.models.filter(model=>exposeAllModels||planAllows(model)).map((model) => ({ ...model, ...hiddenPrompt(model), reasoningPresets: model.reasoningPresets.filter((preset) => visiblePreset(preset, user)) })), apiKey: "", hasApiKey: Boolean(!connection.clearApiKey && (connection.apiKey || envApiKey(connection.driver))) })), userPolicies:policiesFor(config,user.role),mcpConnections:listMcpConnections(user.id),mcpEntitlement:mcpEntitlement(user.id), account: { id: user.id, username: user.username, displayName: user.displayName, role: user.role, canAudit:user.canAudit, ...(user.planId ? { planId:user.planId } : {}) } };
 }
 
 /** Hidden models are an account's own choice and never become a workspace default. */
 function withoutHidden<T extends { hiddenModelIds?: unknown }>(preferences: T): Omit<T, "hiddenModelIds"> { const { hiddenModelIds: _hidden, ...rest } = preferences; return rest; }
 
-export async function writeConfigForUser(input: unknown, user: AuthUser): Promise<AppConfig> {
-  const incoming = normalizeConfig(configSchema.parse(input)); const current = await readConfig(); const admin = isAdmin(user);
+/** Preferences that have a workspace value: what an account gets until it chooses its own. */
+const SHARED_PREFERENCES = ["sendReasoningToModel", "exportReasoning", "language", "onDemand", "showModelIdentifiers", "renderStrikethrough", "aliasBaseModelIds", "appearance"] as const;
+
+/** The configuration as "global settings" shows it: workspace values instead of the administrator's own. */
+export function globalConfig(config: AppConfig, user: AuthUser): PublicConfig {
+  const own = publicConfig(config, user);
+  const shared = Object.fromEntries(SHARED_PREFERENCES.filter(key => config.preferences[key] !== undefined).map(key => [key, config.preferences[key]]));
+  return { ...own, preferences: { ...own.preferences, hiddenModelIds: [], modelSystemPrompts: {}, modelSamplingParams: undefined, ...shared, appearance: normalizeAppearance(config.preferences.appearance) } };
+}
+
+/**
+ * What an account keeps of a save: only preferences it changed. One it never touched stays unset, so it goes on
+ * following the workspace value when an administrator changes that.
+ */
+function changedPreferences(stored: Record<string, unknown>, shown: Record<string, unknown>, incoming: Record<string, unknown>) {
+  const same = (left: unknown, right: unknown) => JSON.stringify(left) === JSON.stringify(right);
+  return Object.fromEntries(Object.keys(incoming).map(key => [key, key in stored || !same(shown[key], incoming[key]) ? incoming[key] : undefined]));
+}
+
+/**
+ * "personal": the account's own preferences and custom models, for administrators as for everyone. "global": the
+ * workspace, leaving the administrator's own preferences alone. Without a scope both are written, as older API
+ * clients expect.
+ */
+export type ConfigScope = "personal" | "global" | undefined;
+
+export async function writeConfigForUser(input: unknown, user: AuthUser, scope?: ConfigScope): Promise<AppConfig> {
+  const incoming = normalizeConfig(configSchema.parse(input)); const current = await readConfig(); const administrator = isAdmin(user), admin = administrator && scope !== "personal";
   // An account's own prompt is kept only for models it may personalize: those that allow it, or any for an administrator.
   const personalizable = new Set(current.models.filter(model => canUseModel(model, user) && canPersonalizeSystemPrompt(model, user.role)).map(model => model.id));
   const modelSystemPrompts = Object.fromEntries(Object.entries(incoming.preferences.modelSystemPrompts || {}).filter(([id, prompt]) => personalizable.has(id) && prompt.trim() !== ""));
   // Personal inference values change only while the administrator allows it; otherwise the stored ones stay.
-  const modelSamplingParams = admin || current.samplingUserEditable === true ? readPersonalSampling(incoming.preferences.modelSamplingParams) : readPersonalSampling(user.preferences.modelSamplingParams);
-  updateUserPreferences(user.id, incoming.profile.name, { modelSystemPrompts, modelSamplingParams, hiddenModelIds: readHiddenModelIds(incoming.preferences as Record<string, unknown>), sendReasoningToModel: incoming.preferences.sendReasoningToModel, exportReasoning: incoming.preferences.exportReasoning, messageEditMode: incoming.preferences.messageEditMode, compactedEditMode: incoming.preferences.compactedEditMode, language: incoming.preferences.language, showModelIdentifiers: incoming.preferences.showModelIdentifiers, renderStrikethrough: incoming.preferences.renderStrikethrough, defaultModelId: incoming.preferences.defaultModelId, defaultReasoningPresetId: incoming.preferences.defaultReasoningPresetId, aliasBaseModelIds: incoming.preferences.aliasBaseModelIds || {}, appearance: incoming.preferences.appearance });
+  const modelSamplingParams = administrator || current.samplingUserEditable === true ? readPersonalSampling(incoming.preferences.modelSamplingParams) : readPersonalSampling(user.preferences.modelSamplingParams);
+  if (scope !== "global") {
+    const personal: Record<string, unknown> = { modelSystemPrompts, modelSamplingParams, hiddenModelIds: readHiddenModelIds(incoming.preferences as Record<string, unknown>), sendReasoningToModel: incoming.preferences.sendReasoningToModel, exportReasoning: incoming.preferences.exportReasoning, messageEditMode: incoming.preferences.messageEditMode, compactedEditMode: incoming.preferences.compactedEditMode, language: incoming.preferences.language, showModelIdentifiers: incoming.preferences.showModelIdentifiers, renderStrikethrough: incoming.preferences.renderStrikethrough, defaultModelId: incoming.preferences.defaultModelId, defaultReasoningPresetId: incoming.preferences.defaultReasoningPresetId, aliasBaseModelIds: incoming.preferences.aliasBaseModelIds || {}, appearance: incoming.preferences.appearance };
+    const stored = readUserPreferences(user.id);
+    updateUserPreferences(user.id, incoming.profile.name, scope === "personal" ? changedPreferences(stored, publicConfig(current, { ...user, preferences: stored }).preferences as unknown as Record<string, unknown>, personal) : personal);
+  }
   const mergePrivatePresets = (existing: ModelConfig, candidate?: ModelConfig) => mergeModelPresets(existing, candidate, user.id, admin);
   if (!admin) {
     // Served models, including their reasoning templates, are an administrator's to shape. A
     // standard account only owns its aliases, so everything else is carried over untouched.
     // Remembering reasoning is an administrator's per-model choice, so an owner's save keeps whatever was set.
-    const aliases = current.models.filter((model) => model.isAlias && model.ownerId !== user.id).concat(incoming.models.filter((model) => model.isAlias && (!model.ownerId || model.ownerId === user.id)).map((model) => ({ ...model, ownerId: user.id, rememberReasoning: current.models.find((item) => item.isAlias && item.id === model.id)?.rememberReasoning, systemPromptEditable: undefined, agentEnabled: undefined, thinkingTags: undefined, thinkingTagsCross: undefined, samplingParams: current.models.find((item) => item.isAlias && item.id === model.id)?.samplingParams, reasoningPresets: model.reasoningPresets.map((preset) => preset.kind === "custom" ? { ...preset, ownerId: user.id, global: undefined, samplingParams: current.models.find((item) => item.isAlias && item.id === model.id)?.reasoningPresets.find((item) => item.id === preset.id)?.samplingParams } : preset) })));
+    // An administrator's personal save must not lose what they set on their own custom model in the global settings.
+    const administratorFields = (id: string) => { const previous = administrator ? current.models.find((item) => item.isAlias && item.id === id) : undefined; return { systemPromptEditable: previous?.systemPromptEditable, agentEnabled: previous?.agentEnabled, thinkingTags: previous?.thinkingTags, thinkingTagsCross: previous?.thinkingTagsCross }; };
+    const aliases = current.models.filter((model) => model.isAlias && model.ownerId !== user.id).concat(incoming.models.filter((model) => model.isAlias && (!model.ownerId || model.ownerId === user.id)).map((model) => ({ ...model, ownerId: user.id, rememberReasoning: current.models.find((item) => item.isAlias && item.id === model.id)?.rememberReasoning, ...administratorFields(model.id), samplingParams: current.models.find((item) => item.isAlias && item.id === model.id)?.samplingParams, reasoningPresets: model.reasoningPresets.map((preset) => preset.kind === "custom" ? { ...preset, ownerId: user.id, global: undefined, samplingParams: current.models.find((item) => item.isAlias && item.id === model.id)?.reasoningPresets.find((item) => item.id === preset.id)?.samplingParams } : preset) })));
     return writeConfig({ ...current, models: aliases });
   }
   const existing = new Map(current.connections.map((connection) => [connection.id, connection]));
@@ -184,7 +218,7 @@ export async function writeConfigForUser(input: unknown, user: AuthUser): Promis
   const protectedAliases = current.models.filter((model) => model.isAlias && model.ownerId && model.ownerId !== user.id && !incomingAliases.some((candidate) => candidate.id === model.id));
   const aliasesById = new Map(incomingAliases.map((model) => [model.id, model]));
   const orderedIncoming = incoming.models.map((model) => model.isAlias ? aliasesById.get(model.id) : connections.find(c => c.id === model.connectionId)?.models.find(m => m.id === model.id)).filter((model): model is ModelConfig => Boolean(model));
-  return writeConfig({ ...incoming, connections, models: [...orderedIncoming, ...protectedAliases], profile: current.profile, preferences: { ...withoutHidden(current.preferences), ...withoutHidden(incoming.preferences) } });
+  return writeConfig({ ...incoming, connections, models: [...orderedIncoming, ...protectedAliases], profile: current.profile, preferences: scope === "global" ? { ...current.preferences, ...Object.fromEntries(SHARED_PREFERENCES.filter(key => incoming.preferences[key] !== undefined).map(key => [key, incoming.preferences[key]])) } : { ...withoutHidden(current.preferences), ...withoutHidden(incoming.preferences) } });
 }
 
 export function inferModel(input: string | Record<string, unknown>, driver: ConnectionDriver = "openai", connectionId?: string): ModelConfig {
