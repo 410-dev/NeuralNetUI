@@ -2,14 +2,16 @@ import { randomUUID } from "node:crypto";
 import { AuthError, hashPassword, insertUser, verifyPassword } from "./auth";
 import { readConfig } from "./config";
 import { db } from "./database";
+import { linkIdentity, ssoLoginOf } from "./sso-identity";
 import { effectivePolicies } from "./policies";
 
 /** People making their own account, when Settings > Policies lets them: at once, or after an administrator accepts. */
-const MAX_WAITING = 200, PER_ADDRESS = 5, WINDOW_MS = 60 * 60_000;
-type RequestRow = { id: string; username: string; display_name: string; password_hash: string; created_at: string };
+export const MAX_WAITING = 200;
+const PER_ADDRESS = 5, WINDOW_MS = 60 * 60_000;
+type RequestRow = { id: string; username: string; display_name: string; password_hash: string; created_at: string; sso: string | null };
 declare global { var neuralSignups: Map<string, number[]> | undefined; }
 
-const quotas = (config: Awaited<ReturnType<typeof readConfig>>) => ({ storage: config.userStorageSettings.defaultQuotaBytes, trash: config.userStorageSettings.defaultTrashQuotaBytes });
+export const quotas = (config: Awaited<ReturnType<typeof readConfig>>) => ({ storage: config.userStorageSettings.defaultQuotaBytes, trash: config.userStorageSettings.defaultTrashQuotaBytes });
 
 export async function signUp(input: Record<string, unknown>, address: string): Promise<{ status: "created"; userId: string } | { status: "requested" }> {
   const config = await readConfig(), mode = effectivePolicies(config).signup;
@@ -36,13 +38,14 @@ export async function pendingSignup(username: string, password: string) {
   return Boolean(row && await verifyPassword(password, row.password_hash));
 }
 
-export const listSignups = () => (db.prepare("SELECT * FROM signup_requests ORDER BY created_at").all() as RequestRow[]).map(row => ({ id: row.id, username: row.username, displayName: row.display_name, createdAt: row.created_at }));
+export const listSignups = () => (db.prepare("SELECT * FROM signup_requests ORDER BY created_at").all() as RequestRow[]).map(row => ({ id: row.id, username: row.username, displayName: row.display_name, createdAt: row.created_at, ssoLoginId: ssoLoginOf(row.sso) }));
 export async function acceptSignup(id: string) {
   const defaults = quotas(await readConfig());
   return db.transaction(() => {
     const row = db.prepare("SELECT * FROM signup_requests WHERE id = ?").get(id) as RequestRow | undefined;
     if (!row) throw new AuthError("가입 신청을 찾을 수 없습니다.", 404);
     const userId = insertUser({ username: row.username, displayName: row.display_name, role: "user", passwordHash: row.password_hash }, defaults);
+    if (row.sso) linkIdentity(userId, JSON.parse(row.sso));
     db.prepare("DELETE FROM signup_requests WHERE id = ?").run(id);
     return userId;
   })();

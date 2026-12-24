@@ -26,6 +26,9 @@ const nextConfig: NextConfig = {
       source: "/oauth/:path*",
       headers: [{ key: "X-Frame-Options", value: "DENY" }, { key: "Content-Security-Policy", value: "frame-ancestors 'none'" }, { key: "Referrer-Policy", value: "no-referrer" }],
     }, {
+      source: "/sso/:path*",
+      headers: [{ key: "X-Frame-Options", value: "DENY" }, { key: "Content-Security-Policy", value: "frame-ancestors 'none'" }, { key: "Referrer-Policy", value: "no-referrer" }],
+    }, {
       source: "/computer",
       headers: [{ key: "X-Frame-Options", value: "DENY" }],
     }, {

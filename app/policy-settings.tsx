@@ -5,14 +5,15 @@ import type { Dispatch, ReactNode, SetStateAction } from "react";
 import { DEFAULT_POLICIES, effectivePolicies, type SignupMode, type WorkspacePolicies } from "@/lib/policies";
 import type { PublicConfig } from "@/lib/types";
 import { SectionTitle } from "./section-title";
+import { SsoSettings } from "./sso-settings";
 
-function Rule({ title, help, on, note, onChange }: { title: string; help: string; on: boolean; note?: ReactNode; onChange: (value: boolean) => void }) {
+export function Rule({ title, help, on, note, onChange }: { title: string; help: string; on: boolean; note?: ReactNode; onChange: (value: boolean) => void }) {
   return <div className="general-setting-card general-toggle-card"><div><strong>{title}</strong><small>{help}</small>{note}</div><button type="button" role="switch" aria-checked={on} aria-label={title} className={`toggle ${on ? "on" : ""}`} onClick={() => onChange(!on)}><i /></button></div>;
 }
 const Group = ({ icon, title, children }: { icon: ReactNode; title: string; children: ReactNode }) => <div className="settings-group policy-group" data-subpage={title}><h4>{icon}{title}</h4>{children}</div>;
 
 /** Workspace rules that hold for every account. */
-export function PolicySettings({ ko, draft, setDraft }: { ko: boolean; draft: PublicConfig; setDraft: Dispatch<SetStateAction<PublicConfig>> }) {
+export function PolicySettings({ ko, draft, setDraft, ssoResult }: { ssoResult: string; ko: boolean; draft: PublicConfig; setDraft: Dispatch<SetStateAction<PublicConfig>> }) {
   const policies = { ...DEFAULT_POLICIES, ...draft.policies }, effective = effectivePolicies(draft);
   const patch = (value: Partial<WorkspacePolicies>) => setDraft(current => ({ ...current, policies: { ...DEFAULT_POLICIES, ...current.policies, ...value } }));
   /** A rule that follows organization mode until it is set by hand. */
@@ -32,6 +33,6 @@ export function PolicySettings({ ko, draft, setDraft }: { ko: boolean; draft: Pu
       {following("allowStorageExport", ko ? "개인 저장소 내보내기 허용" : "Allow exporting storage", ko ? "사용자가 개인 백업으로 저장소를 통째로 내보낼 수 있습니다. 개인 백업에는 채팅도 들어 있어 채팅 내보내기도 허용해야 만들 수 있습니다." : "People can export their whole storage with a personal backup. It contains chats too, so exporting chats must also be allowed.")}
       {following("allowStorageDownload", ko ? "저장소 파일 다운로드 허용" : "Allow downloading stored files", ko ? "사용자가 저장소의 파일을 내려받을 수 있습니다. 끄면 앱 안에서 보기만 할 수 있습니다." : "People can download files from their storage. When off, they can only view them in the app.")}</Group>
     <Group icon={<UserPlus size={15} />} title={ko ? "가입" : "Sign-up"}><div className="general-setting-card segmented-setting"><div><strong>{ko ? "가입 방식" : "Who can sign up"}</strong><small>{signups.find(item => item.id === policies.signup)?.help}</small></div><div className="segmented-control" role="radiogroup" aria-label={ko ? "가입 방식" : "Who can sign up"}>{signups.map(item => <button key={item.id} type="button" role="radio" aria-checked={policies.signup === item.id} className={policies.signup === item.id ? "active" : ""} onClick={() => patch({ signup: item.id })}>{item.label}</button>)}</div></div></Group>
-    <Group icon={<KeyRound size={15} />} title={ko ? "SSO 로그인" : "Single sign-on"}><div className="general-setting-card policy-soon"><div><strong>{ko ? "SSO 연동" : "Connect SSO"}</strong><small>{ko ? "조직의 SSO 계정으로 로그인하는 기능을 준비하고 있습니다." : "Signing in with your organization's SSO is on its way."}</small></div><span>{ko ? "준비 중" : "Coming soon"}</span></div></Group>
+    <Group icon={<KeyRound size={15} />} title={ko ? "SSO 로그인" : "Single sign-on"}><SsoSettings ko={ko} result={ssoResult} /></Group>
   </div>;
 }

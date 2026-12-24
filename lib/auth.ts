@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID, scrypt as scryptCallback, timingSafeEqual } from "node:crypto";
 import { promisify } from "node:util";
+import { hasPassword } from "./account-state";
 import { db } from "./database";
 import { chatsCount } from "./storage-usage";
 import { discardChatJobs } from "./chat-disposal";
@@ -39,7 +40,7 @@ function accountFrom(row: UserRow): AuthUser {
   return { id: row.id, username: row.username, displayName: row.display_name, role: row.role, canAudit: row.role === "superadmin" || row.role === "admin" && row.audit_enabled === 1, preferences, ...(row.plan_id ? { planId: row.plan_id } : {}) };
 }
 
-function cookieValue(request: Request, name: string) {
+export function cookieValue(request: Request, name: string) {
   const cookie = request.headers.get("cookie") || "";
   for (const part of cookie.split(";")) {
     const [key, ...value] = part.trim().split("=");
@@ -80,6 +81,13 @@ export function getUser(request: Request): AuthUser | null {
   return row ? accountFrom(row) : null;
 }
 
+/** The session behind a request, for a flow that comes back without the (SameSite=Strict) session cookie. */
+export const sessionIdOf = (request: Request) => (db.prepare("SELECT id FROM sessions WHERE token_hash = ? AND expires_at > ?").get(tokenHash(cookieValue(request, COOKIE_NAME)), new Date().toISOString()) as { id: string } | undefined)?.id || "";
+export function sessionUser(sessionId: string) {
+  const row = db.prepare("SELECT u.* FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.id = ? AND s.expires_at > ?").get(sessionId, new Date().toISOString()) as UserRow | undefined;
+  return row ? accountFrom(row) : null;
+}
+
 export function requireUser(request: Request) {
   const user = getUser(request);
   if (!user) throw new AuthError();
@@ -105,14 +113,16 @@ export function authErrorResponse(error: unknown) {
   return Response.json({ error: message||"입력값을 확인해 주세요." }, { status });
 }
 
-export function createSession(userId: string, request: Request) {
-  const token = randomBytes(32).toString("base64url");
+/** `sso`: the person's session at the SSO server, which ends this one when it ends. */
+export function createSession(userId: string, request: Request, { sso, seconds = SESSION_DAYS * 86400 }: { sso?: { issuer: string; subject: string; sid: string }; seconds?: number } = {}) {
+  const token = randomBytes(32).toString("base64url"), id = randomUUID();
   const createdAt = new Date();
-  const expiresAt = new Date(createdAt.getTime() + SESSION_DAYS * 86400_000);
+  const expiresAt = new Date(createdAt.getTime() + seconds * 1000);
   db.prepare("INSERT INTO sessions(id, user_id, token_hash, expires_at, created_at) VALUES (?, ?, ?, ?, ?)")
-    .run(randomUUID(), userId, tokenHash(token), expiresAt.toISOString(), createdAt.toISOString());
+    .run(id, userId, tokenHash(token), expiresAt.toISOString(), createdAt.toISOString());
+  if (sso) db.prepare("INSERT INTO sso_sessions(session_id, issuer, subject, sid) VALUES (?, ?, ?, ?)").run(id, sso.issuer, sso.subject, sso.sid);
   const secure = new URL(request.url).protocol === "https:" ? "; Secure" : "";
-  return `${COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${SESSION_DAYS * 86400}${secure}`;
+  return `${COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${seconds}${secure}`;
 }
 
 export function clearSession(request: Request) {
@@ -229,6 +239,8 @@ export function updateManagedUser(actor: AuthUser, userId: string, input: { disp
     const result = db.prepare("UPDATE users SET display_name = ?, role = ?, storage_quota_bytes = ?, trash_quota_bytes = ?, storage_quota_uses_default=?, trash_quota_uses_default=?, audit_enabled = ?, plan_id=?, updated_at = ? WHERE id = ?")
       .run(displayName, role, assignedQuota, assignedTrash,input.planId!==undefined&&planId?0:Number(storageUsesDefault),input.planId!==undefined&&planId?0:Number(trashUsesDefault), Number(auditEnabled),planId, new Date().toISOString(), userId);
     if (!result.changes) throw new AuthError("사용자를 찾을 수 없습니다.", 404);
+    // A role set by hand is no longer the SSO group's to take back.
+    if (role !== target.role) db.prepare("UPDATE sso_identities SET role_from_sso = 0 WHERE user_id = ?").run(userId);
   })();
   logAdminAudit(actor.id, userId, "user.settings.update", JSON.stringify({ role, storageQuotaBytes: quota, trashQuotaBytes: trashQuota,storageUsesDefault,trashUsesDefault,auditEnabled,planId }));
 }
@@ -287,6 +299,13 @@ export async function deleteManagedUser(actor: AuthUser, userId: string) {
   discardChatJobs(userId);
   const cleanup = await Promise.allSettled(uploadIds.map((id) => deleteUploadFiles(id)));
   for (const result of cleanup) if (result.status === "rejected") console.error("Unable to remove deleted user's upload files", result.reason);
+}
+
+/** The first password of an account made through SSO. The caller has just had the person confirm themselves there. */
+export async function setFirstPassword(user: AuthUser, password: string) {
+  if (hasPassword(user.id)) throw new AuthError("이미 비밀번호가 있습니다. 현재 비밀번호를 입력해 변경해 주세요.", 409);
+  const passwordHash = await hashPassword(password);
+  db.prepare("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?").run(passwordHash, new Date().toISOString(), user.id);
 }
 
 export async function changePassword(user: AuthUser, currentPassword: string, nextPassword: string) {

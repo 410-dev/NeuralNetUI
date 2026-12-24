@@ -6,4 +6,6 @@ export async function register() {
   installComputerHub();
   const { ensureAgentScheduler } = await import("./lib/agent/runtime");
   ensureAgentScheduler();
+  const { ensureSsoChecks } = await import("./lib/sso");
+  ensureSsoChecks();
 }

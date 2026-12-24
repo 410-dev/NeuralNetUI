@@ -3,6 +3,7 @@ import { ensureRetentionMaintenanceScheduled } from "@/lib/retention-maintenance
 import { ensureAgentScheduler } from "@/lib/agent/runtime";
 import { accentColorOf, DEFAULT_LOGIN_APPEARANCE } from "@/lib/appearance";
 import { readConfig } from "@/lib/config";
+import { usableSso } from "@/lib/sso-provider";
 import { effectivePolicies, type SignupMode } from "@/lib/policies";
 
 export const dynamic = "force-dynamic";
@@ -20,6 +21,7 @@ export async function GET(request: Request) {
     authenticated: Boolean(user),
     loginAccent,
     signup,
+    sso: Boolean(usableSso()),
     user: user ? { id: user.id, username: user.username, displayName: user.displayName, role: user.role, canAudit:user.canAudit } : null,
   });
 }

@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { ComputerError, sha256, type ComputerRow } from "./computers.ts";
+import { accountPaused } from "./account-state.ts";
 import { db } from "./database.ts";
 
 /**
@@ -165,6 +166,8 @@ export function exchangeToken(form: URLSearchParams, authorization: string | nul
       const hash = sha256(form.get("refresh_token") || "");
       const grant = db.prepare("SELECT * FROM computer_grants WHERE client_id = ? AND (refresh_hash = ? OR previous_refresh_hash = ?)").get(client.id, hash, hash) as GrantRow | undefined;
       if (!grant || grant.refresh_expires_at <= now()) return undefined;
+      // Temporary, so that the app keeps its token and goes on once the person may sign in again.
+      if (accountPaused(grant.user_id)) throw new OAuthError("temporarily_unavailable", "This account cannot be used at the moment.", 503);
       if (grant.refresh_hash !== hash && Date.now() - Date.parse(grant.rotated_at || "") > REFRESH_GRACE_MS) { db.prepare("DELETE FROM computer_grants WHERE id = ?").run(grant.id); return undefined; }
       const refresh = newRefresh();
       db.prepare("UPDATE computer_grants SET previous_refresh_hash = ?, refresh_hash = ?, rotated_at = ?, refresh_expires_at = ? WHERE id = ?").run(hash, sha256(refresh), now(), later(REFRESH_DAYS * 86_400), grant.id);
@@ -185,7 +188,8 @@ export function revokeToken(form: URLSearchParams, authorization: string | null)
 export function grantFor(authorization: string | null, computerId: string) {
   const token = /^Bearer (\S+)$/i.exec(authorization || "")?.[1];
   if (!token) return undefined;
-  return db.prepare("SELECT g.*, c.shared FROM computer_grant_tokens t JOIN computer_grants g ON g.id = t.grant_id JOIN computers c ON c.id = g.computer_id AND c.user_id = g.user_id WHERE t.token_hash = ? AND t.expires_at > ? AND g.computer_id = ?").get(sha256(token), now(), computerId) as (GrantRow & { shared: number }) | undefined;
+  const grant = db.prepare("SELECT g.*, c.shared FROM computer_grant_tokens t JOIN computer_grants g ON g.id = t.grant_id JOIN computers c ON c.id = g.computer_id AND c.user_id = g.user_id WHERE t.token_hash = ? AND t.expires_at > ? AND g.computer_id = ?").get(sha256(token), now(), computerId) as (GrantRow & { shared: number }) | undefined;
+  return grant && !accountPaused(grant.user_id) ? grant : undefined;
 }
 
 // ---- what the owner sees

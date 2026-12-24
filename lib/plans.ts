@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { AuthError, type AuthUser, logAdminAudit } from "./auth";
+import { accountPaused } from "./account-state";
 import { db } from "./database";
 import type { ResetCredit, TokenScope, UsagePlan, UsageStatus, UsageWindowStatus } from "./types";
 import { anchoredWindow, defaultModelWeights, effectiveModelWeights, firstUseAt, hasTwoDecimalPlaces, type LiveTokenUsage, MAX_MODEL_WEIGHT, modelAllowedByPlan, normalizeModelWeight, weightedTokenUsage } from "./plan-usage";
@@ -34,7 +35,7 @@ export function savePlan(input:unknown,id?:string){const parsed=planSchema.parse
 
 /** Built-in tool providers the account's plan switches off. No plan switches none off. */
 /** Whether the account's plan allows the agent, and the shortest automatic interval it permits. */
-export function planAgentAccess(userId:string):{enabled:boolean;minIntervalMinutes:number}{const row=db.prepare("SELECT p.agent_enabled AS enabled,p.agent_min_interval_minutes AS minutes FROM users u LEFT JOIN plans p ON p.id=u.plan_id WHERE u.id=?").get(userId) as {enabled:number|null;minutes:number|null}|undefined;return{enabled:row?.enabled===1,minIntervalMinutes:row?.minutes||30};}
+export function planAgentAccess(userId:string):{enabled:boolean;minIntervalMinutes:number}{const row=db.prepare("SELECT p.agent_enabled AS enabled,p.agent_min_interval_minutes AS minutes FROM users u LEFT JOIN plans p ON p.id=u.plan_id WHERE u.id=?").get(userId) as {enabled:number|null;minutes:number|null}|undefined;return{enabled:row?.enabled===1&&!accountPaused(userId),minIntervalMinutes:row?.minutes||30};}
 export function planDisabledToolIds(userId:string):string[]{const row=db.prepare("SELECT p.disabled_tool_ids AS ids FROM users u LEFT JOIN plans p ON p.id=u.plan_id WHERE u.id=?").get(userId) as {ids:string|null}|undefined;return idList(row?.ids);}
 /** HTML preview policy for the current account. No plan means no script execution. */
 export function artifactHtmlAllowed(userId:string){const row=db.prepare("SELECT p.artifact_html_enabled AS enabled FROM users u LEFT JOIN plans p ON p.id=u.plan_id WHERE u.id=?").get(userId) as {enabled:number|null}|undefined;return row?.enabled===1;}

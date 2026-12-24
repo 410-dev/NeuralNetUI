@@ -908,6 +908,37 @@ function openDatabase() {
       );`);
     connection.prepare("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)").run(45, new Date().toISOString());
   })();
+  // Single sign-on: the connection, which SSO person an account belongs to, and which sessions came from it.
+  const ssoVersion = connection.prepare("SELECT COALESCE(MAX(version), 0) AS version FROM schema_migrations").get() as { version: number };
+  if (ssoVersion.version < 46) connection.transaction(() => {
+    connection.exec(`
+      CREATE TABLE IF NOT EXISTS sso_settings (id INTEGER PRIMARY KEY CHECK (id = 1), value TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS sso_identities (
+        user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        issuer TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        login_id TEXT NOT NULL,
+        tenant_id TEXT NOT NULL DEFAULT '',
+        tenant_name TEXT NOT NULL DEFAULT '',
+        refresh_token TEXT,
+        active INTEGER NOT NULL DEFAULT 1,
+        role_from_sso INTEGER NOT NULL DEFAULT 0,
+        linked_at TEXT NOT NULL,
+        last_sign_in_at TEXT,
+        checked_at TEXT,
+        UNIQUE (issuer, subject)
+      );
+      CREATE TABLE IF NOT EXISTS sso_sessions (
+        session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+        issuer TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        sid TEXT NOT NULL DEFAULT ''
+      );
+      CREATE INDEX IF NOT EXISTS sso_sessions_subject ON sso_sessions(issuer, subject);`);
+    // The SSO person behind a waiting sign-up, as JSON; empty for one made with a password.
+    if (!(connection.prepare("PRAGMA table_info(signup_requests)").all() as Array<{ name: string }>).some(column => column.name === "sso")) connection.exec("ALTER TABLE signup_requests ADD COLUMN sso TEXT");
+    connection.prepare("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)").run(46, new Date().toISOString());
+  })();
   return connection;
 }
 
