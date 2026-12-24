@@ -1,6 +1,9 @@
 /** Starts server-side clocks when the server starts, not on the first request: the agent must run after a restart. */
 export async function register() {
   if (process.env.NEXT_RUNTIME !== "nodejs") return;
+  // Before the first request: computers reconnect as soon as the port answers.
+  const { installComputerHub } = await import("./lib/computer-hub");
+  installComputerHub();
   const { ensureAgentScheduler } = await import("./lib/agent/runtime");
   ensureAgentScheduler();
 }

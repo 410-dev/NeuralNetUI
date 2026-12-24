@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import { Client } from "@modelcontextprotocol/client";
 import { getDefaultEnvironment, StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
-import { vmBaseUrl, vmConnection, vmHeaders, type VmConnection } from "./vm.ts";
+import { vmBaseUrl, vmConnection, vmFetch, vmHeaders, type VmConnection } from "./vm.ts";
 import { dataDir } from "./database.ts";
 import { executableName, fileExists, readExecutableTarget, runExecutable, targetMatchesHost, toolsDir, describeTarget, hostTarget } from "./managed-binaries.ts";
 import { remainingStorageBytes, saveHostFile } from "./uploads.ts";
@@ -118,7 +118,7 @@ const flagsFor = (settings: ObscuraSettings, vm?: VmConnection) => vm ? `vm:${vm
  */
 function startRemoteSession(userId: string, conversationId: string, vm: VmConnection): Session {
   const key = sessionKey(userId, conversationId);
-  const transport = new StreamableHTTPClientTransport(new URL(`${vmBaseUrl(vm.url)}/browser/${encodeURIComponent(safeSegment(conversationId))}`), { requestInit: { headers: vmHeaders(vm) } });
+  const transport = new StreamableHTTPClientTransport(new URL(`${vmBaseUrl(vm.url)}/browser/${encodeURIComponent(safeSegment(conversationId))}`), { requestInit: { headers: vmHeaders(vm) }, fetch: vmFetch(vm) });
   const client = new Client({ name: "neuralnetui-browser", version: "1.0.0" });
   const session: Session = { key, userId, conversationId, flags: flagsFor(broker().settings, vm), client, transport, ready: Promise.resolve(), lastUsed: Date.now(), busy: 0, queue: Promise.resolve(), closed: false };
   session.ready = client.connect(transport);
@@ -312,7 +312,7 @@ async function downloadThroughVm(vm: VmConnection, input: { userId: string; conv
   const output = path.join(work, "download.bin");
   await fs.mkdir(work, { recursive: true, mode: 0o700 });
   try {
-    const response = await fetch(`${vmBaseUrl(vm.url)}/browser-download?session=${encodeURIComponent(safeSegment(input.conversationId))}&url=${encodeURIComponent(url.toString())}`, { headers: vmHeaders(vm), signal: input.signal });
+    const response = await vmFetch(vm)(`${vmBaseUrl(vm.url)}/browser-download?session=${encodeURIComponent(safeSegment(input.conversationId))}&url=${encodeURIComponent(url.toString())}`, { headers: vmHeaders(vm), signal: input.signal });
     if (!response.ok || !response.body) throw new Error((await response.text().catch(() => "")) || `The virtual computer answered ${response.status}.`);
     const file = createWriteStream(output, { mode: 0o600 });
     const reader = response.body.getReader(); let received = 0, reported = 0;

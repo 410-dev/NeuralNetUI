@@ -22,6 +22,13 @@ const nextConfig: NextConfig = {
       source: "/:path*",
       headers: [{ key: "Permissions-Policy", value: "geolocation=(self)" }],
     }, {
+      // The approval page hands a computer to another app: it must not be framed, and its address holds the request.
+      source: "/oauth/:path*",
+      headers: [{ key: "X-Frame-Options", value: "DENY" }, { key: "Content-Security-Policy", value: "frame-ancestors 'none'" }, { key: "Referrer-Policy", value: "no-referrer" }],
+    }, {
+      source: "/computer",
+      headers: [{ key: "X-Frame-Options", value: "DENY" }],
+    }, {
       // Browsers must always see the latest service worker script.
       source: "/sw.js",
       headers: [{ key: "Cache-Control", value: "no-cache, no-store, must-revalidate" }],

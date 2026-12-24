@@ -19,6 +19,7 @@ import { choicePrefix, readThreadNotice } from "@/lib/agent/choice";
 import { animateIn, animateOut, animateRemove, Collapse, usePresence, useSlidingThumb } from "./motion";
 import { useMediaQuery, useMobileSubpages } from "./settings-subpages";
 import { McpSettings } from "./mcp-settings";
+import { ComputerSettings } from "./computer-settings";
 import { ArtifactCard } from "./artifact-viewer";
 import { SyntaxHighlightedCode } from "./syntax-highlighted-code";
 import { UsageDonut } from "./usage-donut";
@@ -98,7 +99,7 @@ import { moveItemById, moveItemsById, nudgeItemById } from "@/lib/ordered-list";
 import { duplicateConversation } from "@/lib/conversation-duplicate";
 import { branchesHoldingRevision, deleteMessageEverywhere, deleteMessageFromBranch, revisionGroupOf } from "@/lib/branch-deletion";
 
-type SettingsTab = "general" | "appearance" | "connection" | "mcp" | "tools" | "models" | "reasoning" | "users" | "plans" | "data" | "account";
+type SettingsTab = "general" | "appearance" | "connection" | "computer" | "mcp" | "tools" | "models" | "reasoning" | "users" | "plans" | "data" | "account";
 type AuthStatus = { setupRequired: boolean; authenticated: boolean; user: AccountInfo | null; loginAccent?: string };
 type MessageRevision = { messageId: string; branchId: string; updatedAt: string };
 type QueuedPrompt = {
@@ -401,6 +402,14 @@ export default function Home() {
   const [histories, setHistories] = useState<ConversationSummary[]>([]);
   const [draft, setDraft] = useState("");
   const [settingsOpen, setSettingsOpen] = useState(false);
+  // A connection link (…/#computer=<code>) opens Settings > Computer once the person is signed in. The code sits after
+  // the # so that no server or proxy on the way writes it to a log.
+  const [computerInvite, setComputerInvite] = useState("");
+  useEffect(() => {
+    const read = () => { const code = /^#computer=([A-Za-z0-9_-]{20,})$/.exec(window.location.hash)?.[1]; if (!code) return; setComputerInvite(code); setSettingsOpen(true); window.history.replaceState(window.history.state, "", window.location.pathname + window.location.search); };
+    read(); window.addEventListener("hashchange", read);
+    return () => window.removeEventListener("hashchange", read);
+  }, []);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [serverStates, setServerStates] = useState<Record<string, ServerState>>({});
   const [serverStatesChecked, setServerStatesChecked] = useState(false);
@@ -2080,7 +2089,7 @@ export default function Home() {
       />}
       {renameTarget && <TextDialog ko={locale === "ko"} title={locale === "ko" ? "채팅 제목 변경" : "Rename chat"} value={renameTarget.title} saveLabel={c.saveEdit} cancelLabel={c.cancel} secondary={{ label: c.duplicateChat, icon: <Copy size={15} />, busy: duplicating, onAction: (title) => { const target = renameTarget; void duplicateHistory(target.id, title); } }} onClose={() => setRenameTarget(null)} onSave={title => { const target = renameTarget; void (async () => { try { const response = await fetch(`/api/conversations/${target.id}`, {method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({title})}); if (!response.ok) throw new Error(locale === "ko" ? "제목 변경 실패" : "Rename failed"); setConversation(current => current?.id === target.id ? {...current,title} : current); await refreshHistories(); setRenameTarget(null); } catch (caught) { setError(caught instanceof Error ? caught.message : "Rename failed"); setRenameTarget(null); } })(); }} />}
       {systemPromptOpen && selectedModel && <SystemPromptDialog ko={locale === "ko"} model={selectedModel} personalPrompt={personalPrompt} initialPresetId={selectedPreset?.id} overrides={sessionPrompts} roleTurns={roleTurnsAvailable ? readRoleTurns(sessionPrompts, selectedModel.id) : undefined} onSave={saveSystemPrompts} onClose={() => setSystemPromptOpen(false)} />}
-      {settingsOpen && <SettingsPanel initial={config} serverStates={serverStates} onAccentPreview={setAccentPreview} onClose={() => { setSettingsOpen(false); setAccentPreview(""); }} onLogout={async () => { resetWorkspaceForAuthChange(); await fetch("/api/auth/logout", { method: "POST" }); setSettingsOpen(false); setAuth(await fetch("/api/auth/status").then((response) => response.json()).catch(() => ({ setupRequired: false, authenticated: false, user: null }))); }} onSaved={(next) => { setConfig(next); const visible = next.models.filter((item) => item.visible !== false); const model = visible.find((item) => item.id === selectedModelIdRef.current) || visible.find((item) => item.id === next.preferences.defaultModelId) || visible[0]; const preset = model?.reasoningPresets.find((item) => item.id === selectedPresetId) || model?.reasoningPresets.find((item) => item.id === next.preferences.defaultReasoningPresetId) || model?.reasoningPresets[0]; selectedModelIdRef.current = model?.id || ""; setSelectedModelId(model?.id || ""); setSelectedPresetId(preset?.id || ""); }} />}
+      {settingsOpen && (!computerInvite || config.account) && <SettingsPanel key={computerInvite} computerInvite={computerInvite} initial={config} serverStates={serverStates} onAccentPreview={setAccentPreview} onClose={() => { setSettingsOpen(false); setAccentPreview(""); setComputerInvite(""); }} onLogout={async () => { resetWorkspaceForAuthChange(); await fetch("/api/auth/logout", { method: "POST" }); setSettingsOpen(false); setAuth(await fetch("/api/auth/status").then((response) => response.json()).catch(() => ({ setupRequired: false, authenticated: false, user: null }))); }} onSaved={(next) => { setConfig(next); const visible = next.models.filter((item) => item.visible !== false); const model = visible.find((item) => item.id === selectedModelIdRef.current) || visible.find((item) => item.id === next.preferences.defaultModelId) || visible[0]; const preset = model?.reasoningPresets.find((item) => item.id === selectedPresetId) || model?.reasoningPresets.find((item) => item.id === next.preferences.defaultReasoningPresetId) || model?.reasoningPresets[0]; selectedModelIdRef.current = model?.id || ""; setSelectedModelId(model?.id || ""); setSelectedPresetId(preset?.id || ""); }} />}
       {exportOpen && <ExportDialog c={c} conversation={conversation || undefined} initialIncludeReasoning={config.preferences.exportReasoning} onClose={() => setExportOpen(false)} onPreference={(value) => { const next = { ...config, preferences: { ...config.preferences, exportReasoning: value } }; setConfig(next); fetch("/api/config", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(next) }); }} />}
       {messageDialog}
     </main>
@@ -3030,16 +3039,17 @@ function ExportDialog({ c, conversation, initialIncludeReasoning, onClose, onPre
     : <button disabled={busy} onClick={() => void downloadArchive()}>{busy ? <LoaderCircle className="spin" size={17} /> : <FileJson size={17} />} {busy ? c.exportingAllChats : c.exportAllChatsAction}</button>}</div></section></div>, document.body);
 }
 
-function SettingsPanel({ initial, serverStates, onClose, onSaved, onLogout, onAccentPreview }: { initial: PublicConfig; serverStates: Record<string, ServerState>; onClose: () => void; onSaved: (config: PublicConfig) => void; onLogout: () => Promise<void>; onAccentPreview: (hex: string) => void }) {
+function SettingsPanel({ computerInvite: initialInvite, initial, serverStates, onClose, onSaved, onLogout, onAccentPreview }: { computerInvite: string; initial: PublicConfig; serverStates: Record<string, ServerState>; onClose: () => void; onSaved: (config: PublicConfig) => void; onLogout: () => Promise<void>; onAccentPreview: (hex: string) => void }) {
   const { ref: modalRef, close: closeSettings, closing } = useModalTransition(onClose);
   const admin = initial.account?.role === "admin" || initial.account?.role === "superadmin";
   const initialConnectedModels = ((connected) => initial.models.filter(model => model.isAlias || connected.has(model)))(new Set(connectedModels(initial.models, initial.connections, serverStates)));
   const firstEditableModel = initialConnectedModels.find((model) => !model.isAlias || model.ownerId === initial.account?.id) || initialConnectedModels[0];
-  const [draft, setDraft] = useState<PublicConfig>(structuredClone(initial)); const [tab, setTab] = useState<SettingsTab>("general"); const [activeModelId, setActiveModelId] = useState(firstEditableModel?.id || ""); const [saving, setSaving] = useState(false); const [detectingConnectionId, setDetectingConnectionId] = useState(""); const [notice, setNotice] = useState(""); const [statusNonce, setStatusNonce] = useState(0);
+  const [draft, setDraft] = useState<PublicConfig>(structuredClone(initial)); const [tab, setTab] = useState<SettingsTab>(initialInvite ? "computer" : "general"); const [activeModelId, setActiveModelId] = useState(firstEditableModel?.id || ""); const [saving, setSaving] = useState(false); const [detectingConnectionId, setDetectingConnectionId] = useState(""); const [notice, setNotice] = useState(""); const [statusNonce, setStatusNonce] = useState(0);
   const [draftServerStates, setDraftServerStates] = useState(serverStates);
   useEffect(() => setDraftServerStates(serverStates), [serverStates]);
   // Phones show the section list first, then one section, then (in list-and-editor sections) one item's editor.
-  const [mobileSection, setMobileSection] = useState(false);
+  const [mobileSection, setMobileSection] = useState(Boolean(initialInvite));
+  const [computerInvite, setComputerInvite] = useState(initialInvite);
   const [mobileDetail, setMobileDetail] = useState(false);
   // The editor's screen is titled with the item it edits; a long section's part is titled with the part.
   const [mobileDetailTitle, setMobileDetailTitle] = useState("");
@@ -3066,6 +3076,7 @@ function SettingsPanel({ initial, serverStates, onClose, onSaved, onLogout, onAc
     { id: "general", icon: <Settings2 size={17}/>, label: c.general },
     { id: "appearance", icon: <Palette size={17}/>, label: c.appearance },
     ...(admin ? [{ id: "connection" as const, icon: <Server size={17}/>, label: c.connection }] : []),
+    { id: "computer" as const, icon: <Monitor size={17}/>, label: ko ? "컴퓨터" : "Computer" },
     { id: "mcp" as const, icon: <Cable size={17}/>, label: ko ? "MCP 연결" : "MCP connections" },
     ...(admin ? [{ id: "tools" as const, icon: <Wrench size={17}/>, label: c.toolsSettings }] : []),
     { id: "models", icon: <NeuralMark size={18}/>, label: c.models },
@@ -3165,6 +3176,7 @@ ${c.detectFailedDetail}: ${failure.detail}` : ""}` });
           {tab==="general"&&<GeneralSettings c={c} draft={draft} setDraft={setDraft} admin={admin} onExport={exportSettings} onImport={importSettings} importing={saving}/>}
           {tab==="appearance"&&<AppearanceSettings c={c} draft={draft} setDraft={setDraft} admin={admin}/>}
           {tab==="connection"&&admin&&<ConnectionSettings c={c} draft={draft} setDraft={setDraft} onDetect={detect} detectingConnectionId={detectingConnectionId} statusNonce={statusNonce} initialServerStates={serverStates} onServerStates={setDraftServerStates}/>}
+          {tab==="computer"&&<ComputerSettings ko={ko} connections={draft.mcpConnections} invite={computerInvite} onInviteDone={()=>setComputerInvite("")} onChanged={(connections,entitlement)=>{setDraft(current=>({...current,mcpConnections:connections,mcpEntitlement:entitlement}));onSaved({...initial,mcpConnections:connections,mcpEntitlement:entitlement});}}/>}
           {tab==="mcp"&&<McpSettings ko={draft.preferences.language==="ko"} connections={draft.mcpConnections} entitlement={draft.mcpEntitlement} onChanged={(connections,entitlement)=>{setDraft(current=>({...current,mcpConnections:connections,mcpEntitlement:entitlement}));onSaved({...initial,mcpConnections:connections,mcpEntitlement:entitlement});}}/>}
           {tab==="tools"&&admin&&<><HarnessSettingsPanel draft={draft} setDraft={setDraft}/><div className="harness-settings"><BrowserHarnessSection draft={draft} setDraft={setDraft}/><YoutubeHarnessSection draft={draft} setDraft={setDraft}/></div><ToolsSettings c={c} draft={draft} setDraft={setDraft}/><StorageSettingsPanel draft={draft} setDraft={setDraft}/></>}
           {tab==="models"&&<ModelSettings c={c} draft={draft} availableModels={availableDraftModels} setDraft={setDraft} activeModelId={activeModelId} setActiveModelId={setActiveModelId} activeModel={activeModel} updateModel={updateModel} addAlias={addAlias} account={initial.account}/>}
@@ -3174,7 +3186,7 @@ ${c.detectFailedDetail}: ${failure.detail}` : ""}` });
         </div>
       </div>
       </SettingsDetailContext.Provider>
-      <footer><span>{notice}</span><div><button className="secondary-button" onClick={() => closeSettings()}>{dirty?c.cancel:c.close}</button>{!["users","plans","data","mcp"].includes(tab)&&<button className="save-button" onClick={save} disabled={saving||!dirty}>{saving?c.saving:c.saveChanges}</button>}</div></footer>
+      <footer><span>{notice}</span><div><button className="secondary-button" onClick={() => closeSettings()}>{dirty?c.cancel:c.close}</button>{!["users","plans","data","mcp","computer"].includes(tab)&&<button className="save-button" onClick={save} disabled={saving||!dirty}>{saving?c.saving:c.saveChanges}</button>}</div></footer>
     </section>{detectDialog}
   </div>,document.body);
 }

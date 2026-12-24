@@ -12,7 +12,12 @@ One file, Python 3.9+ standard library only. It turns a Linux machine (LXC, Dock
   GET|PUT /browser-cookies      the account browser's cookies as cookies.txt (Netscape format); kept only here
   GET|PUT /files?path=...       file transfer with the caller's workspace
 
-Every request needs "Authorization: Bearer <key>". NeuralNetUI also sends "X-NNUI-User", an opaque id: each id
+Connecting to NeuralNetUI. The computer calls NeuralNetUI, not the other way round: with a link file (address and
+secret, written by --join with a one-time code from NeuralNetUI's Settings > Computer) it keeps one WebSocket open and
+answers the requests that arrive on it from its own server below. No port, tunnel or address of its own is needed.
+Registering the address and key by hand still works.
+
+Every request to the server needs "Authorization: Bearer <key>". NeuralNetUI also sends "X-NNUI-User", an opaque id: each id
 gets its own workspace (its own Linux account and home folder when the server runs as root on Linux, otherwise a
 folder), so several NeuralNetUI accounts can share one computer without seeing each other's files.
 
@@ -28,6 +33,8 @@ Configuration (environment variables override the JSON config file given with --
   NNUI_VM_BROWSER   "obscura" (default) or "noheadless": the browser tools drive Chrome on this computer through
                     the NoHeadless gateway at NNUI_VM_NOHEAD_URL (default http://127.0.0.1:7333) with the API key
                     in NNUI_VM_NOHEAD_KEY (or the file NNUI_VM_NOHEAD_KEY_FILE)
+  NNUI_VM_LINK_FILE  where the link to NeuralNetUI is kept (default: link.json next to the config file)
+  NNUI_VM_VNC_PORT  port of a VNC server on this computer that shows its desktop inside NeuralNetUI (none: no desktop)
   NNUI_VM_AGENT_DESKTOP  path to the agent-desktop binary (github.com/vercel-labs/agent-desktop): adds desktop_* tools
                     that read and operate apps by element through the accessibility tree. Needs a desktop session of
                     the account commands run as: DISPLAY and DBUS_SESSION_BUS_ADDRESS in this server's environment
@@ -37,15 +44,21 @@ import argparse
 import base64
 import hashlib
 import hmac
+import http.client
+import ipaddress
 import json
 import os
 import platform
 import queue
+import random
 import re
 import secrets
 import shlex
 import shutil
 import signal
+import socket
+import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -57,7 +70,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"]
 MAX_OUTPUT = 100_000
 SYSTEM = platform.system()  # "Linux" or "Darwin"
@@ -91,6 +104,8 @@ class Config:
         self.browser = (os.environ.get("NNUI_VM_BROWSER") or data.get("browser") or "obscura").lower()
         self.nohead_url = (os.environ.get("NNUI_VM_NOHEAD_URL") or data.get("noheadUrl") or "http://127.0.0.1:7333").rstrip("/")
         self.nohead_key_file = os.environ.get("NNUI_VM_NOHEAD_KEY_FILE") or data.get("noheadKeyFile") or None
+        self.link_file = os.environ.get("NNUI_VM_LINK_FILE") or data.get("linkFile") or os.path.join(os.path.dirname(os.path.abspath(path)) if path else self.home, "link.json")
+        self.vnc_port = int(os.environ.get("NNUI_VM_VNC_PORT") or data.get("vncPort") or 0)
         self.agent_desktop = os.environ.get("NNUI_VM_AGENT_DESKTOP") or data.get("agentDesktop") or None
         self._nohead_key = os.environ.get("NNUI_VM_NOHEAD_KEY") or data.get("noheadKey") or ""
 
@@ -411,6 +426,10 @@ def obscura_version():
 
 
 def computer_info(ws):
+    return {**machine_info(), "workspace": {"home": ws.home, "account": ws.account, "shared": bool(CONFIG.shared_user)}}
+
+
+def machine_info():
     gui = gui_status()
     distro = None
     if SYSTEM == "Linux" and os.path.exists("/etc/os-release"):
@@ -422,7 +441,7 @@ def computer_info(ws):
     kind = "docker" if os.path.exists("/.dockerenv") else "lxc" if os.environ.get("container") == "lxc" or os.path.exists("/run/host/container-manager") else "machine"
     return {"server_version": VERSION, "os": SYSTEM, "distribution": distro, "kernel": platform.release(), "architecture": platform.machine(), "hostname": platform.node(),
             "environment": kind, "gui": gui, "desktop_tools": DESKTOP.info() if DESKTOP else None, "browser": browser_info(),
-            "workspace": {"home": ws.home, "account": ws.account, "shared": bool(CONFIG.shared_user)}, "python": platform.python_version(), "cpus": os.cpu_count()}
+            "python": platform.python_version(), "cpus": os.cpu_count()}
 
 
 def browser_info():
@@ -1310,13 +1329,308 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(200, response, headers=headers)
 
 
+# ------------------------------------------------------------------------------------------------ link to NeuralNetUI
+
+USER_AGENT = f"NeuralNetUI-Computer/{VERSION}"
+LINK_WINDOW = 1024 * 1024
+LINK_CHUNK = 64 * 1024
+OPEN, HEAD, DATA, END, RESET, WINDOW, INFO = 1, 2, 3, 4, 5, 6, 7
+# What NeuralNetUI may ask this computer's own server for.
+LINK_PATHS = re.compile(r"^/(mcp|files|browser/[^/]+|browser-download|browser-cookies)$")
+
+
+def private_host(host):
+    """Whether a name leads only to this computer, the local network or a tailnet, where plain HTTP is acceptable."""
+    try: addresses = {item[4][0].split("%")[0] for item in socket.getaddrinfo(host, None)}
+    except OSError: return False
+    shared = ipaddress.ip_network("100.64.0.0/10")  # Tailscale
+    parsed = [ipaddress.ip_address(a) for a in addresses]
+    return bool(parsed) and all(a.is_private or a.is_loopback or (a.version == 4 and a in shared) for a in parsed)
+
+
+def check_origin(origin):
+    url = urlparse(origin)
+    if url.scheme not in ("http", "https") or not url.hostname: raise SystemExit(f"Not a NeuralNetUI address: {origin}")
+    if url.scheme == "http" and not private_host(url.hostname):
+        raise SystemExit("This NeuralNetUI address is public but not encrypted (http://). Open NeuralNetUI with https:// and copy the command again.")
+    return f"{url.scheme}://{url.netloc}"
+
+
+def post_json(url, payload):
+    request = urllib.request.Request(url, json.dumps(payload).encode(), {"Content-Type": "application/json", "User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response: return json.loads(response.read())
+    except urllib.error.HTTPError as error:
+        try: message = json.loads(error.read()).get("error")
+        except Exception: message = None
+        raise SystemExit(f"NeuralNetUI answered: {message or f'HTTP {error.code}'}")
+    except (urllib.error.URLError, OSError) as error:
+        raise SystemExit(f"NeuralNetUI could not be reached at {url}: {getattr(error, 'reason', error)}")
+
+
+def join(origin, code, kind, name, stage=None):
+    """Trades the one-time code for this computer's own secret and keeps it in the link file."""
+    origin = check_origin(origin)
+    if stage: post_json(f"{origin}/api/computers/join", {"code": code, "stage": stage}); return
+    joined = post_json(f"{origin}/api/computers/join", {"code": code, "kind": kind, "name": name or platform.node()})
+    os.makedirs(os.path.dirname(CONFIG.link_file), exist_ok=True)
+    temporary = f"{CONFIG.link_file}.new"
+    with os.fdopen(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as handle:
+        json.dump({"url": origin, "token": joined["token"]}, handle)
+    os.replace(temporary, CONFIG.link_file)
+    if joined.get("invite"):
+        print("\nThis computer is ready for its owner. Send them this link (it works once, for 7 days):\n\n"
+              f"  {origin}/#computer={joined['invite']}\n")
+    else: print("\nConnected. NeuralNetUI shows this computer in Settings > Computer within a few seconds.\n")
+
+
+class SocketClosed(Exception):
+    pass
+
+
+class WebSocket:
+    """A WebSocket client (RFC 6455) on the standard library: binary messages, ping and close."""
+
+    def __init__(self, url, headers):
+        target = urlparse(url)
+        secure = target.scheme == "https"
+        raw = socket.create_connection((target.hostname, target.port or (443 if secure else 80)), timeout=20)
+        raw.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.sock = ssl.create_default_context().wrap_socket(raw, server_hostname=target.hostname) if secure else raw
+        key = base64.b64encode(secrets.token_bytes(16)).decode()
+        lines = [f"GET {target.path} HTTP/1.1", f"Host: {target.netloc}", "Upgrade: websocket", "Connection: Upgrade", f"Sec-WebSocket-Key: {key}", "Sec-WebSocket-Version: 13"]
+        self.sock.sendall(("\r\n".join(lines + [f"{k}: {v}" for k, v in headers.items()]) + "\r\n\r\n").encode())
+        self.reader = self.sock.makefile("rb")
+        status = self.reader.readline().decode("latin-1").split(" ")
+        self.status = int(status[1]) if len(status) > 1 and status[1].isdigit() else 0
+        answer = {}
+        while True:
+            line = self.reader.readline().decode("latin-1").strip()
+            if not line: break
+            name, _, value = line.partition(":"); answer[name.strip().lower()] = value.strip()
+        wanted = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+        if self.status != 101 or answer.get("sec-websocket-accept") != wanted:
+            self.close(); raise SocketClosed(f"HTTP {self.status}")
+        # NeuralNetUI pings every 25 seconds; silence for much longer means the connection is dead.
+        self.sock.settimeout(80)
+        self.lock = threading.Lock()
+
+    def send(self, payload, opcode=2):
+        mask = secrets.token_bytes(4); size = len(payload)
+        head = bytes([0x80 | opcode]) + (bytes([0x80 | size]) if size < 126 else struct.pack("!BH", 0x80 | 126, size) if size < 65536 else struct.pack("!BQ", 0x80 | 127, size))
+        # XOR with the repeated mask as one large integer: far faster than byte by byte in Python.
+        masked = (int.from_bytes(payload, "big") ^ int.from_bytes((mask * (size // 4 + 1))[:size], "big")).to_bytes(size, "big") if size else b""
+        with self.lock: self.sock.sendall(head + mask + masked)
+
+    def exactly(self, size):
+        data = self.reader.read(size)
+        if data is None or len(data) < size: raise SocketClosed("connection lost")
+        return data
+
+    def receive(self):
+        """The next binary message; answers pings on the way."""
+        message = b""
+        while True:
+            first, second = self.exactly(2)
+            size = second & 0x7f
+            if size == 126: size = struct.unpack("!H", self.exactly(2))[0]
+            elif size == 127: size = struct.unpack("!Q", self.exactly(8))[0]
+            if size > 4 << 20: raise SocketClosed("message too large")
+            payload, opcode = self.exactly(size), first & 0x0f
+            if opcode == 9: self.send(payload, 10); continue
+            if opcode == 10: continue
+            if opcode == 8: raise SocketClosed(payload[2:].decode("utf-8", "replace") or "closed by NeuralNetUI")
+            message += payload
+            if first & 0x80: return message
+
+    def close(self):
+        try: self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError: pass
+        try: self.sock.close()
+        except OSError: pass
+
+
+class Stream:
+    """One HTTP exchange or desktop connection carried by the link."""
+
+    def __init__(self, link, ident):
+        self.link, self.id = link, ident
+        self.incoming = queue.Queue()       # bytes, or None at the end
+        self.credit, self.taken, self.over = LINK_WINDOW, 0, False
+        self.ready = threading.Condition()
+        self.local = None                   # the socket to this computer's own server
+
+    def send(self, data):
+        view = memoryview(data)
+        while view:
+            with self.ready:
+                while self.credit <= 0 and not self.over: self.ready.wait()
+                if self.over: raise SocketClosed("stream closed")
+                size = min(self.credit, LINK_CHUNK, len(view)); self.credit -= size
+            self.link.frame(DATA, self.id, bytes(view[:size])); view = view[size:]
+
+    def read(self):
+        chunk = self.incoming.get()
+        if chunk is None: return b""
+        self.taken += len(chunk)
+        if self.taken >= LINK_WINDOW // 4: self.link.frame(WINDOW, self.id, struct.pack("!I", self.taken)); self.taken = 0
+        return chunk
+
+    def stop(self):
+        with self.ready: self.over = True; self.ready.notify_all()
+        self.incoming.put(None)
+        if self.local:
+            try: self.local.shutdown(socket.SHUT_RDWR)
+            except OSError: pass
+
+    def run(self, request):
+        try:
+            if request.get("kind") == "tcp": self.desktop()
+            else: self.http(request)
+            self.link.frame(END, self.id)
+        except Exception as error:
+            if not self.over:
+                try: self.link.frame(RESET, self.id, json.dumps({"message": str(error)}).encode())
+                except Exception: pass
+        finally: self.link.streams.pop(self.id, None)
+
+    def http(self, request):
+        path = str(request.get("path") or "")
+        if not LINK_PATHS.match(path.split("?")[0]): raise PermissionError("This path is not available.")
+        headers = {k: v for k, v in (request.get("headers") or {}).items() if k.lower() not in ("authorization", "host", "connection", "transfer-encoding")}
+        connection = http.client.HTTPConnection("127.0.0.1", CONFIG.port)
+        connection.connect(); self.local = connection.sock
+        try:
+            connection.putrequest(request.get("method") or "GET", path, skip_accept_encoding=True)
+            for name, value in {**headers, "Authorization": f"Bearer {CONFIG.key}"}.items(): connection.putheader(name, value)
+            connection.endheaders()
+            left = int(next((v for k, v in headers.items() if k.lower() == "content-length"), 0))
+            while left > 0:
+                chunk = self.read()
+                if not chunk: raise SocketClosed("the request ended early")
+                connection.sock.sendall(chunk); left -= len(chunk)
+            response = connection.getresponse()
+            kept = {k: v for k, v in response.getheaders() if k.lower() not in ("connection", "transfer-encoding", "keep-alive", "server", "date")}
+            self.link.frame(HEAD, self.id, json.dumps({"status": response.status, "headers": kept}).encode())
+            while True:
+                chunk = response.read1(LINK_CHUNK)
+                if not chunk: break
+                self.send(chunk)
+            if response.length: raise SocketClosed("the answer ended early")
+        finally: connection.close()
+
+    def desktop(self):
+        if not CONFIG.vnc_port: raise RuntimeError("This computer has no desktop.")
+        self.local = socket.create_connection(("127.0.0.1", CONFIG.vnc_port), timeout=10)
+        self.local.settimeout(None); self.local.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        self.link.frame(HEAD, self.id, json.dumps({"status": 200, "headers": {}}).encode())
+        def upstream():
+            try:
+                while True:
+                    chunk = self.read()
+                    if not chunk: break
+                    self.local.sendall(chunk)
+            except Exception: pass
+            finally:
+                try: self.local.shutdown(socket.SHUT_RDWR)
+                except OSError: pass
+        threading.Thread(target=upstream, daemon=True).start()
+        while True:
+            chunk = self.local.recv(LINK_CHUNK)
+            if not chunk: break
+            self.send(chunk)
+
+
+class Link:
+    """Keeps this computer connected to NeuralNetUI, for as long as the link file says so."""
+
+    def __init__(self):
+        self.streams = {}
+        self.socket = None
+
+    def frame(self, kind, ident, payload=b""):
+        if not self.socket: raise SocketClosed("not connected")
+        self.socket.send(struct.pack("!BI", kind, ident) + payload)
+
+    def settings(self):
+        try:
+            with open(CONFIG.link_file, encoding="utf-8") as handle: data = json.load(handle)
+            return (data["url"], data["token"]) if data.get("url") and data.get("token") else None
+        except (OSError, ValueError, KeyError): return None
+
+    def info(self):
+        return {**machine_info(), "desktop": self.has_desktop()}
+
+    @staticmethod
+    def has_desktop():
+        if not CONFIG.vnc_port: return False
+        try: socket.create_connection(("127.0.0.1", CONFIG.vnc_port), timeout=2).close(); return True
+        except OSError: return False
+
+    def report(self, own):
+        """Tells NeuralNetUI what this computer is, now and whenever that changes (Chrome coming up, say)."""
+        last = None
+        while self.socket is own:
+            try:
+                info = self.info()
+                if info != last: self.frame(INFO, 0, json.dumps(info).encode()); last = info
+            except Exception: pass
+            time.sleep(20)
+
+    def session(self, url, token):
+        self.socket = own = WebSocket(f"{url}/api/computers/link", {"Authorization": f"Bearer {token}", "User-Agent": USER_AGENT})
+        log(f"connected to {url}")
+        threading.Thread(target=self.report, args=(own,), daemon=True).start()
+        try:
+            while True:
+                message = own.receive()
+                kind, ident = struct.unpack("!BI", message[:5]); payload = message[5:]
+                if kind == OPEN:
+                    stream = self.streams[ident] = Stream(self, ident)
+                    threading.Thread(target=stream.run, args=(json.loads(payload),), daemon=True).start()
+                    continue
+                stream = self.streams.get(ident)
+                if not stream: continue
+                if kind == DATA: stream.incoming.put(payload)
+                elif kind == END: stream.incoming.put(None)
+                elif kind == RESET: stream.stop()
+                elif kind == WINDOW:
+                    with stream.ready: stream.credit += struct.unpack("!I", payload)[0]; stream.ready.notify_all()
+        finally:
+            self.socket = None; own.close()
+            for stream in list(self.streams.values()): stream.stop()
+
+    def run(self):
+        delay, refused = 1, False
+        while True:
+            settings = self.settings()
+            if not settings: time.sleep(3); continue
+            started = time.time()
+            try:
+                self.session(check_origin(settings[0]), settings[1])
+            except (SystemExit, Exception) as error:
+                refused = str(error) == "HTTP 401"
+                log("this computer was disconnected in NeuralNetUI; connect it again with a new command" if refused else f"not connected to NeuralNetUI: {error}")
+            if time.time() - started > 60: delay = 1
+            # A removed computer asks again only now and then, unless it is given a new link.
+            wait = 600 if refused else delay * random.uniform(0.7, 1.3); delay = min(30, delay * 2)
+            until = time.time() + wait
+            while time.time() < until and self.settings() == settings: time.sleep(min(2, max(0.1, until - time.time())))
+
+
 def main():
     global CONFIG, BROWSERS, NOHEAD, DESKTOP
     parser = argparse.ArgumentParser(description="NeuralNetUI virtual computer server")
     parser.add_argument("--config", default=os.environ.get("NNUI_VM_CONFIG", "/etc/neuralnetui-vm/config.json" if IS_ROOT else os.path.expanduser("~/.neuralnetui-vm/config.json")))
     parser.add_argument("--print-info", action="store_true", help="print what this computer offers and exit")
+    parser.add_argument("--join", metavar="URL", help="connect this computer to the NeuralNetUI at URL, with --code, and exit")
+    parser.add_argument("--code", help="one-time code from NeuralNetUI's Settings > Computer")
+    parser.add_argument("--kind", default="host", choices=["full", "light", "host"], help="what kind of computer to register")
+    parser.add_argument("--name", help="name shown in NeuralNetUI (default: the host name)")
+    parser.add_argument("--stage", choices=["installing"], help="with --join: only report progress; the code stays valid")
     options = parser.parse_args()
     CONFIG = Config(options.config)
+    if options.join: join(options.join, options.code, options.kind, options.name, options.stage); return
     if CONFIG.agent_desktop and os.access(CONFIG.agent_desktop, os.X_OK): DESKTOP = DesktopTools(CONFIG.agent_desktop)
     if options.print_info:
         print(json.dumps({"gui": gui_status(), "desktop_tools": sorted(DESKTOP.tools()) if DESKTOP else None, "obscura": CONFIG.obscura, "os": SYSTEM, "root": IS_ROOT}, indent=2)); return
@@ -1331,6 +1645,7 @@ def main():
     server.daemon_threads = True
     log(f"NeuralNetUI virtual computer {VERSION} on http://{CONFIG.bind}:{CONFIG.port} ({SYSTEM}, gui: {gui_status()['available']}, browser: {'chrome via NoHeadless at ' + CONFIG.nohead_url if CONFIG.browser == 'noheadless' else 'obscura' if CONFIG.obscura else 'none'}{', shared account ' + CONFIG.shared_user if CONFIG.shared_user else ''})")
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    threading.Thread(target=Link().run, daemon=True).start()
     try: server.serve_forever()
     except (KeyboardInterrupt, SystemExit): pass
     finally: BROWSERS.close_all()   # keeps the running sessions' cookies

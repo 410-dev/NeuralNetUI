@@ -801,6 +801,81 @@ function openDatabase() {
       })();
     } finally { connection.pragma("foreign_keys = ON"); }
   }
+  // Computers that connect to us by themselves (lib/computers.ts), the one-time codes that let them in, and the apps
+  // (Claude, ChatGPT) allowed to use them. Only new tables: an older version runs on this database unchanged.
+  const computersVersion = connection.prepare("SELECT COALESCE(MAX(version), 0) AS version FROM schema_migrations").get() as { version: number };
+  if (computersVersion.version < 44) connection.transaction(() => {
+    connection.exec(`
+      CREATE TABLE IF NOT EXISTS computers (
+        id TEXT PRIMARY KEY,
+        user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
+        created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+        connection_id TEXT,
+        name TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('full', 'light', 'host')),
+        secret_hash TEXT NOT NULL,
+        invite_hash TEXT,
+        invite_expires_at TEXT,
+        info TEXT,
+        shared INTEGER NOT NULL DEFAULT 0 CHECK (shared IN (0, 1)),
+        created_at TEXT NOT NULL,
+        last_seen_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS computers_user_idx ON computers(user_id);
+      CREATE TABLE IF NOT EXISTS computer_setups (
+        id TEXT PRIMARY KEY,
+        code_hash TEXT NOT NULL UNIQUE,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        for_other INTEGER NOT NULL DEFAULT 0 CHECK (for_other IN (0, 1)),
+        stage TEXT,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS oauth_clients (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        redirect_uris TEXT NOT NULL,
+        auth_method TEXT NOT NULL,
+        secret_hash TEXT,
+        created_at TEXT NOT NULL,
+        last_used_at TEXT
+      );
+      CREATE TABLE IF NOT EXISTS oauth_codes (
+        code_hash TEXT PRIMARY KEY,
+        client_id TEXT NOT NULL REFERENCES oauth_clients(id) ON DELETE CASCADE,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        computer_id TEXT NOT NULL REFERENCES computers(id) ON DELETE CASCADE,
+        redirect_uri TEXT NOT NULL,
+        code_challenge TEXT NOT NULL,
+        expires_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS computer_grants (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        computer_id TEXT NOT NULL REFERENCES computers(id) ON DELETE CASCADE,
+        client_id TEXT NOT NULL REFERENCES oauth_clients(id) ON DELETE CASCADE,
+        app_name TEXT NOT NULL,
+        refresh_hash TEXT NOT NULL,
+        previous_refresh_hash TEXT,
+        rotated_at TEXT,
+        refresh_expires_at TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        last_used_at TEXT
+      );
+      CREATE TABLE IF NOT EXISTS computer_grant_tokens (
+        token_hash TEXT PRIMARY KEY,
+        grant_id TEXT NOT NULL REFERENCES computer_grants(id) ON DELETE CASCADE,
+        expires_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS computer_app_calls (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        computer_id TEXT NOT NULL REFERENCES computers(id) ON DELETE CASCADE,
+        app_name TEXT NOT NULL,
+        tool TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );`);
+    connection.prepare("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)").run(44, new Date().toISOString());
+  })();
   return connection;
 }
 

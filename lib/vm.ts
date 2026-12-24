@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { db } from "./database";
+import { computerFetch, LINK_SCHEME } from "./computers";
 
 /**
  * The account's virtual computer: an MCP connection of kind "vm" whose server also offers browser sessions and file
@@ -29,6 +30,11 @@ export function vmBaseUrl(url: string) {
   parsed.search = ""; parsed.hash = "";
   return parsed.toString().replace(/\/$/, "");
 }
+
+/** A computer that connects to us by itself has no address of its own: requests go over its connection. */
+export const isLinked = (url: string) => url.startsWith(LINK_SCHEME);
+/** The fetch() that reaches this virtual computer. */
+export const vmFetch = (vm: Pick<VmConnection, "url" | "userId">): typeof fetch => isLinked(vm.url) ? computerFetch(vm.userId) : fetch;
 
 /** Default approval for the virtual computer's own tools: reading is allowed, anything that changes the computer asks. */
 export function vmDefaultPolicy(toolName: string): "always_allow" | "always_ask" | "session_ask" {

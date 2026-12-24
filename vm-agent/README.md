@@ -19,9 +19,24 @@ NeuralNetUI 계정마다 작업 공간이 따로 생깁니다. 리눅스에서 r
 
 ## 설치
 
-### 한 줄 설치 (리눅스 systemd / macOS launchd)
+### NeuralNetUI에서 연결 (1.4.0, 권장)
 
-NeuralNetUI의 MCP 설정에 있는 명령을 복사해 실행합니다.
+**설정 > 컴퓨터**에서 종류를 고르고 명령어를 복사해 그 컴퓨터의 터미널에 붙여 넣습니다. 주소, 키, 포트, 터널이 필요 없습니다.
+
+| 종류 | 옵션 | 내용 |
+| --- | --- | --- |
+| Full Computer (권장) | `--full` | 데스크톱과 Google Chrome. Docker가 있으면 Docker로(빈 공간 8GB), 없으면 Ubuntu·Debian에 직접(3.5GB) 설치합니다. `--docker`, `--native`로 고를 수 있어요. |
+| 가벼운 모드 | `--light` | 셸, 파일, Obscura 브라우저 |
+| Mac·기존 컴퓨터 | `--gui` | 지금 쓰는 컴퓨터의 화면·마우스·키보드까지 (리눅스는 X11만) |
+
+- **연결 방향:** 컴퓨터가 NeuralNetUI로 먼저 접속해 연결을 하나 열어 두고(`/api/computers/link`, WebSocket), NeuralNetUI의 요청이 그 연결로 들어옵니다. 끊기면 자동으로 다시 붙습니다.
+- **일회용 코드:** 명령어의 `--code`는 1시간 동안 한 번만 쓸 수 있고, 컴퓨터는 이 코드를 자기만의 비밀값으로 바꿔 `link.json`(권한 600)에 저장합니다.
+- **다른 사람이 쓸 컴퓨터:** 설치가 끝나면 연결 링크(7일, 한 번)가 나옵니다. 받은 사람이 로그인해 **연결**을 누르면 그 계정의 컴퓨터가 됩니다.
+- **공개 주소는 HTTPS만:** `http://`는 내부망과 Tailscale 주소에서만 됩니다.
+
+### 주소와 키로 연결 (리눅스 systemd / macOS launchd)
+
+`설정 > 컴퓨터 > 고급`에서 등록하는 예전 방식입니다. NeuralNetUI에 접속할 수 없는 컴퓨터에 씁니다.
 
 ```bash
 curl -fsSL https://<NeuralNetUI 주소>/api/vm/install | sudo bash -s -- --tunnel-token '<토큰 또는 cloudflared 명령 전체>'
@@ -63,12 +78,14 @@ git submodule update --init --recursive vm-agent/full-computer
 cd vm-agent/full-computer && scripts/build-local.sh && docker compose up -d
 ```
 
-이 서버를 Full Computer처럼 쓰게 하는 설정 (1.2.0, `NNUI_VM_AGENT_DESKTOP`은 1.3.0):
+이 서버를 Full Computer처럼 쓰게 하는 설정 (1.2.0, `NNUI_VM_AGENT_DESKTOP`은 1.3.0, 링크와 VNC는 1.4.0):
 
 | 환경 변수 | 뜻 |
 | --- | --- |
 | `NNUI_VM_SHARED_USER=<계정>` | 호출자마다 작업 공간을 나누지 않고, 모든 호출자가 이 리눅스 계정의 홈, 화면, 브라우저를 함께 씁니다. |
 | `NNUI_VM_BROWSER=noheadless` | `/browser/<세션>`이 NoHeadless 게이트웨이(`NNUI_VM_NOHEAD_URL`, 키는 `NNUI_VM_NOHEAD_KEY` 또는 `NNUI_VM_NOHEAD_KEY_FILE`)로 실제 Chrome을 써요. 쿠키는 Chrome이 직접 관리해서, `/browser-cookies`는 409(`browser_managed`)를 돌려줍니다. |
+| `NNUI_VM_LINK_FILE=<경로>` | NeuralNetUI 연결 정보를 두는 파일 (기본: 설정 파일 옆의 `link.json`) |
+| `NNUI_VM_VNC_PORT=<포트>` | 이 컴퓨터의 VNC 포트(127.0.0.1). NeuralNetUI의 **화면 열기**가 이 화면을 보여 줍니다. |
 | `NNUI_VM_AGENT_DESKTOP=<경로>` | [agent-desktop](https://github.com/vercel-labs/agent-desktop) 실행 파일로 `desktop_*` 도구를 제공합니다. 서버 환경에 데스크톱 세션의 `DISPLAY`와 `DBUS_SESSION_BUS_ADDRESS`가 있어야 하고, 명령을 실행하는 계정이 그 데스크톱의 주인이어야 해요. |
 
 ## 보안

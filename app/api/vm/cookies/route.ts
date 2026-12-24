@@ -1,5 +1,5 @@
 import { authErrorResponse, requireUser } from "@/lib/auth";
-import { vmBaseUrl, vmConnection, vmHeaders } from "@/lib/vm";
+import { vmBaseUrl, vmConnection, vmFetch, vmHeaders } from "@/lib/vm";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -15,7 +15,7 @@ async function relay(request: Request, method: "GET" | "PUT") {
   const body = method === "PUT" ? await request.text() : undefined;
   if (body !== undefined && body.length > 4 << 20) return Response.json({ error: "cookies.txt is larger than 4 MB." }, { status: 413 });
   let response: Response;
-  try { response = await fetch(`${vmBaseUrl(vm.url)}/browser-cookies`, { method, headers: { ...vmHeaders(vm), ...(body !== undefined ? { "Content-Type": "text/plain; charset=utf-8" } : {}) }, body, signal: AbortSignal.timeout(30_000), cache: "no-store" }); }
+  try { response = await vmFetch(vm)(`${vmBaseUrl(vm.url)}/browser-cookies`, { method, headers: { ...vmHeaders(vm), ...(body !== undefined ? { "Content-Type": "text/plain; charset=utf-8" } : {}) }, body, signal: AbortSignal.timeout(30_000), cache: "no-store" }); }
   catch (error) { return Response.json({ error: `The virtual computer could not be reached: ${error instanceof Error ? error.message : String(error)}` }, { status: 502 }); }
   // A virtual computer older than 1.1.0 has no cookie jar to manage.
   if (response.status === 404) return Response.json({ error: "This virtual computer does not support cookies yet. Update it (reinstall or pull the new image) and try again.", code: "vm_outdated" }, { status: 409 });

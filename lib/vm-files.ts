@@ -6,7 +6,7 @@ import { pipeline } from "node:stream/promises";
 import type { Tool } from "@modelcontextprotocol/client";
 import { dataDir, db } from "./database";
 import { readUpload, remainingStorageBytes, saveHostFile } from "./uploads";
-import { vmBaseUrl, vmConnection, vmHeaders } from "./vm";
+import { vmBaseUrl, vmConnection, vmFetch, vmHeaders } from "./vm";
 
 /** Tools NeuralNetUI adds to the virtual computer's own: moving files between it and the account's private storage. */
 export const VM_FILE_TOOLS: Tool[] = [
@@ -29,7 +29,7 @@ export async function runVmFileTool(userId: string, name: string, args: Record<s
     if (!source) throw new Error("A path is required.");
     const limit = remainingStorageBytes(userId);
     if (limit <= 0) throw new Error("Private storage is full.");
-    const response = await fetch(`${base}/files?path=${encodeURIComponent(source)}`, { headers: vmHeaders(vm), signal });
+    const response = await vmFetch(vm)(`${base}/files?path=${encodeURIComponent(source)}`, { headers: vmHeaders(vm), signal });
     if (!response.ok || !response.body) throw new Error((await response.text().catch(() => "")) || `The virtual computer answered ${response.status}.`);
     const size = Number(response.headers.get("content-length") || 0);
     if (size > limit) throw new Error(`The file (${formatBytes(size)}) is larger than the ${formatBytes(limit)} left in private storage.`);
@@ -57,7 +57,7 @@ export async function runVmFileTool(userId: string, name: string, args: Record<s
     const stat = await fs.stat(stored.paths.original);
     onProgress?.(formatBytes(stat.size));
     const { createReadStream } = await import("node:fs");
-    const response = await fetch(`${base}/files?path=${encodeURIComponent(destination)}`, { method: "PUT", headers: { ...vmHeaders(vm), "Content-Length": String(stat.size), "Content-Type": "application/octet-stream" }, body: Readable.toWeb(createReadStream(stored.paths.original)) as never, signal, duplex: "half" } as RequestInit);
+    const response = await vmFetch(vm)(`${base}/files?path=${encodeURIComponent(destination)}`, { method: "PUT", headers: { ...vmHeaders(vm), "Content-Length": String(stat.size), "Content-Type": "application/octet-stream" }, body: Readable.toWeb(createReadStream(stored.paths.original)) as never, signal, duplex: "half" } as RequestInit);
     const body = await response.json().catch(() => ({})) as { path?: string; size?: number; error?: string };
     if (!response.ok) throw new Error(body.error || `The virtual computer answered ${response.status}.`);
     return { result: { copied: true, name: stored.metadata.name, path: body.path, size: body.size }, content: [{ type: "text" as const, text: `Copied "${stored.metadata.name}" (${formatBytes(stat.size)}) to ${body.path} on the virtual computer.` }] };

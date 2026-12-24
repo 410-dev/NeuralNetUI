@@ -1,4 +1,5 @@
-import { vmCallerId, vmDefaultPolicy } from "./vm";
+import { isLinked, vmCallerId, vmDefaultPolicy, vmFetch } from "./vm";
+import { ComputerError, removeComputer } from "./computers";
 import { isVmFileTool, runVmFileTool, VM_FILE_TOOLS } from "./vm-files";
 import { randomUUID } from "node:crypto";
 import { lookup } from "node:dns/promises";
@@ -141,6 +142,8 @@ export function updateMcpConnection(userId: string, id: string, input: unknown):
 }
 
 export function deleteMcpConnection(userId: string, id: string) {
+  const computer = db.prepare("SELECT id FROM computers WHERE connection_id=? AND user_id=?").get(id, userId) as { id: string } | undefined;
+  if (computer) return removeComputer(userId, computer.id);
   const result = db.prepare("DELETE FROM mcp_connections WHERE id=? AND user_id=?").run(id, userId);
   if (!result.changes) throw new AuthError("MCP 연결을 찾을 수 없습니다.", 404);
 }
@@ -179,9 +182,10 @@ async function listServerTools(row: McpRow, signal?: AbortSignal): Promise<Tool[
 }
 
 async function connectedClient(row: McpRow, signal?: AbortSignal) {
-  await assertNetworkTarget(row.user_id,row.url);
+  const linked = row.kind === "vm" && isLinked(row.url);
+  if (!linked) await assertNetworkTarget(row.user_id,row.url);
   const authProvider: AuthProvider | undefined = row.auth_type === "none" ? undefined : { token: () => connectionToken(row) };
-  const guardedFetch = guardedFetchFor(row.user_id);
+  const guardedFetch = linked ? vmFetch({ url: row.url, userId: row.user_id }) : guardedFetchFor(row.user_id);
   // A virtual computer keeps one workspace per account, named by an opaque id.
   const requestInit = row.kind === "vm" ? { headers: { "X-NNUI-User": vmCallerId(row.user_id) } } : undefined;
   const transport = new StreamableHTTPClientTransport(new URL(row.url), { ...(authProvider ? { authProvider } : {}),fetch:guardedFetch, ...(requestInit ? { requestInit } : {}) });
@@ -195,6 +199,7 @@ async function talkToServer<T>(endpoint: string, signal: AbortSignal | undefined
   try { return await exchange(); }
   catch (error) {
     if (error instanceof McpOAuthError) throw new AuthError(error.message, error.status === 401 ? 400 : error.status);
+    if (error instanceof ComputerError) throw new AuthError(error.message, error.status);
     if (error instanceof AuthError || signal?.aborted || (error as { name?: unknown })?.name === "AbortError") throw error;
     throw new AuthError(describeMcpFailure(error, endpoint), 400);
   }

@@ -4,6 +4,12 @@ NeuralNetUI의 릴리스별 변경 사항입니다. 설치와 사용 방법은 [
 
 ## Release 2.0 (개발 중)
 
+- **컴퓨터 설정**: 가상 컴퓨터가 MCP 설정에서 나와 **설정 > 컴퓨터**로 옮겨졌습니다. Full Computer(권장)·가벼운 모드·Mac·기존 컴퓨터 중에서 골라 명령어를 복사해 붙여 넣으면 설치와 연결이 함께 끝납니다.
+  - **주소와 키가 필요 없음:** 컴퓨터가 NeuralNetUI로 먼저 접속하므로 포트, 터널, 도메인을 준비하지 않아도 됩니다. 명령어의 일회용 코드가 계정에 연결합니다.
+  - **다른 사람의 컴퓨터 설치:** 관리자가 설치하고 연결 링크를 보내면, 받은 사람이 로그인해 연결합니다.
+  - **화면 열기:** Full Computer의 데스크톱을 NeuralNetUI 안에서 보고 조작합니다. 한글과 긴 글은 위쪽 입력 칸으로 보냅니다.
+  - **Claude·ChatGPT에서 사용:** 스위치를 켜면 컴퓨터마다 MCP 주소(`/userapi/vm/<컴퓨터 ID>/mcp`)가 생깁니다. OAuth로 연결하고 비밀번호를 한 번 더 확인합니다. 차단한 도구는 이 앱들도 쓸 수 없고, 기록은 시각·앱·도구 이름만 남습니다.
+  - 주소와 키로 등록한 컴퓨터는 그대로 동작합니다(마이그레이션 44, 새 테이블만 추가). 가상 컴퓨터 서버는 1.4.0입니다.
 - **Full Computer**: XFCE 데스크톱과 Google Chrome을 갖춘 가상 컴퓨터 [FullComputer](https://github.com/410-dev/FullComputer)를 `vm-agent/full-computer` 서브모듈로 추가했습니다. Docker(amd64·arm64)와 Docker 없는 LXC 설치를 모두 지원해요.
   - **브라우저:** 등록하면 `browser_*` 도구가 그 컴퓨터의 실제 Chrome을 [NoHeadless](https://github.com/410-dev/NoHeadlessMCP)로 씁니다. 채팅마다 자기 탭을 쓰고, 로그인은 Chrome에 그대로 남아요.
   - **함께 쓰기:** 같은 컴퓨터를 Claude나 ChatGPT 같은 다른 AI도 MCP(OAuth)로 함께 씁니다.
