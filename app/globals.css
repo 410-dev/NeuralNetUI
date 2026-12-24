@@ -2757,6 +2757,8 @@ select:focus-visible {
 :is(.model-column-list, .model-column-group) > button.model-row-edit { display: none; }
 /* Parts of a long section are grouped without a box of their own. */
 .subpage-group { display: contents; }
+/* Cards on either side of a group's edge are not siblings, so the usual gap does not reach them. A phone shows one group alone. */
+@media (min-width: 721px) { .subpage-group + .subpage-group > :first-child { margin-top: 12px; } }
 .empty-state { padding: 16px 18px; text-align: center; }
 @media (max-width: 720px) {
   /* Each row spans the full width; its pencil shares the row's grid line and sits over its right end. */
