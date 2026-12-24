@@ -57,15 +57,19 @@ try {
   assert.equal(info.browser.online, true, "Chrome is linked to the gateway");
   assert.equal(info.workspace.shared, true, "everyone shares one workspace");
   assert.equal(info.gui.control, true, "screen, mouse and keyboard are available");
+  assert.equal(info.desktop_tools?.engine, "agent-desktop", "apps can be used by element");
 
   // The permission list holds the computer's tools and the browser tools it carries (listed from Chrome).
-  const tools = (await json(`/api/mcp-connections/${connection.id}/tools`)).tools.map(tool => tool.name);
-  for (const name of ["shell_run", "browser_navigate", "browser_snapshot", "browser_click", "browser_markdown", "browser_fill", "browser_screenshot"]) assert.ok(tools.includes(name), `tool list has ${name}: ${tools.join(", ")}`);
+  const permissions = (await json(`/api/mcp-connections/${connection.id}/tools`)).tools;
+  const policies = Object.fromEntries(permissions.map(tool => [tool.name, tool.policy])), tools = permissions.map(tool => tool.name);
+  assert.equal(policies.desktop_snapshot, "always_allow", "reading an app's elements needs no approval");
+  assert.equal(policies.desktop_click, "always_ask", "acting on an app asks by default");
+  for (const name of ["shell_run", "browser_navigate", "browser_snapshot", "browser_click", "browser_markdown", "browser_fill", "browser_screenshot", "desktop_snapshot", "desktop_click", "desktop_set_value", "desktop_focus_window"]) assert.ok(tools.includes(name), `tool list has ${name}: ${tools.join(", ")}`);
   assert.ok(!tools.includes("browser_browser_select"), "browser selection is hidden");
 
   const cookies = await request("/api/vm/cookies");
   assert.equal(cookies.status, 409, "Chrome keeps its own cookies");
-  console.log(`Full Computer integration passed: ${tested.tools.length} computer tools, ${tools.filter(name => name.startsWith("browser_")).length} browser tools, Chrome online, shared workspace.`);
+  console.log(`Full Computer integration passed: ${tested.toolCount} computer tools, ${tools.filter(name => name.startsWith("browser_")).length} browser tools, Chrome online, shared workspace.`);
 } finally {
   server.kill();
   await Promise.race([once(server, "exit"), delay(5_000)]).catch(() => undefined);

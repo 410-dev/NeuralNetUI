@@ -39,6 +39,7 @@
   "exclude": [
     "node_modules",
     "installer/build",
-    "mobile"
+    "mobile",
+    "vm-agent"
   ]
 }

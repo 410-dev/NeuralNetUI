@@ -28,6 +28,9 @@ Configuration (environment variables override the JSON config file given with --
   NNUI_VM_BROWSER   "obscura" (default) or "noheadless": the browser tools drive Chrome on this computer through
                     the NoHeadless gateway at NNUI_VM_NOHEAD_URL (default http://127.0.0.1:7333) with the API key
                     in NNUI_VM_NOHEAD_KEY (or the file NNUI_VM_NOHEAD_KEY_FILE)
+  NNUI_VM_AGENT_DESKTOP  path to the agent-desktop binary (github.com/vercel-labs/agent-desktop): adds desktop_* tools
+                    that read and operate apps by element through the accessibility tree. Needs a desktop session of
+                    the account commands run as: DISPLAY and DBUS_SESSION_BUS_ADDRESS in this server's environment
   DISPLAY           X display for screen and input tools on Linux (no display means no GUI tools)
 """
 import argparse
@@ -54,7 +57,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"]
 MAX_OUTPUT = 100_000
 SYSTEM = platform.system()  # "Linux" or "Darwin"
@@ -88,6 +91,7 @@ class Config:
         self.browser = (os.environ.get("NNUI_VM_BROWSER") or data.get("browser") or "obscura").lower()
         self.nohead_url = (os.environ.get("NNUI_VM_NOHEAD_URL") or data.get("noheadUrl") or "http://127.0.0.1:7333").rstrip("/")
         self.nohead_key_file = os.environ.get("NNUI_VM_NOHEAD_KEY_FILE") or data.get("noheadKeyFile") or None
+        self.agent_desktop = os.environ.get("NNUI_VM_AGENT_DESKTOP") or data.get("agentDesktop") or None
         self._nohead_key = os.environ.get("NNUI_VM_NOHEAD_KEY") or data.get("noheadKey") or ""
 
     @property
@@ -417,7 +421,7 @@ def computer_info(ws):
         distro = f"macOS {platform.mac_ver()[0]}"
     kind = "docker" if os.path.exists("/.dockerenv") else "lxc" if os.environ.get("container") == "lxc" or os.path.exists("/run/host/container-manager") else "machine"
     return {"server_version": VERSION, "os": SYSTEM, "distribution": distro, "kernel": platform.release(), "architecture": platform.machine(), "hostname": platform.node(),
-            "environment": kind, "gui": gui, "browser": browser_info(),
+            "environment": kind, "gui": gui, "desktop_tools": DESKTOP.info() if DESKTOP else None, "browser": browser_info(),
             "workspace": {"home": ws.home, "account": ws.account, "shared": bool(CONFIG.shared_user)}, "python": platform.python_version(), "cpus": os.cpu_count()}
 
 
@@ -477,6 +481,7 @@ def available_tools():
         tools["screen_capture"] = GUI_TOOLS["screen_capture"]
         if gui["control"]:
             tools["mouse"] = GUI_TOOLS["mouse"]; tools["keyboard"] = GUI_TOOLS["keyboard"]
+    if DESKTOP: tools.update(DESKTOP.tools())
     return [{"name": name, **spec} for name, spec in tools.items()]
 
 
@@ -502,7 +507,150 @@ def call_tool(ws, name, args, progress):
         if not args.get("text") and not args.get("keys"): raise ValueError("Give text or keys.")
         keyboard(args.get("text"), args.get("keys"))
         return text("Done.")
+    if DESKTOP and name in DesktopTools.OFFERED: return DESKTOP.call(ws, name, args)
     raise ValueError(f"Unknown tool {name}.")
+
+
+# ------------------------------------------------------------------------------------------------ desktop_* tools (agent-desktop)
+
+class DesktopTools:
+    """Apps on the screen by element (accessibility tree) instead of by pixel, through agent-desktop's own MCP server.
+
+    Each call runs one short-lived `agent-desktop mcp` as the workspace's account and talks to it over stdin, so typed
+    text never shows up in a process list. Nothing is lost between calls: agent-desktop keeps the refs of its snapshots
+    in the account's home. It works without moving the pointer or taking the focus; focus_window is the one exception.
+    """
+
+    # name: (what the model reads, read-only, runs headed)
+    OFFERED = {
+        "desktop_snapshot": ("Read an app's window as an outline of its elements, with a ref (@s…:e5) on each one you can act on. Give app or window_id (desktop_list_windows). The contents of closed menus are left out: click the menu, then snapshot with surface \"menu\". Large windows: use skeleton, then root with a ref.", True, False),
+        "desktop_find": ("Find elements in an app by role, name, value or text and get their refs, without reading the whole window.", True, False),
+        "desktop_get": ("Read one property (text, value, title, bounds, role, states) of an element by ref.", True, False),
+        "desktop_list_apps": ("List the running desktop apps.", True, False),
+        "desktop_list_windows": ("List the open windows with their ids, titles, positions and which one has the focus.", True, False),
+        "desktop_list_surfaces": ("List what an app has open: windows, menus, dialogs, alerts.", True, False),
+        "desktop_wait": ("Wait until something appears or changes in an app: a window, text, a menu, an element's state.", True, False),
+        "desktop_launch": ("Start an app by program name (e.g. mousepad, thunar) and wait for its window.", False, False),
+        "desktop_close_app": ("Close an app. force discards unsaved work: use it only when the person accepts that.", False, False),
+        "desktop_focus_window": ("Bring a window to the front and give it the focus, e.g. before using keyboard.", False, True),
+        "desktop_click": ("Click an element by ref (buttons, menus, tabs, links).", False, False),
+        "desktop_right_click": ("Open an element's context menu by ref.", False, False),
+        "desktop_set_value": ("Replace the whole value of a field by ref.", False, False),
+        "desktop_type": ("Insert text into a field by ref, keeping what is there.", False, False),
+        "desktop_select": ("Choose an option in a list or dropdown by ref.", False, False),
+        "desktop_check": ("Turn a checkbox or switch on by ref.", False, False),
+        "desktop_uncheck": ("Turn a checkbox or switch off by ref.", False, False),
+        "desktop_expand": ("Expand a tree item or disclosure by ref.", False, False),
+        "desktop_collapse": ("Collapse a tree item or disclosure by ref.", False, False),
+        "desktop_scroll_to": ("Scroll an element into view by ref.", False, False),
+    }
+    GUIDE = ("For desktop apps prefer the desktop_* tools: they read an app's elements and act on them by ref, without pixels. "
+             "Loop: desktop_snapshot, act on a ref, then snapshot again to check the result. Refs go stale when the window changes (STALE_REF): take a new snapshot. "
+             "Repeat a failed action only when its disposition.retry is \"safe\". Open a menu before clicking its items. "
+             "Use screen_capture, mouse and keyboard for what has no element: canvases, drag, double-click, shortcuts, and apps missing from desktop_list_apps (Google Chrome's own windows are).")
+    # Parameters that only matter on other systems, or would open a debugging port.
+    HIDDEN = {"force_electron_a11y", "cdp", "native_id"}
+    SURFACES = ["window", "focused", "menu", "menubar", "sheet", "popover", "alert"]
+
+    def __init__(self, binary):
+        self.binary = binary
+        self._tools = None
+        self._version = None
+
+    def info(self):
+        return {"engine": "agent-desktop", "version": self._version}
+
+    def exchange(self, argv, env, cwd, method, params, timeout):
+        """One request to a fresh MCP server process."""
+        proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        hello = {"protocolVersion": PROTOCOL_VERSIONS[0], "capabilities": {}, "clientInfo": {"name": "neuralnetui-vm", "version": VERSION}}
+        messages = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": hello}, {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                    {"jsonrpc": "2.0", "id": 2, "method": method, "params": params}]
+        try:
+            out, err = proc.communicate("".join(json.dumps(m) + "\n" for m in messages).encode(), timeout=timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(proc.pid, signal.SIGKILL); proc.communicate()
+            raise RuntimeError(f"agent-desktop did not answer within {timeout} s. The action may have happened: check with desktop_snapshot.")
+        for line in out.splitlines():
+            try: reply = json.loads(line)
+            except ValueError: continue
+            if reply.get("id") == 1: self._version = ((reply.get("result") or {}).get("serverInfo") or {}).get("version") or self._version
+            if reply.get("id") != 2: continue
+            if reply.get("error"): raise RuntimeError(reply["error"].get("message") or "agent-desktop refused the call.")
+            return reply["result"]
+        raise RuntimeError("agent-desktop failed: " + (err.decode("utf-8", "replace").strip()[-500:] or f"exit code {proc.returncode}"))
+
+    def tools(self):
+        """The offered tools with the installed version's own input schemas (read once)."""
+        if self._tools is None:
+            try:
+                listed = {t["name"]: t for t in self.exchange([self.binary, "mcp"], dict(os.environ), "/", "tools/list", {}, 20)["tools"]}
+            except Exception as error:
+                log("agent-desktop is not usable:", error)
+                return {}
+            tools = {}
+            for name, (description, read_only, _headed) in self.OFFERED.items():
+                if name not in listed: continue
+                schema = json.loads(json.dumps(listed[name]["inputSchema"]))
+                properties = schema.get("properties") or {}
+                for hidden in self.HIDDEN: properties.pop(hidden, None)
+                if "surface" in properties and "enum" in properties["surface"]: properties["surface"]["enum"] = self.SURFACES
+                tools[name] = {"description": description, "inputSchema": schema, "annotations": {"readOnlyHint": True} if read_only else {"destructiveHint": True}}
+            self._tools = tools
+        return self._tools
+
+    def call(self, ws, name, args):
+        args = {k: v for k, v in args.items() if k not in self.HIDDEN}
+        argv = [self.binary] + (["--headed"] if self.OFFERED[name][2] else []) + ["mcp"]
+        if ws.account: argv = [ws.runuser, "-u", ws.account, "--"] + argv
+        waits = [args.get(key) for key in ("timeout", "timeout_ms", "ms")]
+        timeout = 60 + max([w / 1000 for w in waits if isinstance(w, (int, float))] or [0])
+        result = self.exchange(argv, ws.env(), ws.home, "tools/call", {"name": name, "arguments": args}, min(900, timeout))
+        raw = "\n".join(part.get("text", "") for part in result.get("content") or [])
+        try: envelope = json.loads(raw)
+        except ValueError: return {**text(clip(raw)), "isError": bool(result.get("isError"))}
+        if not envelope.get("ok"):
+            error = envelope.get("error") or {}
+            kept = {k: error[k] for k in ("code", "message", "suggestion", "platform_detail", "disposition") if error.get(k)}
+            return {**text(json.dumps(kept or envelope, ensure_ascii=False)), "isError": True}
+        data = envelope.get("data")
+        if name == "desktop_snapshot" and isinstance(data, dict) and data.get("tree"):
+            return text(clip(self.outline(data)))
+        return text(clip(json.dumps(data, ensure_ascii=False)))
+
+    @staticmethod
+    def outline(data):
+        """The snapshot as indented lines (role "name" value [states] ref), several times shorter than its JSON."""
+        window = data.get("window") or {}
+        lines = [f"{data.get('app') or 'app'} window {json.dumps(window.get('title') or '', ensure_ascii=False)} ({window.get('id')})"
+                 + ("" if data.get("complete", True) else " (incomplete: raise max_depth or timeout_ms, or use root)")]
+        def walk(node, depth):
+            role, states = node.get("role") or "?", list(node.get("states") or [])
+            if "hidden" in states: return  # not on the screen in any form (a toolbar switched off, …)
+            parts = [role]
+            name = (node.get("name") or "").strip()
+            if name: parts.append(json.dumps(name, ensure_ascii=False))
+            value = node.get("value")
+            if value not in (None, "") and value != name: parts.append(f"value={json.dumps(value, ensure_ascii=False)}")
+            hint = (node.get("description") or "").strip()
+            if hint and not name: parts.append(f"({hint})")
+            shown = len(parts) > 1 or bool(node.get("ref_id") or node.get("bounds"))  # a bare container only adds depth
+            if states: parts.append(f"[{', '.join(states)}]")
+            if node.get("bounds"): parts.append("bounds=" + json.dumps(node["bounds"]))
+            if node.get("ref_id"): parts.append(node["ref_id"])
+            children = node.get("children") or []
+            # A closed menu lists its items as off screen; they cannot be clicked until it is open.
+            if role == "menu" and children and all("offscreen" in (c.get("states") or []) for c in children):
+                parts.append(f"(closed menu, {len(children)} items)"); children = []
+            if node.get("children_count") and not children: parts.append(f"({node['children_count']} children not shown)")
+            shown = shown or bool(node.get("children_count") and not children)
+            if shown: lines.append("  " * depth + " ".join(parts))
+            for child in children: walk(child, depth + 1 if shown else depth)
+        walk(data["tree"], 1)
+        return "\n".join(lines)
+
+
+DESKTOP = None
 
 
 # ------------------------------------------------------------------------------------------------ Obscura browser sessions
@@ -1115,7 +1263,7 @@ class Handler(BaseHTTPRequestHandler):
             requested = params.get("protocolVersion")
             version = requested if requested in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0]
             result = {"protocolVersion": version, "capabilities": {"tools": {"listChanged": False}}, "serverInfo": {"name": "neuralnetui-vm", "version": VERSION},
-                      "instructions": ("A virtual computer with a desktop and Google Chrome: run shell scripts, background jobs, and use screen_capture, mouse and keyboard for any app on the screen. For web pages prefer the browser_* tools NeuralNetUI offers with this computer: they drive the same Chrome, with its logins." if NOHEAD else "A virtual computer: run shell scripts, background jobs and (when it has a screen) screen and input tools in your own workspace. For web pages prefer the browser_* tools NeuralNetUI offers with this computer: they use the account's shared cookies. If you run obscura from the shell instead, copy ~/.neuralnetui/browser/account to a new folder and pass --storage-dir after the subcommand (obscura --stealth fetch URL --storage-dir DIR); placed before the subcommand it is ignored and no cookies are used.")}
+                      "instructions": ("A virtual computer with a desktop and Google Chrome: run shell scripts, background jobs, and use screen_capture, mouse and keyboard for any app on the screen. " + (DesktopTools.GUIDE + " " if DESKTOP else "") + "For web pages prefer the browser_* tools NeuralNetUI offers with this computer: they drive the same Chrome, with its logins." if NOHEAD else "A virtual computer: run shell scripts, background jobs and (when it has a screen) screen and input tools in your own workspace. For web pages prefer the browser_* tools NeuralNetUI offers with this computer: they use the account's shared cookies. If you run obscura from the shell instead, copy ~/.neuralnetui/browser/account to a new folder and pass --storage-dir after the subcommand (obscura --stealth fetch URL --storage-dir DIR); placed before the subcommand it is ignored and no cookies are used.")}
             return self.reply(200, {"jsonrpc": "2.0", "id": ident, "result": result}, headers={"Mcp-Session-Id": uuid.uuid4().hex})
         if method == "ping": return self.reply(200, {"jsonrpc": "2.0", "id": ident, "result": {}})
         if method == "tools/list": return self.reply(200, {"jsonrpc": "2.0", "id": ident, "result": {"tools": available_tools()}})
@@ -1163,14 +1311,15 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    global CONFIG, BROWSERS, NOHEAD
+    global CONFIG, BROWSERS, NOHEAD, DESKTOP
     parser = argparse.ArgumentParser(description="NeuralNetUI virtual computer server")
     parser.add_argument("--config", default=os.environ.get("NNUI_VM_CONFIG", "/etc/neuralnetui-vm/config.json" if IS_ROOT else os.path.expanduser("~/.neuralnetui-vm/config.json")))
     parser.add_argument("--print-info", action="store_true", help="print what this computer offers and exit")
     options = parser.parse_args()
     CONFIG = Config(options.config)
+    if CONFIG.agent_desktop and os.access(CONFIG.agent_desktop, os.X_OK): DESKTOP = DesktopTools(CONFIG.agent_desktop)
     if options.print_info:
-        print(json.dumps({"gui": gui_status(), "obscura": CONFIG.obscura, "os": SYSTEM, "root": IS_ROOT}, indent=2)); return
+        print(json.dumps({"gui": gui_status(), "desktop_tools": sorted(DESKTOP.tools()) if DESKTOP else None, "obscura": CONFIG.obscura, "os": SYSTEM, "root": IS_ROOT}, indent=2)); return
     if not CONFIG.key or len(CONFIG.key) < 16:
         sys.exit("An access key of at least 16 characters is required (NNUI_VM_KEY or \"key\" in the config file).")
     os.makedirs(CONFIG.home, mode=0o700, exist_ok=True)

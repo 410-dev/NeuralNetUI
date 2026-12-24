@@ -9,6 +9,7 @@
 | 셸 스크립트 실행 (끝날 때까지 대기, 진행 상황 전송) | `shell_run` |
 | 백그라운드 작업 (시작·출력 읽기·목록·종료) | `shell_start`, `shell_output`, `shell_jobs`, `shell_kill` |
 | 화면 캡처, 마우스, 키보드 (GUI가 있을 때만) | `screen_capture`, `mouse`, `keyboard` |
+| 앱을 요소(버튼·메뉴·입력란) 단위로 읽고 조작 (1.3.0, Full Computer) | `desktop_snapshot`, `desktop_click`, `desktop_set_value` 등 `desktop_*` |
 | 개인 저장소와 파일 주고받기 (NeuralNetUI가 제공) | `copy_to_storage`, `copy_from_storage` |
 | 브라우저 | 등록하면 NeuralNetUI가 브라우저 도구(`browser_*`)를 이 컴퓨터의 도구로 함께 제공하고, 이 컴퓨터의 Obscura(스텔스, 렌더링 포함)에서 실행합니다. 셸에서 직접 부를 때는 `obscura --stealth fetch URL --storage-dir DIR` 처럼 `--storage-dir`를 하위 명령 뒤에 둡니다(앞에 두면 무시됨) |
 | 브라우저 쿠키 (1.1.0) | 계정마다 쿠키 하나를 모든 채팅·에이전트가 함께 씁니다(`~/.neuralnetui/browser/account/cookies.json`, 이 컴퓨터에만 저장). 브라우저 세션은 이 프로필의 복사본에서 일하다가 닫힐 때 바뀐 쿠키만 되돌려 합치고(동시에 열린 세션이나 그사이의 수정은 덮어쓰지 않음) 작업 폴더를 지웁니다. NeuralNetUI의 **설정 > MCP·가상 컴퓨터 > Cookies**에서 cookies.txt(Netscape 형식)로 보고 고칩니다(`GET`/`PUT /browser-cookies`). 시작할 때 예전 버전의 대화별 프로필과 남은 작업 폴더를 지웁니다 |
@@ -62,15 +63,16 @@ git submodule update --init --recursive vm-agent/full-computer
 cd vm-agent/full-computer && scripts/build-local.sh && docker compose up -d
 ```
 
-이 서버를 Full Computer처럼 쓰게 하는 설정 (1.2.0):
+이 서버를 Full Computer처럼 쓰게 하는 설정 (1.2.0, `NNUI_VM_AGENT_DESKTOP`은 1.3.0):
 
 | 환경 변수 | 뜻 |
 | --- | --- |
 | `NNUI_VM_SHARED_USER=<계정>` | 호출자마다 작업 공간을 나누지 않고, 모든 호출자가 이 리눅스 계정의 홈, 화면, 브라우저를 함께 씁니다. |
 | `NNUI_VM_BROWSER=noheadless` | `/browser/<세션>`이 NoHeadless 게이트웨이(`NNUI_VM_NOHEAD_URL`, 키는 `NNUI_VM_NOHEAD_KEY` 또는 `NNUI_VM_NOHEAD_KEY_FILE`)로 실제 Chrome을 써요. 쿠키는 Chrome이 직접 관리해서, `/browser-cookies`는 409(`browser_managed`)를 돌려줍니다. |
+| `NNUI_VM_AGENT_DESKTOP=<경로>` | [agent-desktop](https://github.com/vercel-labs/agent-desktop) 실행 파일로 `desktop_*` 도구를 제공합니다. 서버 환경에 데스크톱 세션의 `DISPLAY`와 `DBUS_SESSION_BUS_ADDRESS`가 있어야 하고, 명령을 실행하는 계정이 그 데스크톱의 주인이어야 해요. |
 
 ## 보안
 
 - 모든 요청에 `Authorization: Bearer <키>`가 필요합니다. 키는 설정 파일(권한 600)에만 저장됩니다.
-- 셸·마우스·키보드 도구는 NeuralNetUI에서 기본으로 "항상 묻기"입니다. 도구 권한에서 바꿀 수 있습니다.
+- 셸·마우스·키보드와 앱을 바꾸는 `desktop_*` 도구는 NeuralNetUI에서 기본으로 "항상 묻기"입니다. 도구 권한에서 바꿀 수 있습니다.
 - 파일 전송은 작업 공간(홈 폴더) 밖으로 나갈 수 없습니다.

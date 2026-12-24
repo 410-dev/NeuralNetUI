@@ -8,6 +8,8 @@ NeuralNetUI의 릴리스별 변경 사항입니다. 설치와 사용 방법은 [
   - **브라우저:** 등록하면 `browser_*` 도구가 그 컴퓨터의 실제 Chrome을 [NoHeadless](https://github.com/410-dev/NoHeadlessMCP)로 씁니다. 채팅마다 자기 탭을 쓰고, 로그인은 Chrome에 그대로 남아요.
   - **함께 쓰기:** 같은 컴퓨터를 Claude나 ChatGPT 같은 다른 AI도 MCP(OAuth)로 함께 씁니다.
   - **화면 보기:** 가상 컴퓨터 카드에 브라우저가 "Google Chrome (NoHeadless) · 연결됨"으로 표시되고, Cookies 버튼 대신 웹 데스크톱(noVNC) 링크가 나옵니다.
+  - **앱을 요소 단위로 조작:** [agent-desktop](https://github.com/vercel-labs/agent-desktop)을 넣어, 데스크톱 앱을 스크린샷과 좌표 대신 접근성 트리의 요소(버튼·메뉴·입력란)로 읽고 조작하는 `desktop_*` 도구 20개를 제공합니다. 마우스를 움직이지 않고, 이미지 입력이 없는 모델도 쓸 수 있어요. 웹페이지는 계속 `browser_*`를 씁니다.
+- **가상 컴퓨터 서버 1.3.0**: `NNUI_VM_AGENT_DESKTOP`에 agent-desktop 경로를 주면 `desktop_*` 도구가 나옵니다. 화면 읽기는 수만 자의 JSON 대신 짧은 개요로 바꿔 모델에 보냅니다. 읽기 도구는 기본 "항상 허용", 클릭·입력·실행·닫기는 "항상 묻기"예요.
 - **가상 컴퓨터 서버 1.2.0**:
   - `NNUI_VM_SHARED_USER`를 설정하면 모든 호출자가 리눅스 계정 하나의 홈, 화면, 브라우저를 함께 써요.
   - `NNUI_VM_BROWSER=noheadless`를 설정하면 브라우저 세션이 NoHeadless 게이트웨이를 거쳐 실제 Chrome을 씁니다. NeuralNetUI가 직접 부르는 `browser_fill`과 `browser_markdown`도 그대로 동작해요.

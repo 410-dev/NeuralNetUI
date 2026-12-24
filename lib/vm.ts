@@ -34,6 +34,8 @@ export function vmBaseUrl(url: string) {
 export function vmDefaultPolicy(toolName: string): "always_allow" | "always_ask" | "session_ask" {
   if (toolName.startsWith("browser_") || toolName === "request_user_input" || toolName === "fill_held_input") return "always_allow";
   if (["computer_info", "shell_output", "shell_jobs", "screen_capture", "copy_to_storage"].includes(toolName)) return "always_allow";
+  // Reading the desktop through the accessibility tree is like taking a screenshot; acting on it asks like mouse and keyboard.
+  if (["desktop_snapshot", "desktop_find", "desktop_get", "desktop_list_apps", "desktop_list_windows", "desktop_list_surfaces", "desktop_wait"].includes(toolName)) return "always_allow";
   if (toolName === "copy_from_storage") return "session_ask";
   return "always_ask";
 }
