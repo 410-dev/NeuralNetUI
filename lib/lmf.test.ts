@@ -123,3 +123,20 @@ test("antigravity quota targets share keys with the route targets they fill in",
   assert.match(agy[1].error || "", /not signed in/);
   assert.deepEqual(lmf.agyQuotaTargets({ error: "x" }), []);
 });
+
+test("failed accounts are read from stream chunks and error bodies", () => {
+  const names = { routeDisplayNames: { "claude-be/sonnet": "Claude BE" } };
+  const chunk = { object: "chat.completion.chunk", choices: [], lmf: { failures: [
+    { position: 1, provider: "claude-be", model: "sonnet", error: "Failed to authenticate: run `claude auth login`", auth: true, rate_limited: false },
+    { position: 2, provider: "codex", model: "<synthetic>", error: "429 Too Many Requests", auth: false, rate_limited: true },
+    { error: "no provider" }] } };
+  const failures = lmf.lmfPayloadFailures(chunk, names);
+  assert.deepEqual(failures?.map(item => [item.label, item.model, item.auth, item.rateLimited]), [["Claude BE", "sonnet", true, undefined], ["codex", undefined, false, true]]);
+  assert.equal(lmf.lmfNeedsLogin(failures), true);
+  assert.equal(lmf.lmfPayloadFailures({ choices: [{ delta: { content: "hi" } }], lmf: { session: "s1" } }), undefined);
+  const body = JSON.stringify({ error: { message: "Failed to authenticate", type: "authentication_error", code: "auth_required", failures: [{ position: null, provider: "claude-be", model: "sonnet", error: "Failed to authenticate", auth: true }] } });
+  assert.deepEqual(lmf.lmfErrorFailures(body).map(item => item.provider), ["claude-be"]);
+  assert.deepEqual(lmf.lmfErrorFailures("Bad gateway"), []);
+  assert.deepEqual(lmf.lmfErrorFailures({ error: "plain" }), []);
+  assert.equal(lmf.lmfNeedsLogin(lmf.lmfErrorFailures(JSON.stringify({ error: { failures: [{ provider: "codex", error: "boom", auth: false }] } }))), false);
+});

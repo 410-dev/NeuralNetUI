@@ -939,6 +939,12 @@ function openDatabase() {
     if (!(connection.prepare("PRAGMA table_info(signup_requests)").all() as Array<{ name: string }>).some(column => column.name === "sso")) connection.exec("ALTER TABLE signup_requests ADD COLUMN sso TEXT");
     connection.prepare("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)").run(46, new Date().toISOString());
   })();
+  const failuresVersion = connection.prepare("SELECT COALESCE(MAX(version), 0) AS version FROM schema_migrations").get() as { version: number };
+  if (failuresVersion.version < 47) connection.transaction(() => {
+    // Accounts a model server tried for a reply and that failed (LMFuseFramework routing), as JSON.
+    if (!(connection.prepare("PRAGMA table_info(messages)").all() as Array<{ name: string }>).some(column => column.name === "provider_failures")) connection.exec("ALTER TABLE messages ADD COLUMN provider_failures TEXT");
+    connection.prepare("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)").run(47, new Date().toISOString());
+  })();
   return connection;
 }
 

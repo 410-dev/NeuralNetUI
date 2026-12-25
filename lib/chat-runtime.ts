@@ -26,7 +26,7 @@ import { agentConversation } from "./agent/store";
 import { AGENT_UI_SKILL, BROWSER_ONLY_PROVIDERS } from "./agent/policy";
 import type { ToolGate, ToolProviderSource } from "./tools/types";
 import { createStreamStats, describeStreamFailure, noteChunk, noteRecord } from "./stream-diagnostics";
-import { routedModelLabel, deleteRemoteLmfSession, forgetLmfSession, isLmfSessionGone, LMF_SESSION_HEADER, lmfChargedInput, lmfSessionFrom, lmfSessionTtlMs, saveLmfSession, storedLmfSession } from "./lmf";
+import { routedModelLabel, deleteRemoteLmfSession, forgetLmfSession, isLmfSessionGone, LMF_SESSION_HEADER, lmfChargedInput, lmfErrorFailures, lmfPayloadFailures, lmfSessionFrom, lmfSessionTtlMs, saveLmfSession, storedLmfSession, type LmfFailure } from "./lmf";
 import { connectionEndpoints, routeConnection } from "./connection-routing";
 import { readPersonalSampling, resolveSampling, samplingRequestFields, type SamplingParams } from "./sampling-params";
 import { createResidencyAdapter } from "./residency-adapter";
@@ -53,6 +53,8 @@ type ToolCall = { id: string; function: { name: string; arguments: string }; typ
 type JobStatus = "running" | "waiting" | "completed" | "stopped" | "error";
 
 export type ChatJobSnapshot = {
+  /** A routing model's error whose failed accounts the reply's card already lists: the chat shows no error toast for it. */
+  errorInCard?: boolean;
   conversationId: string;
   branchId: string;
   status: JobStatus;
@@ -126,7 +128,7 @@ type ChatJob = {
   /** One controller per running tool call, so a single call can be cancelled without stopping the reply. */
   toolAborts?: Map<string, { controller: AbortController; reason?: string }>;
   /** Set for LMFuseFramework connections: the session this chat continues, created on the first turn. */
-  lmf?: { connection: ConnectionConfig; model: string; sessionId?: string };
+  lmf?: { connection: ConnectionConfig; model: string; sessionId?: string; names?: Pick<ModelConfig, "routeDisplayNames">; router?: boolean };
   userId: string;
   userRole: UserRole;
   input: StartChatJobInput;
@@ -304,7 +306,7 @@ function beginToolCompaction(job: ChatJob) {
 }
 
 function snapshot(job: ChatJob): ChatJobSnapshot {
-  return { conversationId: job.input.conversationId, branchId: job.input.branchId, status: job.status, message: job.message, waitPhase: job.waitPhase, waitProgress: job.waitProgress, ...(job.repetition ? { repetition: job.repetition } : {}), ...(job.waitPhase && job.waitPhaseStartedAt ? { waitPhaseStartedAt: job.waitPhaseStartedAt } : {}), serverTime: Date.now(), ...(job.error ? { error: job.error } : {}) };
+  return { conversationId: job.input.conversationId, branchId: job.input.branchId, status: job.status, message: job.message, waitPhase: job.waitPhase, waitProgress: job.waitProgress, ...(job.repetition ? { repetition: job.repetition } : {}), ...(job.waitPhase && job.waitPhaseStartedAt ? { waitPhaseStartedAt: job.waitPhaseStartedAt } : {}), serverTime: Date.now(), ...(job.error ? { error: job.error } : {}), ...(job.error && job.lmf?.router && job.message.providerFailures?.length ? { errorInCard: true } : {}) };
 }
 
 /**
@@ -378,6 +380,31 @@ function conversationWithMessage(job: ChatJob) {
       ? { ...branch, messages: [...branch.messages.filter((message) => message.id !== job.message.id), ...(job.agentLoop ? [] : [job.message])], updatedAt: stamp }
       : branch),
   };
+}
+
+/** Adds the accounts LMFuseFramework reports as failed to the reply (each one once, across the reply's requests). */
+function noteProviderFailures(job: ChatJob, failures: LmfFailure[] | undefined) {
+  if (!failures?.length) return;
+  const known = job.message.providerFailures || [];
+  const added = failures.filter(item => !known.some(other => other.provider === item.provider && other.model === item.model && other.error === item.error));
+  if (!added.length) return;
+  job.message = { ...job.message, providerFailures: [...known, ...added].slice(-12) };
+  broadcast(job, true);
+}
+
+/**
+ * The error for a model server's refusal. For LMFuseFramework the body's failed accounts are kept on the reply
+ * and the readable `error.message` becomes the error text instead of the raw JSON body.
+ */
+function upstreamError(job: ChatJob, detail: string, status: number) {
+  if (job.lmf) {
+    noteProviderFailures(job, lmfErrorFailures(detail, job.lmf.names));
+    try {
+      const message = (JSON.parse(detail) as { error?: { message?: unknown } })?.error?.message;
+      if (typeof message === "string" && message.trim()) return new Error(message.trim());
+    } catch { /* not JSON: the body as it is */ }
+  }
+  return new Error(detail || `Model server responded with ${status}`);
 }
 
 async function persist(job: ChatJob) {
@@ -469,7 +496,7 @@ async function streamTurn(job: ChatJob, body: Record<string, unknown>, headers: 
       // The chat template refused this reasoning value before inference: retry once with the nearest one it takes.
       const detail = await response.text();
       const fallback = templateEffortFallback(detail, httpBody.reasoning_effort);
-      if (fallback === undefined) throw new Error(detail || `Model server responded with ${response.status}`);
+      if (fallback === undefined) throw upstreamError(job, detail, response.status);
       console.warn(`[chat] ${String(body.model)}: chat template refused reasoning_effort "${httpBody.reasoning_effort}"; retrying with ${fallback ? `"${fallback}"` : "no value"}`);
       if (fallback) httpBody.reasoning_effort = fallback; else delete httpBody.reasoning_effort;
       response = await send();
@@ -477,11 +504,11 @@ async function streamTurn(job: ChatJob, body: Record<string, unknown>, headers: 
     if (!response.ok && job.lmf?.sessionId) {
       const detail = await response.text();
       // The stored session was closed or expired on the server: start a new one from the full history this request carries.
-      if (!isLmfSessionGone(response.status, detail)) throw new Error(detail || `Model server responded with ${response.status}`);
+      if (!isLmfSessionGone(response.status, detail)) throw upstreamError(job, detail, response.status);
       forgetLmfSession(job.input.conversationId, job.lmf.connection.id, job.lmf.model); job.lmf.sessionId = undefined;
       response = await send();
     }
-    if (!response.ok) throw new Error((await response.text()) || `Model server responded with ${response.status}`);
+    if (!response.ok) throw upstreamError(job, await response.text(), response.status);
     rememberLmfSession(job, lmfSessionFrom(response.headers));
     if (!response.body) throw new Error("The model server returned no response stream.");
   } catch (error) { stopStatusPoll(); throw error; }
@@ -511,7 +538,12 @@ async function streamTurn(job: ChatJob, body: Record<string, unknown>, headers: 
   };
   const readPayload = (payload: Record<string, unknown>) => {
     sawPayload = true;
-    if (job.lmf) rememberLmfSession(job, lmfSessionFrom(undefined, payload));
+    if (job.lmf) {
+      rememberLmfSession(job, lmfSessionFrom(undefined, payload));
+      // LMF names the accounts that failed before the one answering, in a chunk without choices.
+      const failures = lmfPayloadFailures(payload, job.lmf.names);
+      if (failures) { noteProviderFailures(job, failures); if (!Array.isArray(payload.choices) || !payload.choices.length) return; }
+    }
     const progress = allowProgress ? progressEvent(payload) : undefined;
     if (progress && !content && !reasoning && !calls.size) {
       if (progress.phase === "processing-prompt") { prefillSeen = true; prefillTimerController.abort(); stopStatusPoll(); }
@@ -562,7 +594,13 @@ async function streamTurn(job: ChatJob, body: Record<string, unknown>, headers: 
     noteRecord(stats, record);
     const data = record.split(/\r?\n/).filter(line => line.startsWith("data:")).map(line => line.slice(5).trimStart()).join("\n").trim();
     if (!data) return;
-    const payload = readSsePayload(data);
+    let payload: ReturnType<typeof readSsePayload>;
+    try { payload = readSsePayload(data); }
+    catch (error) {
+      // An error event of an LMF stream names the accounts that failed.
+      if (job.lmf) noteProviderFailures(job, lmfErrorFailures(data, job.lmf.names));
+      throw error;
+    }
     if (payload === "done") terminated = true;
     else readPayload(payload);
   };
@@ -804,7 +842,7 @@ async function run(job: ChatJob) {
       const sessionId = storedLmfSession(job.input.conversationId, connection.id, model.sourceModel, lmfSessionTtlMs(connection));
       // A session idle past the TTL is deleted on the server and replaced; the chat continues from its full history.
       if (stored && !sessionId) void deleteRemoteLmfSession(connection, headers, stored).catch(() => undefined);
-      job.lmf = { connection, model: model.sourceModel, sessionId };
+      job.lmf = { connection, model: model.sourceModel, sessionId, names: base, router: base.routerModel === true };
     }
     const acquireModel = () => modelResidency.acquire({ server: serverKey, model: model.sourceModel, limit, policy, adapter, signal: job.controller.signal, onPhase: phase => setWaitPhase(job, phase) });
     releaseModel = await acquireModel();

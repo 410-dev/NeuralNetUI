@@ -26,6 +26,7 @@ import { SsoButton } from "./sso-button";
 import { isGoodSsoResult, ssoMessage, ssoResultPlace } from "@/lib/sso-messages";
 import type { UsagePlan } from "@/lib/types";
 import { DiskUsageSection } from "./disk-usage";
+import { ProviderFailureCard } from "./provider-failure-card";
 import { ResetCreditForm } from "./reset-credit-form";
 import { PlanUsersDialog } from "./user-directory";
 import { setUserPolicies } from "@/lib/client-policies";
@@ -122,7 +123,7 @@ type QueuedPrompt = {
   tools: ToolState;
 };
 type CompletionOptions = Omit<QueuedPrompt, "id" | "content" | "attachments">;
-type ChatJobSnapshot = { conversationId: string; branchId: string; status: "running" | "waiting" | "completed" | "stopped" | "error"; message: StoredMessage; error?: string; waitPhase?: ChatWaitPhase; waitProgress?: number; repetition?: RepetitionFinding; waitPhaseStartedAt?: number; serverTime?: number };
+type ChatJobSnapshot = { conversationId: string; branchId: string; status: "running" | "waiting" | "completed" | "stopped" | "error"; message: StoredMessage; error?: string; errorInCard?: boolean; waitPhase?: ChatWaitPhase; waitProgress?: number; repetition?: RepetitionFinding; waitPhaseStartedAt?: number; serverTime?: number };
 const emptyConfig: PublicConfig = {
   connections: [{ id: "openai-default", name: "OpenAI API", driver: "openai", baseUrl: "http://localhost:8888/v1", apiKey: "", hasApiKey: false, models: [] }],
   profile: { name: "" },
@@ -1588,7 +1589,8 @@ export default function Home() {
       }
       if (!terminal) return null;
       window.dispatchEvent(new Event(USAGE_REFRESH_EVENT));
-      if (terminal.error) setError(terminal.error);
+      // A routing model whose accounts all failed: the card above the reply already says which and why.
+      if (terminal.error && !terminal.errorInCard) setError(terminal.error);
       const response = await fetch(`/api/conversations/${working.id}`, { cache: "no-store" });
       if (!response.ok) return working;
       const latest = normalizeConversationRevisions(await response.json() as Conversation);
@@ -2812,6 +2814,7 @@ function Message({ c, locale, message, waitPhase, waitStartedAt, waitProgress, r
   const threadNotice = agentMode && message.agentKind === "notice" && message.agentRunId && readThreadNotice(message.content) ? true : false;
   return <div className={`message-row assistant-message ${threadNotice ? "agent-thread-notice" : ""}`} data-message-id={message.id}>
     {message.attachments?.length ? <AssistantAttachmentGallery attachments={message.attachments} /> : null}
+    <ProviderFailureCard failures={message.providerFailures} locale={locale} answered={Boolean(message.content || message.toolEvents?.length)} />
     {threadNotice ? <TaskNotice message={message}>{body => body ? <div className="assistant-copy markdown-body"><ChatMarkdown text={body} c={c} renderStrikethrough={renderStrikethrough} onImagePreview={setImagePreview} fadeDurationMs={0} /></div> : null}</TaskNotice> : steps.map((step, index) => {
       if (step.kind === "reasoning") return <ReasoningStep key={index} c={c} locale={locale} text={wholeReasoning ? displayedReasoning : step.text} seconds={step.seconds} startedAt={step.startedAt} promptSeconds={step.promptSeconds} promptStageStartedAt={index === lastReasoningIndex ? promptStageStartedAt : undefined} appearance={appearance} live={pending && Boolean(step.live)} />;
       if (step.kind === "compaction") return <CompactionStep key={index} c={c} locale={locale} step={step} live={pending && Boolean(step.live) && step.seconds === undefined} />;

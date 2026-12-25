@@ -3,7 +3,7 @@ import { MAX_SYSTEM_PROMPT_OVERRIDE_LENGTH, readSystemPromptOverrides } from "./
 import path from "node:path";
 import { z } from "zod";
 import { isTextAttachmentType } from "./text-attachments";
-import type { ChatBranch, Conversation, ConversationSummary, StoredAttachment, StoredMessage } from "./types";
+import type { ChatBranch, Conversation, ConversationSummary, ProviderFailure, StoredAttachment, StoredMessage } from "./types";
 import { completeStorageMigration, dataDir, db, storageMigrationCompleted } from "./database";
 import { deleteUploadFiles, ensureLegacyUploadsMigrated } from "./uploads";
 import { discardChatJobs, hasChatDisposal } from "./chat-disposal";
@@ -33,6 +33,7 @@ const messageSchema = z.object({
   agentRunId: z.string().max(200).optional(),
   contextCalibration: z.object({ real: z.number().nonnegative(), estimated: z.number().nonnegative(), counted: z.number().nonnegative() }).optional(),
   routedModel: z.string().max(200).optional(),
+  providerFailures: z.array(z.object({ provider: z.string().max(200), label: z.string().max(300), model: z.string().max(200).optional(), error: z.string().max(2000), auth: z.boolean(), rateLimited: z.boolean().optional() })).max(12).optional(),
   steps: z.array(z.discriminatedUnion("kind", [
     z.object({ kind: z.literal("reasoning"), text: z.string(), seconds: z.number().nonnegative().optional(), startedAt: z.number().nonnegative().optional(), promptSeconds: z.number().nonnegative().optional() }),
     z.object({ kind: z.literal("content"), text: z.string() }),
@@ -170,6 +171,7 @@ function storeConversation(record: Conversation, userId: string, guard?: () => b
         if (message.contextPrefix) db.prepare("UPDATE messages SET context_prefix = ? WHERE id = ? AND conversation_id = ?").run(message.contextPrefix, message.id, record.id);
         if (message.agentRunId) db.prepare("UPDATE messages SET agent_run_id = ? WHERE id = ? AND conversation_id = ?").run(message.agentRunId, message.id, record.id);
         if (message.contextCalibration) db.prepare("UPDATE messages SET context_calibration = ? WHERE id = ? AND conversation_id = ?").run(JSON.stringify(message.contextCalibration), message.id, record.id);
+        if (message.providerFailures?.length) db.prepare("UPDATE messages SET provider_failures = ? WHERE id = ? AND conversation_id = ?").run(JSON.stringify(message.providerFailures), message.id, record.id);
         if (message.modelName || message.routedModel) db.prepare("UPDATE messages SET model_name = COALESCE(?, model_name), routed_model = COALESCE(?, routed_model) WHERE id = ? AND conversation_id = ?").run(message.modelName ?? null, message.routedModel ?? null, message.id, record.id);
         insertBranchMessage.run(branch.id, message.id, messagePosition);
         for (const [attachmentPosition, attachment] of (message.attachments || []).entries()) {
@@ -352,6 +354,7 @@ type MessageRow = {
   model_name: string | null;
   agent_kind: string | null;
   routed_model: string | null;
+  provider_failures: string | null;
   context_tokens: number | null;
   tool_definition_tokens: number | null;
   context_prefix: string | null;
@@ -380,7 +383,7 @@ async function readConversationRecord(id: string, userId: string, includeDeleted
   const branchRows = db.prepare("SELECT id, name, parent_branch_id, forked_from_message_id, created_at, updated_at FROM branches WHERE conversation_id = ? ORDER BY position").all(id) as BranchRow[];
   const messageRows = db.prepare(`
     SELECT bm.branch_id, m.id, m.revision_group_id, m.role, m.content, m.reasoning, m.reasoning_duration_seconds,
-           m.input_tokens, m.output_tokens, m.reasoning_tokens, m.total_tokens, m.completion_duration_seconds, m.time_to_first_token_seconds, m.prompt_processing_seconds, m.total_duration_seconds, m.model_name, m.routed_model, m.agent_kind, m.context_prefix, m.agent_run_id, m.context_calibration, m.context_tokens, m.tool_definition_tokens, m.tool_events, m.steps, m.created_at
+           m.input_tokens, m.output_tokens, m.reasoning_tokens, m.total_tokens, m.completion_duration_seconds, m.time_to_first_token_seconds, m.prompt_processing_seconds, m.total_duration_seconds, m.model_name, m.routed_model, m.provider_failures, m.agent_kind, m.context_prefix, m.agent_run_id, m.context_calibration, m.context_tokens, m.tool_definition_tokens, m.tool_events, m.steps, m.created_at
     FROM branch_messages bm
     JOIN messages m ON m.id = bm.message_id
     JOIN branches b ON b.id = bm.branch_id
@@ -432,6 +435,7 @@ async function readConversationRecord(id: string, userId: string, includeDeleted
       agentRunId: row.agent_run_id ?? undefined,
       contextCalibration: parseCalibration(row.context_calibration),
       routedModel: row.routed_model ?? undefined,
+      providerFailures: parseProviderFailures(row.provider_failures),
       toolEvents: row.tool_events ? JSON.parse(row.tool_events) : undefined,
       steps: row.steps ? JSON.parse(row.steps) : undefined,
       attachments: attachments.get(row.id),
@@ -561,6 +565,17 @@ export async function searchConversations(userId: string, query: string) {
     WHERE c.user_id = ? AND c.temporary = 0 AND c.deleted_at IS NULL AND c.id NOT IN (SELECT conversation_id FROM agent_conversations) ORDER BY c.updated_at DESC, b.position, bm.position`).all(userId) as Array<{id:string;title:string;activeBranchId:string;branchId:string;branchName:string;content:string}>;
   const seen = new Set<string>();
   return rows.filter(row => { const key = row.id + ":" + row.branchId; if (seen.has(key) || !(row.content.toLocaleLowerCase().includes(needle) || row.title.toLocaleLowerCase().includes(needle))) return false; seen.add(key); return true; }).slice(0, 100).map(row => { const at = row.content.toLocaleLowerCase().indexOf(needle); return {...row, content: row.content.slice(Math.max(0, at - 60), Math.max(0, at - 60) + 240), otherBranch: row.branchId !== row.activeBranchId}; });
+}
+
+function parseProviderFailures(value: string | null): ProviderFailure[] | undefined {
+  if (!value) return undefined;
+  try {
+    const parsed = JSON.parse(value);
+    if (!Array.isArray(parsed)) return undefined;
+    const items = parsed.flatMap((item): ProviderFailure[] => item && typeof item.provider === "string" && typeof item.error === "string"
+      ? [{ provider: item.provider, label: typeof item.label === "string" ? item.label : item.provider, ...(typeof item.model === "string" ? { model: item.model } : {}), error: item.error, auth: item.auth === true, ...(item.rateLimited === true ? { rateLimited: true } : {}) }] : []);
+    return items.length ? items : undefined;
+  } catch { return undefined; }
 }
 
 function parseCalibration(value: string | null) {

@@ -2973,3 +2973,28 @@ details[open]::details-content { height: auto; opacity: 1; }
   .storage-place-part, .storage-place-restart { flex-wrap: wrap; }
   .reservation-lines > div { grid-template-columns: 100px minmax(0,1fr) 64px; }
 }
+
+/* Accounts a model server tried for a reply and that failed (LMFuseFramework): shown above the reply. */
+.provider-failure-card { margin: 0 0 12px; padding: 11px 13px 9px; border: 1px solid rgb(var(--warning-rgb) / .3); background: var(--warning-wash); border-radius: var(--radius-xs); font-size: 13px; line-height: 1.5; max-width: 100%; box-sizing: border-box; overflow-wrap: anywhere; }
+.provider-failure-card.login { border-color: var(--danger-line); background: var(--danger-soft); }
+.provider-failure-head { display: flex; gap: 10px; align-items: flex-start; }
+.provider-failure-icon { flex: none; display: grid; place-items: center; width: 26px; height: 26px; border-radius: 50%; color: var(--warning); background: rgb(var(--warning-rgb) / .16); }
+.provider-failure-card.login .provider-failure-icon { color: var(--danger-text); background: var(--danger-wash); }
+.provider-failure-text { min-width: 0; display: grid; gap: 4px; padding-top: 3px; }
+.provider-failure-text strong { font-size: 13px; font-weight: 600; }
+.provider-failure-text p { margin: 0; color: var(--muted); }
+.provider-failure-command { display: block; white-space: pre-wrap; font-size: 12px; padding: 5px 8px; border-radius: 8px; background: rgb(0 0 0 / .18); width: fit-content; max-width: 100%; box-sizing: border-box; }
+.provider-failure-list { list-style: none; margin: 8px 0 0 36px; padding: 0; display: grid; gap: 3px; }
+.provider-failure-list li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; min-width: 0; }
+.provider-failure-list li strong { font-weight: 600; }
+.provider-failure-list li > span:last-child { color: var(--muted); min-width: 0; }
+.provider-failure-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--warning); transform: translateY(-1px); }
+.provider-failure-dot.auth { background: var(--danger); }
+.provider-failure-toggle { margin: 6px 0 0 30px; display: inline-flex; align-items: center; gap: 4px; background: transparent; border: 0; color: var(--muted); font-size: 12px; padding: 3px 6px; border-radius: 8px; cursor: pointer; }
+.provider-failure-toggle:hover { color: var(--text); background: rgb(var(--warning-rgb) / .1); }
+.provider-failure-toggle svg { transition: transform .18s var(--ease-soft, ease); }
+.provider-failure-toggle svg.open { transform: rotate(180deg); }
+.provider-failure-details { margin: 4px 0 2px 36px; display: grid; gap: 8px; }
+.provider-failure-details strong { font-size: 12px; font-weight: 600; }
+.provider-failure-details pre { margin: 2px 0 0; white-space: pre-wrap; word-break: break-word; font-size: 11.5px; color: var(--muted); max-height: 180px; overflow: auto; }
+@media (max-width: 640px) { .provider-failure-list, .provider-failure-details { margin-left: 0; } .provider-failure-toggle { margin-left: -6px; } }

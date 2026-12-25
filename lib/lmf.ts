@@ -1,5 +1,5 @@
 import { db } from "./database.ts";
-import type { ConnectionConfig, ModelConfig } from "./types.ts";
+import type { ConnectionConfig, ModelConfig, ProviderFailure } from "./types.ts";
 
 /** Request and response header that names the LMFuseFramework session a chat continues; "new" opens one. */
 export const LMF_SESSION_HEADER = "X-LMF-Session";
@@ -191,3 +191,42 @@ export function agyQuotaTargets(payload: unknown): LmfAgyQuota[] {
     return [{ key: quotaTargetKey(entry), windows: quotaWindows(value.windows), group: text(value.group), error: text(value.error) }];
   });
 }
+
+/**
+ * An account LMFuseFramework tried for a reply and that failed (LMF 0.3.15+): `lmf.failures` on a response or a
+ * stream chunk, `error.failures` on an error. `auth` means the account's CLI lost its login and has to sign in
+ * again. A routing model passes over failed accounts, so a reply can carry failures and still have an answer.
+ */
+export type LmfFailure = ProviderFailure;
+
+const MAX_FAILURES = 12;
+const MAX_FAILURE_TEXT = 600;
+
+/** Failures in display shape; `names` gives routed accounts their configured display names. */
+export function lmfFailuresFrom(value: unknown, names?: Pick<ModelConfig, "routeDisplayNames">): LmfFailure[] {
+  return (Array.isArray(value) ? value : []).slice(0, MAX_FAILURES).flatMap(raw => {
+    const item = record(raw); const provider = text(item?.provider);
+    if (!item || !provider) return [];
+    // A failed CLI may report a placeholder model ("<synthetic>"): only a real model name is kept.
+    const model = text(item.model) && !/^<.*>$/.test(String(item.model).trim()) ? text(item.model) : undefined;
+    const error = (text(item.error) || "failed").slice(0, MAX_FAILURE_TEXT);
+    return [{ provider, label: names ? lmfRouteLabel(names, { provider, model }) : [provider, model].filter(Boolean).join(" · "), ...(model ? { model } : {}), error, auth: item.auth === true, ...(item.rate_limited === true ? { rateLimited: true } : {}) }];
+  });
+}
+
+/** The failures a response or stream chunk carries in `lmf.failures`, or undefined when it carries none. */
+export function lmfPayloadFailures(payload: unknown, names?: Pick<ModelConfig, "routeDisplayNames">): LmfFailure[] | undefined {
+  const lmf = record(record(payload)?.lmf);
+  if (!lmf || !Array.isArray(lmf.failures)) return undefined;
+  return lmfFailuresFrom(lmf.failures, names);
+}
+
+/** The failures in an error body (`{"error": {"failures": [...]}}`, as JSON text or parsed); empty when there are none. */
+export function lmfErrorFailures(body: unknown, names?: Pick<ModelConfig, "routeDisplayNames">): LmfFailure[] {
+  let value = body;
+  if (typeof body === "string") { try { value = JSON.parse(body); } catch { return []; } }
+  return lmfFailuresFrom(record(record(value)?.error)?.failures, names);
+}
+
+/** Whether the failures name an account that has to sign in again. */
+export const lmfNeedsLogin = (failures: readonly LmfFailure[] | undefined) => Boolean(failures?.some(item => item.auth));

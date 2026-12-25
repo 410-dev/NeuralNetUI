@@ -397,6 +397,9 @@ export type MessageStep =
   | { kind: "tools"; ids: string[] }
   | { kind: "compaction"; seconds?: number; summary?: string; reasoning?: string; retainedToolIds?: string[]; method?: "drop" | "roll"; savedTokens?: number; /** Epoch ms (server clock) when the stage started, for the live timer. */ startedAt?: number };
 
+/** An account a model server tried for a reply and that failed (LMFuseFramework); `auth`: it has to sign in again. */
+export type ProviderFailure = { provider: string; label: string; model?: string; error: string; auth: boolean; rateLimited?: boolean };
+
 export interface StoredMessage {
   id: string;
   revisionGroupId?: string;
@@ -421,6 +424,9 @@ export interface StoredMessage {
   modelName?: string;
   /** For an LMFuseFramework routing model: the routed provider and model that actually answered. */
   routedModel?: string;
+  /** Accounts the model server tried for this reply and that failed, in order (an LMFuseFramework routing model
+   * passes over them; a named account fails alone). Shown above the reply, with a sign-in notice for lost logins. */
+  providerFailures?: ProviderFailure[];
   /** Agent chat only: "notice" is something the agent told the person on its own; "context" is a result only the model reads. */
   agentKind?: "notice" | "context";
   /** Agent chat only: a line the system puts in front of the content for the model (the time it was sent or a subagent
