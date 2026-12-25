@@ -8,6 +8,7 @@ import { choicePrefix, readChoice, readThreadNotice, suggestionOf } from "@/lib/
 import type { StoredMessage, ToolEvent } from "@/lib/types";
 import type { AgentScheduleView } from "./agent-panel";
 import { Collapse, motionClass, useSlidingThumb, type Motion } from "./motion";
+import { ProviderFailureCard } from "./provider-failure-card";
 
 /** A run on the task board, as GET /api/agent lists it. */
 export type AgentTaskView = {
@@ -391,6 +392,7 @@ function AssistantTurn({ ko, message, answer, open, busy, onChoose, onDecide, ru
     {used.length > 0 && <div className="task-tools"><button type="button" onClick={() => setToolsOpen(value => !value)} aria-expanded={toolsOpen}><Wrench size={13} />{ko ? `도구 ${used.length}개 사용` : `${used.length} tool calls`}<ChevronDown size={13} className={toolsOpen ? "open" : ""} /></button>
       <Collapse open={toolsOpen}><ul>{used.map(event => <li key={event.id}><code>{event.name}</code><em>{event.status}</em>{event.status === "calling" && <button type="button" onClick={() => void cancelTool(event.id)}><X size={11} />{ko ? "취소" : "Cancel"}</button>}</li>)}</ul></Collapse></div>}
     {waiting.map(event => <div key={event.id} className="task-approval"><span><code>{event.name}</code>{ko ? " 도구를 써도 될까요?" : " — may the task use this tool?"}</span><button type="button" className="secondary-button" onClick={() => onDecide(event.id, "reject")}>{ko ? "거절" : "Reject"}</button><button type="button" className="save-button" onClick={() => onDecide(event.id, "approve")}>{ko ? "승인" : "Approve"}</button></div>)}
+    <ProviderFailureCard failures={message.providerFailures} locale={ko ? "ko" : "en"} answered={Boolean(message.content || message.toolEvents?.length)} />
     {message.content && <div className="task-bubble"><div className="task-bubble-text markdown-body"><ReactMarkdown remarkPlugins={[remarkGfm]}>{message.content}</ReactMarkdown></div></div>}
     {questions.map(event => {
       const args = event.arguments as { question?: string; options?: string[] } | undefined;
