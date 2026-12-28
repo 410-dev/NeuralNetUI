@@ -117,10 +117,22 @@ export type AgentJobOptions = {
   toolTimeoutMs?: number;
   /** Called once when the reply ends, however it ends. `looped` means it was stopped for repeating itself and discarded. */
   onSettled?: (result: { status: JobStatus; content: string; error?: string; looped?: boolean; loop?: RepetitionFinding; usage?: { input: number; output: number }; modelName?: string }) => void;
+  /** Set when a scheduled task started this subagent run. */
+  scheduledRun?: { scheduleId: string; runId: string };
+};
+
+/** Set by the scheduler when a scheduled task wakes a normal chat. Nobody started the turn, so it does not take the account's one-reply slot. */
+export type ScheduledJobOptions = {
+  scheduleId: string;
+  runId: string;
+  /** Put on the reply, so the chat shows which task it answers. */
+  mark?: StoredMessage["scheduledTask"];
+  onSettled?: (result: { status: JobStatus; content: string; error?: string; messageId: string }) => void;
 };
 
 type ChatJob = {
   agent?: AgentJobOptions;
+  scheduled?: ScheduledJobOptions;
   /** Set when an agent reply was stopped for repeating itself: it is dropped from the chat so it can be regenerated. */
   agentLoop?: RepetitionFinding;
   /** Tokens every request of this reply used, as the server reported them (input includes cache reads). */
@@ -196,6 +208,11 @@ export function cancelChatTool(job: ChatJob, toolCallId: string, reason = "cance
   if (!entry || entry.controller.signal.aborted) return false;
   entry.reason = reason; entry.controller.abort();
   return true;
+}
+
+/** A scheduled chat run keeps the chat's tools except those only a watching browser can answer. */
+function scheduledToolState(state: ToolState): ToolState {
+  return { version: 2, providers: { ...state.providers, ...Object.fromEntries([...BROWSER_ONLY_PROVIDERS].map(id => [id, { ...state.providers[id], enabled: false }])) } };
 }
 
 function agentToolState(state: ToolState, autonomous: boolean, mode: "main" | "sub" = "main"): ToolState {
@@ -768,9 +785,13 @@ async function run(job: ChatJob) {
       disabledTools: planDisabledToolIds(job.userId),
       managedTools: managedToolsInstalled(job.userId),
       ...(job.agent ? { gate: job.agent.gate, agent: { userId: job.userId, mode: job.agent.mode, runId: job.agent.runId, autonomous: job.agent.autonomous } } : {}),
+      ...(job.scheduled ? { scheduledRun: { scheduleId: job.scheduled.scheduleId, runId: job.scheduled.runId } } : job.agent?.scheduledRun ? { scheduledRun: job.agent.scheduledRun } : {}),
     };
-    // Every provider the request switched on and the server allows, fixed for the whole reply.
-    const resolvedTools = await resolveTools(toolRequest, job.agent ? agentToolState(job.agent.toolState ?? requestToolState(job.input.tools), job.agent.autonomous, job.agent.mode) : requestToolState(job.input.tools), job.agent ? [...toolSources(), ...job.agent.sources] : toolSources());
+    // Every provider the request switched on and the server allows, fixed for the whole reply. A scheduled run has no
+    // browser to answer questions, report a location or run code in.
+    const requestedState = job.agent ? agentToolState(job.agent.toolState ?? requestToolState(job.input.tools), job.agent.autonomous, job.agent.mode) : job.scheduled ? scheduledToolState(requestToolState(job.input.tools)) : requestToolState(job.input.tools);
+    toolRequest.toolState = requestedState;
+    const resolvedTools = await resolveTools(toolRequest, requestedState, job.agent ? [...toolSources(), ...job.agent.sources] : toolSources());
     for (const dropped of resolvedTools.rejected) console.warn(`Tool ${dropped.name} from ${dropped.provider} was not offered: ${dropped.reason}.`);
     // Enabled skills teach the model how to use their functions: their instructions follow the system prompt.
     const skillPrompt = resolvedTools.instructions.join("\n\n");
@@ -1066,7 +1087,9 @@ async function run(job: ChatJob) {
     if (job.message.reasoning) job.message.reasoningDurationSeconds ||= Math.max(1, reasoningSeconds);
     await persist(job).catch(() => undefined); broadcast(job, true); finishSubscribers(job);
   } finally {
-    if (!job.agent) releasePlanAdmission(job.userId);
+    if (!job.agent && !job.scheduled) releasePlanAdmission(job.userId);
+    try { job.scheduled?.onSettled?.({ status: job.status, content: job.message.content, error: job.error, messageId: job.message.id }); }
+    catch (error) { console.error("Scheduled task settle handler failed", error); }
     try { job.agent?.onSettled?.({ status: job.status, content: job.message.content, error: job.error, looped: Boolean(job.agentLoop), loop: job.agentLoop, usage: job.usageTotals, modelName: job.message.routedModel || job.message.modelName }); }
     catch (error) { console.error("Agent settle handler failed", error); }
     releaseModel?.();
@@ -1083,7 +1106,7 @@ async function run(job: ChatJob) {
   }
 }
 
-export async function startChatJob(input: StartChatJobInput, userId: string, userRole: UserRole = "user", options: { agent?: AgentJobOptions } = {}) {
+export async function startChatJob(input: StartChatJobInput, userId: string, userRole: UserRole = "user", options: { agent?: AgentJobOptions; scheduled?: ScheduledJobOptions } = {}) {
   // The agent's own sessions start only through the agent runtime, which supplies their tools and rules.
   if (!options.agent && agentConversation(input.conversationId)) throw new Error("This chat belongs to the agent. Send messages from the agent screen.");
   let existing = jobs.get(input.conversationId);
@@ -1096,12 +1119,12 @@ export async function startChatJob(input: StartChatJobInput, userId: string, use
   assertRoomForChat(userId);
   const config=await readConfig();const {base}=runtimeModel(config,input,userId);
   // Agent sessions run beside the person's own chats, so they do not take the one-reply-at-a-time slot; limits still apply.
-  if (options.agent) assertPlanAccess(userId, base.id, base.sourceModel); else acquirePlanAdmission(userId,base.id,base.sourceModel);
+  if (options.agent || options.scheduled) assertPlanAccess(userId, base.id, base.sourceModel); else acquirePlanAdmission(userId,base.id,base.sourceModel);
   const job: ChatJob = {
-    agent: options.agent, userId, userRole, input, conversation: input.systemPromptOverrides ? { ...conversation, systemPromptOverrides: readSystemPromptOverrides(input.systemPromptOverrides) } : conversation, status: "running", waitPhase: "preparing-response", controller: new AbortController(), subscribers: new Set(), waiting: new Map(),
+    agent: options.agent, scheduled: options.scheduled, userId, userRole, input, conversation: input.systemPromptOverrides ? { ...conversation, systemPromptOverrides: readSystemPromptOverrides(input.systemPromptOverrides) } : conversation, status: "running", waitPhase: "preparing-response", controller: new AbortController(), subscribers: new Set(), waiting: new Map(),
     repetitionRules: agentRepetitionRules(normalizeRepetitionSettings(config.harnessSettings?.repetitionDetection), Boolean(options.agent)), repetitionCheck: { size: 0, at: 0 },
     startedAt: Date.now(), waitPhaseStartedAt: Date.now(),
-    message: { id: input.assistantMessageId, revisionGroupId: input.revisionGroupId, role: "assistant", content: "", reasoning: "", toolEvents: [], createdAt: new Date().toISOString() },
+    message: { id: input.assistantMessageId, revisionGroupId: input.revisionGroupId, role: "assistant", content: "", reasoning: "", toolEvents: [], createdAt: new Date().toISOString(), ...(options.scheduled?.mark ? { scheduledTask: options.scheduled.mark } : {}) },
   };
   if (existing) discardJob(existing);
   jobs.set(input.conversationId, job);

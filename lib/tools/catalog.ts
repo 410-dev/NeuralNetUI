@@ -14,7 +14,7 @@ export type ToolCategory = "internet" | "awareness" | "agent" | "interaction";
 /** Menu section: the fixed built-in categories, then the installed tiers. */
 /** "skill" holds providers that teach the model a way of working (instructions plus their own functions). */
 export type ToolSection = ToolCategory | "workspace" | "mcp" | "skill";
-export type ToolIcon = "search" | "link" | "braces" | "clock" | "map-pin" | "hard-drive" | "list-checks" | "code" | "cable" | "wrench" | "globe" | "video" | "monitor" | "layout";
+export type ToolIcon = "search" | "link" | "braces" | "clock" | "alarm" | "map-pin" | "hard-drive" | "list-checks" | "code" | "cable" | "wrench" | "globe" | "video" | "monitor" | "layout";
 export type Localized = Record<Locale, string>;
 
 export type ToolOptionField =
@@ -120,6 +120,17 @@ export const BUILTIN_TOOL_PROVIDERS: readonly ToolProviderManifest[] = [
       { key: "read", kind: "boolean", default: true, label: text("Read", "읽기"), description: text("Search files and load them into the model's context", "파일 검색과 모델 컨텍스트 불러오기") },
       { key: "write", kind: "boolean", default: false, label: text("Write", "쓰기"), description: text("Create text files and save files from URLs", "텍스트 파일 생성과 URL 파일 저장") },
       { key: "maxFiles", kind: "integer", default: 5, min: 1, max: 20, pairedWith: "write", label: text("files per chat", "개/대화") },
+    ],
+  },
+  {
+    id: "scheduled-tasks", origin: "builtin", section: "agent", order: 15, icon: "alarm", defaultEnabled: true,
+    label: text("Scheduled tasks", "예약 작업"), description: text("Let the model schedule prompts and wake-ups in this chat, once or on repeat", "모델이 이 채팅에 지시나 깨우기를 한 번 또는 반복해서 예약"),
+    functions: [
+      { name: "schedule_task", label: text("Schedule a task", "작업 예약"), description: text("One time, interval, clock times or cron, with conditions", "한 번·간격·시각·cron, 조건 포함") },
+      { name: "list_scheduled_tasks", label: text("List tasks", "작업 목록"), description: text("Timing, next runs and state", "실행 시각, 다음 실행, 상태") },
+      { name: "update_scheduled_task", label: text("Change a task", "작업 변경"), description: text("Change, pause or resume", "변경·일시 중지·재개") },
+      { name: "cancel_scheduled_task", label: text("Cancel a task", "작업 취소"), description: text("Deletes a scheduled task", "예약 작업 삭제") },
+      { name: "scheduled_task_control", label: text("Run control", "실행 제어"), description: text("Skip, finish or leave a note during a run", "실행 중 건너뛰기·종료·메모") },
     ],
   },
   {

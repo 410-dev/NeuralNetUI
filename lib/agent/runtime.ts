@@ -10,6 +10,7 @@ import { planAgentAccess } from "../plans";
 import { requestApproval } from "../tools/approval";
 import { describeMcpApproval } from "../mcp-approval";
 import type { ToolGate } from "../tools/types";
+import type { ToolState } from "../tools/state";
 import type { Conversation, ModelConfig, StoredMessage, UserRole } from "../types";
 import { AGENT_PROVIDER_ID, decideAgentCall, isReadOnlyCall } from "./policy";
 import { agentToolSource } from "./tools";
@@ -18,12 +19,15 @@ import { isViewingAgent } from "./presence";
 import {
   advanceAgentSchedule, agentRunLoad, AGENT_RUN_LIMITS, createAgentProfile, createAgentRun, dueAgentSchedules, failInterruptedAgentRuns, getAgentRun, listAgentItems,
   listAgentProfiles, queuedAgentRuns, readAgentProfile, registerAgentConversation, runningAgentRunCount, saveAgentSettings, setAgentHeartbeat,
-  updateAgentRun, addAgentRunStep, DEFAULT_AGENT_SETTINGS, type AgentRunQuestion, getAgentSchedule, keptSeriesConversation, scheduleConversationsWithSessions, type AgentProfile, type AgentRun, type AgentSettings,
+  updateAgentRun, addAgentRunStep, DEFAULT_AGENT_SETTINGS, type AgentRunQuestion, getAgentSchedule, endAgentSchedule, recordScheduleOutcome, type AgentSchedule, keptSeriesConversation, scheduleConversationsWithSessions, type AgentProfile, type AgentRun, type AgentSettings,
 } from "./store";
 import { keepsSeriesSession, reusesSeriesSession } from "./series";
 import { scheduleToolState } from "./overrides";
 import { BUILTIN_TOOL_PROVIDERS } from "../tools/catalog";
 import { agentModelAllowed } from "./models";
+import { runChatSchedule, watchScheduledRuns } from "../schedules/runtime";
+import { scheduleConditionLines, takeScheduleControl } from "../schedules/control";
+import { SCHEDULED_TASKS_PROVIDER_ID } from "../schedules/tool";
 
 type Pending = { messages: StoredMessage[]; trigger: boolean; autonomous: boolean };
 type RuntimeState = { pending: Map<string, Pending>; locks: Map<string, Promise<unknown>>; changed: Map<string, number>; timer?: ReturnType<typeof setInterval>; started: boolean; ticking?: Promise<void> };
@@ -386,10 +390,12 @@ async function startRunJob(run: AgentRun, profile: AgentProfile, conversationId:
   const schedule = run.kind === "schedule" && run.scheduleId ? getAgentSchedule(userId, run.scheduleId) : undefined;
   const preferredModel = schedule?.modelId || settings.subagentModelId || settings.modelId;
   const { model, aliasBaseModelId } = await agentModel(userId, preferredModel, schedule?.modelId || settings.subagentModelId ? undefined : settings.aliasBaseModelId);
-  const toolState = scheduleToolState(settings.toolState, schedule?.tools, BUILTIN_TOOL_PROVIDERS.map(item => item.id));
+  const baseToolState = scheduleToolState(settings.toolState, schedule?.tools, BUILTIN_TOOL_PROVIDERS.map(item => item.id));
+  // A scheduled run can always skip, finish or leave a note for the next run, whatever the tool switches say.
+  const toolState: ToolState | undefined = schedule ? { version: 2, providers: { ...(baseToolState?.providers ?? {}), [SCHEDULED_TASKS_PROVIDER_ID]: { enabled: true } } } : baseToolState;
   const reasoningPresetId = schedule?.reasoningPresetId && model.reasoningPresets?.some(preset => preset.id === schedule.reasoningPresetId) ? schedule.reasoningPresetId : undefined;
   const options: AgentJobOptions = {
-    mode: "sub", runId: run.id, autonomous: true, systemPrompt: subPrompt(settings, run), compactPercent: settings.compactPercent, toolState, sources: [toolSource], toolTimeoutMs: toolTimeout(settings),
+    mode: "sub", runId: run.id, autonomous: true, ...(schedule ? { scheduledRun: { scheduleId: schedule.id, runId: run.id } } : {}), systemPrompt: subPrompt(settings, run), compactPercent: settings.compactPercent, toolState, sources: [toolSource], toolTimeoutMs: toolTimeout(settings),
     gate: gateFor(userId, settings, true, tool => {
       updateAgentRun(run.id, { status: "waiting" }); markAgentChanged(userId);
       void postToMain(userId, { content: `**${run.title}** · ${ko(settings) ? "승인 필요" : "needs approval"}\n\n${ko(settings) ? `도구 사용 승인을 기다립니다: ${tool}. 작업 스레드에서 승인하거나 거절해 주세요.` : `Waiting for approval to use ${tool}. Approve or reject it in the task's thread.`}`, kind: "notice", runId: run.id, urgent: true });
@@ -416,6 +422,15 @@ async function finishRun(run: AgentRun, result: { status: string; content: strin
   if (reported && result.status !== "stopped") result = { ...result, status: "error", error: `${ko(readAgentProfile(run.userId)?.settings ?? DEFAULT_AGENT_SETTINGS) ? "서브에이전트가 작업 실패를 보고했습니다" : "The subagent reported the task as failed"}: ${reported}` };
   // A run that asked the person something pauses for their answer instead of ending.
   const asking = Boolean(question && result.status === "completed" && !reported);
+  // A scheduled run may have skipped itself (its condition did not hold), ended its task or left a note for the next run.
+  const control = run.kind === "schedule" ? takeScheduleControl(run.id) : {};
+  if (run.kind === "schedule" && run.scheduleId) {
+    const task = getAgentSchedule(run.userId, run.scheduleId);
+    if (task) {
+      recordScheduleOutcome(task.id, { status: result.status === "completed" ? (control.skip ? "skipped" : "completed") : result.status === "stopped" ? "stopped" : "failed", error: result.status === "completed" ? null : result.error ?? null, ...(control.note !== undefined ? { memo: control.note } : {}) });
+      if (control.finish && task.enabled) endAgentSchedule(run.userId, task.id, "condition");
+    }
+  }
   const status = asking ? "needs_input" : result.status === "completed" ? "completed" : result.status === "stopped" ? "cancelled" : "failed";
   // Earlier rounds' usage adds up when the person's replies resumed the run.
   const before = getAgentRun(run.userId, run.id);
@@ -538,15 +553,47 @@ async function tick() {
     }
   }
   for (const due of dueAgentSchedules(new Date(at))) {
+    // Chat tasks write into a normal chat; the scheduled-task runtime runs them.
+    if (due.target === "chat") { await runChatSchedule(due).catch(error => console.error("Scheduled chat run failed to start", error)); continue; }
     const profile = readAgentProfile(due.userId);
     advanceAgentSchedule(due.id, at);
-    if (!profile || !planAgentAccess(due.userId).enabled || !profile.settings.enabled) continue;
-    if (agentRunLoad(due.userId).recent >= AGENT_RUN_LIMITS.perHour) continue;
-    createAgentRun(due.userId, { kind: "schedule", title: due.title, instructions: due.instructions, scheduleId: due.id });
+    if (!profile || !planAgentAccess(due.userId).enabled || !profile.settings.enabled) {
+      recordScheduleOutcome(due.id, { status: "failed", error: profile && !profile.settings.enabled ? (ko(profile.settings) ? "에이전트의 자동 실행이 꺼져 있어 건너뛰었습니다." : "Skipped: the agent's automatic runs are off.") : "The agent is not available." });
+      continue;
+    }
+    if (agentRunLoad(due.userId).recent >= AGENT_RUN_LIMITS.perHour) { recordScheduleOutcome(due.id, { status: "failed", error: `More than ${AGENT_RUN_LIMITS.perHour} runs this hour.` }); continue; }
+    createAgentRun(due.userId, { kind: "schedule", title: due.title, instructions: scheduleInstructions(due), scheduleId: due.id });
+    recordScheduleOutcome(due.id, { status: "running", error: null });
     markAgentChanged(due.userId);
   }
+  watchScheduledRuns();
   await pumpRuns();
   for (const userId of state.pending.keys()) await flushMain(userId);
+}
+
+/** A scheduled subagent's instructions, with the task's conditions and the note its previous run left. */
+function scheduleInstructions(task: AgentSchedule) {
+  const lines = scheduleConditionLines(task);
+  return task.runCondition || task.stopCondition || task.memo ? `${task.instructions}\n\n---\n${lines}` : task.instructions;
+}
+
+/**
+ * "Run now" from the scheduled task screen: a chat task writes into its chat at once, an agent task queues a subagent.
+ * Neither moves the task's timing or counts as one of its runs.
+ */
+export async function runScheduleNow(userId: string, scheduleId: string) {
+  const task = getAgentSchedule(userId, scheduleId);
+  if (!task) throw Object.assign(new Error("Schedule not found."), { status: 404 });
+  if (task.target === "chat") {
+    const result = await runChatSchedule({ ...task, userId }, { manual: true });
+    if (!result.started) throw Object.assign(new Error(result.reason === "busy" ? "The chat is busy. Try again when its reply ends." : task.lastError || "The run could not start."), { status: 409 });
+    return result;
+  }
+  const load = agentRunLoad(userId);
+  if (load.open >= AGENT_RUN_LIMITS.open || load.recent >= AGENT_RUN_LIMITS.perHour) throw Object.assign(new Error("Too many agent runs right now."), { status: 429 });
+  const run = createAgentRun(userId, { kind: "schedule", title: task.title, instructions: scheduleInstructions(task), scheduleId: task.id });
+  markAgentChanged(userId); void pumpRuns();
+  return { started: true, runId: run.id };
 }
 
 /** Starts the agent clock once per server process; runs interrupted by a restart are marked failed. */

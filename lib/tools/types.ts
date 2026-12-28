@@ -59,6 +59,10 @@ export interface ToolRequestContext {
   gate?: ToolGate;
   /** Set for the personal agent: which agent session this request belongs to. */
   agent?: { userId: string; mode: "main" | "sub"; runId?: string; autonomous: boolean };
+  /** Set when a scheduled task started this reply: which task, and which of its runs. */
+  scheduledRun?: { scheduleId: string; runId: string };
+  /** The tool switches this request runs with (a scheduled task made here keeps them for its runs). */
+  toolState?: ToolState;
 }
 
 /** The request context plus this provider's own switch values. */

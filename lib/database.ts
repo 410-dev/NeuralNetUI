@@ -945,6 +945,53 @@ function openDatabase() {
     if (!(connection.prepare("PRAGMA table_info(messages)").all() as Array<{ name: string }>).some(column => column.name === "provider_failures")) connection.exec("ALTER TABLE messages ADD COLUMN provider_failures TEXT");
     connection.prepare("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)").run(47, new Date().toISOString());
   })();
+  // Scheduled tasks: agent schedules grow into tasks that can also wake a normal chat, repeat on a calendar or cron
+  // rule, run only while a condition holds and end by themselves. Only new columns and a new table.
+  const scheduledTasksVersion = connection.prepare("SELECT COALESCE(MAX(version), 0) AS version FROM schema_migrations").get() as { version: number };
+  if (scheduledTasksVersion.version < 48) connection.transaction(() => {
+    const columns = (connection.prepare("PRAGMA table_info(agent_schedules)").all() as Array<{ name: string }>).map(column => column.name);
+    const add = (name: string, definition: string) => { if (!columns.includes(name)) connection.exec(`ALTER TABLE agent_schedules ADD COLUMN ${name} ${definition}`); };
+    add("target", "TEXT NOT NULL DEFAULT 'agent'");
+    add("conversation_id", "TEXT");
+    add("source_conversation_id", "TEXT");
+    add("mode", "TEXT NOT NULL DEFAULT 'prompt'");
+    add("rule", "TEXT");
+    add("time_zone", "TEXT");
+    add("run_condition", "TEXT");
+    add("stop_condition", "TEXT");
+    add("ends_at", "TEXT");
+    add("max_runs", "INTEGER");
+    add("run_count", "INTEGER NOT NULL DEFAULT 0");
+    add("notify", "INTEGER NOT NULL DEFAULT 1");
+    add("tool_state", "TEXT");
+    add("memo", "TEXT");
+    add("last_status", "TEXT");
+    add("last_error", "TEXT");
+    add("end_reason", "TEXT");
+    add("defer_count", "INTEGER NOT NULL DEFAULT 0");
+    connection.exec(`
+      CREATE TABLE IF NOT EXISTS schedule_runs (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        id TEXT NOT NULL UNIQUE,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        schedule_id TEXT NOT NULL,
+        conversation_id TEXT,
+        user_message_id TEXT,
+        assistant_message_id TEXT,
+        status TEXT NOT NULL,
+        note TEXT,
+        error TEXT,
+        started_at TEXT NOT NULL,
+        finished_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS schedule_runs_schedule_idx ON schedule_runs(schedule_id, started_at DESC);
+      CREATE INDEX IF NOT EXISTS schedule_runs_conversation_idx ON schedule_runs(conversation_id, seq);
+      CREATE INDEX IF NOT EXISTS schedule_runs_user_idx ON schedule_runs(user_id, started_at DESC);
+      CREATE INDEX IF NOT EXISTS agent_schedules_conversation_idx ON agent_schedules(conversation_id);`);
+    // The scheduled task a chat message came from, as JSON ({ id, title, runId, mode }).
+    if (!(connection.prepare("PRAGMA table_info(messages)").all() as Array<{ name: string }>).some(column => column.name === "scheduled_task")) connection.exec("ALTER TABLE messages ADD COLUMN scheduled_task TEXT");
+    connection.prepare("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)").run(48, new Date().toISOString());
+  })();
   return connection;
 }
 

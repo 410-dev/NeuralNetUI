@@ -16,7 +16,7 @@ export async function GET(request: Request) {
     const language = new URL(request.url).searchParams.get("language") === "en" ? "en" : "ko";
     const profile = readAgentProfile(user.id) ?? await ensureAgent(user.id, language);
     const job = getChatJob(profile.conversationId, user.id);
-    const schedules = listAgentSchedules(user.id);
+    const schedules = listAgentSchedules(user.id, { target: "agent" });
     return Response.json({
       access, revision: agentRevision(user.id), conversationId: profile.conversationId, settings: profile.settings,
       mainBusy: Boolean(job && (job.status === "running" || job.status === "waiting")),

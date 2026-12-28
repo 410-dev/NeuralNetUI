@@ -31,6 +31,7 @@ const messageSchema = z.object({
   agentKind: z.enum(["notice", "context"]).optional(),
   contextPrefix: z.string().max(20_000).optional(),
   agentRunId: z.string().max(200).optional(),
+  scheduledTask: z.object({ id: z.string().min(1).max(200), title: z.string().max(300), runId: z.string().max(200).optional(), mode: z.enum(["prompt", "wake"]).optional() }).optional(),
   contextCalibration: z.object({ real: z.number().nonnegative(), estimated: z.number().nonnegative(), counted: z.number().nonnegative() }).optional(),
   routedModel: z.string().max(200).optional(),
   providerFailures: z.array(z.object({ provider: z.string().max(200), label: z.string().max(300), model: z.string().max(200).optional(), error: z.string().max(2000), auth: z.boolean(), rateLimited: z.boolean().optional() })).max(12).optional(),
@@ -170,6 +171,7 @@ function storeConversation(record: Conversation, userId: string, guard?: () => b
         if (message.agentKind) db.prepare("UPDATE messages SET agent_kind = ? WHERE id = ? AND conversation_id = ?").run(message.agentKind, message.id, record.id);
         if (message.contextPrefix) db.prepare("UPDATE messages SET context_prefix = ? WHERE id = ? AND conversation_id = ?").run(message.contextPrefix, message.id, record.id);
         if (message.agentRunId) db.prepare("UPDATE messages SET agent_run_id = ? WHERE id = ? AND conversation_id = ?").run(message.agentRunId, message.id, record.id);
+        if (message.scheduledTask) db.prepare("UPDATE messages SET scheduled_task = ? WHERE id = ? AND conversation_id = ?").run(JSON.stringify(message.scheduledTask), message.id, record.id);
         if (message.contextCalibration) db.prepare("UPDATE messages SET context_calibration = ? WHERE id = ? AND conversation_id = ?").run(JSON.stringify(message.contextCalibration), message.id, record.id);
         if (message.providerFailures?.length) db.prepare("UPDATE messages SET provider_failures = ? WHERE id = ? AND conversation_id = ?").run(JSON.stringify(message.providerFailures), message.id, record.id);
         if (message.modelName || message.routedModel) db.prepare("UPDATE messages SET model_name = COALESCE(?, model_name), routed_model = COALESCE(?, routed_model) WHERE id = ? AND conversation_id = ?").run(message.modelName ?? null, message.routedModel ?? null, message.id, record.id);
@@ -359,6 +361,7 @@ type MessageRow = {
   tool_definition_tokens: number | null;
   context_prefix: string | null;
   agent_run_id: string | null;
+  scheduled_task: string | null;
   context_calibration: string | null;
   tool_events: string | null;
   steps: string | null;
@@ -383,7 +386,7 @@ async function readConversationRecord(id: string, userId: string, includeDeleted
   const branchRows = db.prepare("SELECT id, name, parent_branch_id, forked_from_message_id, created_at, updated_at FROM branches WHERE conversation_id = ? ORDER BY position").all(id) as BranchRow[];
   const messageRows = db.prepare(`
     SELECT bm.branch_id, m.id, m.revision_group_id, m.role, m.content, m.reasoning, m.reasoning_duration_seconds,
-           m.input_tokens, m.output_tokens, m.reasoning_tokens, m.total_tokens, m.completion_duration_seconds, m.time_to_first_token_seconds, m.prompt_processing_seconds, m.total_duration_seconds, m.model_name, m.routed_model, m.provider_failures, m.agent_kind, m.context_prefix, m.agent_run_id, m.context_calibration, m.context_tokens, m.tool_definition_tokens, m.tool_events, m.steps, m.created_at
+           m.input_tokens, m.output_tokens, m.reasoning_tokens, m.total_tokens, m.completion_duration_seconds, m.time_to_first_token_seconds, m.prompt_processing_seconds, m.total_duration_seconds, m.model_name, m.routed_model, m.provider_failures, m.agent_kind, m.context_prefix, m.agent_run_id, m.scheduled_task, m.context_calibration, m.context_tokens, m.tool_definition_tokens, m.tool_events, m.steps, m.created_at
     FROM branch_messages bm
     JOIN messages m ON m.id = bm.message_id
     JOIN branches b ON b.id = bm.branch_id
@@ -433,6 +436,7 @@ async function readConversationRecord(id: string, userId: string, includeDeleted
       agentKind: row.agent_kind === "notice" || row.agent_kind === "context" ? row.agent_kind : undefined,
       contextPrefix: row.context_prefix ?? undefined,
       agentRunId: row.agent_run_id ?? undefined,
+      scheduledTask: parseScheduledTask(row.scheduled_task),
       contextCalibration: parseCalibration(row.context_calibration),
       routedModel: row.routed_model ?? undefined,
       providerFailures: parseProviderFailures(row.provider_failures),
@@ -575,6 +579,15 @@ function parseProviderFailures(value: string | null): ProviderFailure[] | undefi
     const items = parsed.flatMap((item): ProviderFailure[] => item && typeof item.provider === "string" && typeof item.error === "string"
       ? [{ provider: item.provider, label: typeof item.label === "string" ? item.label : item.provider, ...(typeof item.model === "string" ? { model: item.model } : {}), error: item.error, auth: item.auth === true, ...(item.rateLimited === true ? { rateLimited: true } : {}) }] : []);
     return items.length ? items : undefined;
+  } catch { return undefined; }
+}
+
+function parseScheduledTask(value: string | null): StoredMessage["scheduledTask"] {
+  if (!value) return undefined;
+  try {
+    const parsed = JSON.parse(value) as Record<string, unknown>;
+    if (typeof parsed.id !== "string" || typeof parsed.title !== "string") return undefined;
+    return { id: parsed.id, title: parsed.title, ...(typeof parsed.runId === "string" ? { runId: parsed.runId } : {}), ...(parsed.mode === "wake" || parsed.mode === "prompt" ? { mode: parsed.mode } : {}) };
   } catch { return undefined; }
 }
 

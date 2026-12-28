@@ -14,6 +14,7 @@ import { StorageUsageMeter } from "./storage-usage-meter";
 import { AccountBackupSettings, DataManagementSettings } from "./backup-settings";
 import { PlanSettings, WeightInput } from "./plan-settings";
 import { AgentControlPanel, AgentSettingsDialog, ScheduleDialog, WorkboardDialog, type AgentState } from "./agent-panel";
+import { ScheduledMessageMark, ScheduledTaskOpener, ScheduledTasksManager } from "./scheduled-tasks";
 import { ATTENTION, AgentTasksView, AgentThreadProvider, SuggestionEventCard, TaskNotice, ThreadChip, taskPhase, threadIndex, type AgentTaskView } from "./agent-tasks";
 import { choicePrefix, readThreadNotice } from "@/lib/agent/choice";
 import { animateIn, animateOut, animateRemove, Collapse, usePresence, useSlidingThumb } from "./motion";
@@ -63,7 +64,7 @@ import { ScrollText, Globe, UserPlus,
   Search, Server, Settings2, SlidersHorizontal, Square, Trash2, UserRound, X, Globe2, Link2,
   Braces, Layers, LogOut, Users, ShieldCheck, Clock3, MapPin, ListChecks, MessageCircle, Wrench, LocateFixed, Power, Upload, HardDrive,
   Palette, PanelLeftClose, PanelLeftOpen, Pin, PinOff, Repeat2, Settings, Type, Zap, MessageSquareDashed, Save, Minimize2, Eye, EyeOff, Keyboard, DatabaseBackup, Gauge, Cable, Code2, Unlock,
-  RotateCcw, Video, LockKeyhole, ShieldAlert, Bot, BellRing, Monitor , LayoutTemplate, Sparkles, MessagesSquare } from "lucide-react";
+  RotateCcw, Video, LockKeyhole, ShieldAlert, Bot, BellRing, Monitor , LayoutTemplate, Sparkles, MessagesSquare, AlarmClock, CalendarClock } from "lucide-react";
 import { Children, cloneElement, Fragment, createContext, CSSProperties, FormEvent, isValidElement, KeyboardEvent, MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent, ReactNode, WheelEvent as ReactWheelEvent, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import ReactMarkdown from "react-markdown";
@@ -510,6 +511,9 @@ export default function Home() {
   const [contextSummaryEditing, setContextSummaryEditing] = useState(false);
   const [searching, setSearching] = useState(false);
   const [storageOpen, setStorageOpen] = useState(false);
+  // The scheduled task screen, opened at a task or at one chat's tasks; and what the open chat's scheduled work looks like.
+  const [schedulesOpen, setSchedulesOpen] = useState<{ focusId?: string; focusConversationId?: string } | null>(null);
+  const [schedulePulse, setSchedulePulse] = useState<{ activeTotal: number; chatTasks: number; conversationId?: string }>({ activeTotal: 0, chatTasks: 0 });
   // The Agent tab is a placeholder until the feature is designed: only the sidebar and model picker remain.
   const [agentOpen, setAgentOpen] = useState(false);
   const [agentState, setAgentState] = useState<AgentState | null>(null);
@@ -537,6 +541,42 @@ export default function Home() {
     return () => window.removeEventListener("resize", measure);
   }, []);
   agentOpenRef.current = agentOpen;
+  // Scheduled runs write into chats on the server. The open chat checks for them, so it shows a run as it happens and
+  // never saves over messages it has not seen.
+  const openScheduledTask = useCallback((id: string) => setSchedulesOpen({ focusId: id }), []);
+  useEffect(() => { if (new URLSearchParams(window.location.search).get("schedules") === "1") setSchedulesOpen({}); }, []);
+  const scheduleWatchRef = useRef<{ generating: boolean; conversation: Conversation | null; reloading: boolean }>({ generating: false, conversation: null, reloading: false });
+  scheduleWatchRef.current.generating = isGenerating; scheduleWatchRef.current.conversation = conversation;
+  useEffect(() => {
+    if (!config.account?.id) return;
+    const id = !agentOpen && conversation && !conversation.temporary ? conversation.id : "";
+    let stopped = false;
+    const check = async () => {
+      if (document.hidden || stopped) return;
+      const body = await fetch(`/api/schedules/pulse${id ? `?conversationId=${encodeURIComponent(id)}` : ""}`, { cache: "no-store" }).then(response => response.ok ? response.json() : undefined).catch(() => undefined) as { activeTotal?: number; chatTasks?: number; scheduledSeq?: number; busy?: boolean; scheduledBusy?: boolean } | undefined;
+      if (!body || stopped) return;
+      setSchedulePulse({ activeTotal: body.activeTotal || 0, chatTasks: body.chatTasks || 0, conversationId: id || undefined });
+      const watch = scheduleWatchRef.current;
+      if (!id || watch.generating || watch.reloading || watch.conversation?.id !== id) return;
+      if (!body.scheduledBusy && (body.scheduledSeq ?? 0) <= (watch.conversation.scheduledSeq ?? 0)) return;
+      watch.reloading = true;
+      try {
+        const response = await fetch(`/api/conversations/${encodeURIComponent(id)}`, { cache: "no-store" });
+        if (!response.ok || stopped || scheduleWatchRef.current.conversation?.id !== id || scheduleWatchRef.current.generating) return;
+        const next = normalizeConversationRevisions(await response.json() as Conversation);
+        const branch = next.branches.find(item => item.id === next.activeBranchId) || next.branches[0];
+        setConversation(next); setMessages(branch?.messages || []);
+        if (body.scheduledBusy || body.busy) void watchChatJob(next, branch?.id || next.activeBranchId, true);
+        void refreshHistories().catch(() => undefined);
+      } finally { scheduleWatchRef.current.reloading = false; }
+    };
+    void check();
+    const timer = window.setInterval(() => void check(), id ? 10_000 : 60_000);
+    const focus = () => void check();
+    window.addEventListener("focus", focus);
+    return () => { stopped = true; window.clearInterval(timer); window.removeEventListener("focus", focus); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [config.account?.id, conversation?.id, conversation?.temporary, agentOpen]);
   // While the agent is open: follow its state, and tell the server this device is looking so it does not push here.
   useEffect(() => {
     if (!agentOpen) return;
@@ -687,12 +727,18 @@ export default function Home() {
       else if (new URLSearchParams(window.location.search).get("agent") === "1") openAgent(true);
       else newChat(true);
     };
+    // A tapped scheduled-task notification names the chat it wrote into (or the task screen).
+    const openNotificationUrl = (url: string) => {
+      const chat = /\/chat\/([A-Za-z0-9_-]+)/.exec(url)?.[1];
+      if (chat) void loadConversation(chat);
+      else if (/[?&]schedules=1\b/.test(url)) setSchedulesOpen({});
+    };
     // A tapped agent notification asks an open window to show the agent.
-    const fromWorker = (event: MessageEvent) => { if (event.data?.type === "open-agent") openAgent(); };
+    const fromWorker = (event: MessageEvent) => { if (event.data?.type === "open-agent") openAgent(); else if (event.data?.type === "open-url") openNotificationUrl(String(event.data.url || "")); };
     // So does a notification tapped while the mobile app already shows this page.
     const fromApp = (event: Event) => {
       const url = String((event as CustomEvent<{ url?: string }>).detail?.url || "");
-      if (/[?&]agent=1\b/.test(url)) openAgent();
+      if (/[?&]agent=1\b/.test(url)) openAgent(); else openNotificationUrl(url);
     };
     window.addEventListener("popstate", navigateHistory);
     window.addEventListener("nnui-native-open", fromApp);
@@ -1176,6 +1222,8 @@ export default function Home() {
       const saved = await saveConversationRequest(next, create);
       temporaryIdRef.current = saved.temporary ? saved.id : "";
       setConversation(saved);
+      // The server put back scheduled messages this tab had not seen yet: show them too.
+      if (saved.scheduledMerged) setMessages(saved.branches.find(branch => branch.id === saved.activeBranchId)?.messages || []);
       if (create) navigateToChat(saved.id, true);
       await refreshHistories().catch(() => undefined);
       return true;
@@ -2035,6 +2083,7 @@ export default function Home() {
           <button className="pill-button" title={c.search} aria-label={c.search} onClick={() => setSearching(true)}><Search size={18} /> <span>{c.search}</span></button>
           <button className="pill-button" title={c.storageManager} aria-label={c.storageManager} onClick={() => { setStorageOpen(true); setMobileOpen(false); }}><HardDrive size={18} /> <span>{c.storageManager}</span></button>
           <button className={`pill-button ${agentOpen ? "active" : ""}`} title={c.agent} aria-label={c.agent} aria-pressed={agentOpen} onClick={() => { openAgent(); setMobileOpen(false); }}><Bot size={18} /> <span>{c.agent}</span></button>
+          <button className={`pill-button schedules-nav ${schedulesOpen ? "active" : ""}`} title={locale === "ko" ? "예약 작업" : "Scheduled tasks"} aria-label={locale === "ko" ? "예약 작업" : "Scheduled tasks"} onClick={() => { setSchedulesOpen({}); setMobileOpen(false); }}><AlarmClock size={18} /> <span>{locale === "ko" ? "예약 작업" : "Scheduled tasks"}</span>{schedulePulse.activeTotal > 0 && <em className="nav-count">{schedulePulse.activeTotal}</em>}</button>
           <div className="history-heading"><p className="section-label">{c.histories}</p><div>{config.userPolicies?.allowChatExport !== false && (conversation || histories.length > 0) && <button onClick={() => setExportOpen(true)} title={conversation ? c.exportChat : c.exportAllChats} aria-label={conversation ? c.exportChat : c.exportAllChats}><Download size={15} /></button>}{histories.length > 0 && <button onClick={() => void deleteAllHistories()} title={c.deleteAllChats} aria-label={c.deleteAllChats}><Trash2 size={15} /></button>}</div></div>
           <div className="history-list">
             {visibleHistory.map((item, index) => <HistoryRow key={item.id} item={item} active={item.id === conversation?.id} afterPinned={!item.pinnedAt && index > 0 && Boolean(visibleHistory[index - 1].pinnedAt)} revealed={revealedHistoryId === item.id} onReveal={(value) => setRevealedHistoryId(value ? item.id : "")} c={c} locale={locale} onOpen={() => loadConversation(item.id)} onPin={() => void toggleHistoryPin(item)} onRename={() => setRenameTarget(item)} onDelete={() => void deleteHistory(item.id)} />)}
@@ -2059,8 +2108,8 @@ export default function Home() {
           <button type="button" role="tab" aria-selected={agentView === "chat"} className={agentView === "chat" ? "active" : ""} onClick={() => switchAgentView("chat")}><MessageCircle size={15} /><span>{locale === "ko" ? "채팅" : "Chat"}</span></button>
           <button type="button" role="tab" aria-selected={agentView === "tasks"} className={agentView === "tasks" ? "active" : ""} onClick={() => switchAgentView("tasks")}><ListChecks size={15} /><span>{locale === "ko" ? "작업" : "Tasks"}</span>{agentAttention > 0 && <em aria-label={locale === "ko" ? `확인 필요 ${agentAttention}개` : `${agentAttention} need you`}>{agentAttention}</em>}</button>
         </div>}
-        {agentOpen && agentState && agentView === "tasks" && <div className="conversation-stage agent-tasks-stage"><AgentTasksView ko={locale === "ko"} wide={agentTasksWide} tasks={agentState.tasks || []} schedules={[...(agentState.reminders || []), ...(agentState.recurring || [])]} selectedId={agentTaskId} onSelect={setAgentTaskId} onOpenChat={showTaskInChat} onOpenSchedule={id => setAgentDialog({ kind: "schedule", runId: id })} onChanged={() => { agentRevisionRef.current = undefined; agentSyncRef.current(); }} /></div>}
-        {agentOpen && agentState && <AgentControlPanel docked={agentDocked && agentView === "chat"} ko={locale === "ko"} state={agentState} cache={lmfCache && lmfCache.conversationId === conversation?.id ? lmfCache : undefined} onChanged={() => { agentRevisionRef.current = undefined; agentSyncRef.current(); }} onOpen={(target, runId) => { if (target === "context") { switchAgentView("chat"); setContextViewOpen(true); void refreshContextState(); } else if (target === "runs") { setAgentTaskId(runId); switchAgentView("tasks"); } else setAgentDialog({ kind: target, runId }); }} />}
+        {agentOpen && agentState && agentView === "tasks" && <div className="conversation-stage agent-tasks-stage"><AgentTasksView ko={locale === "ko"} wide={agentTasksWide} tasks={agentState.tasks || []} schedules={[...(agentState.reminders || []), ...(agentState.recurring || [])]} selectedId={agentTaskId} onSelect={setAgentTaskId} onOpenChat={showTaskInChat} onOpenSchedule={id => setSchedulesOpen({ focusId: id })} onChanged={() => { agentRevisionRef.current = undefined; agentSyncRef.current(); }} /></div>}
+        {agentOpen && agentState && <AgentControlPanel docked={agentDocked && agentView === "chat"} ko={locale === "ko"} state={agentState} cache={lmfCache && lmfCache.conversationId === conversation?.id ? lmfCache : undefined} onChanged={() => { agentRevisionRef.current = undefined; agentSyncRef.current(); }} onOpen={(target, runId) => { if (target === "context") { switchAgentView("chat"); setContextViewOpen(true); void refreshContextState(); } else if (target === "runs") { setAgentTaskId(runId); switchAgentView("tasks"); } else if (target === "schedule") setSchedulesOpen({ focusId: runId }); else setAgentDialog({ kind: target, runId }); }} />}
         {!agentOpen && <div className="surface-actions">
           {temporaryActive
             ? conversation?.temporary !== true && messages.length === 0
@@ -2069,6 +2118,7 @@ export default function Home() {
             : messages.length > 0 && conversation && !conversation.temporary
               ? <button type="button" className={`surface-action icon-only ${contextViewOpen ? "active" : ""}`} title={locale === "ko" ? "모델에게 전달될 컨텍스트" : "Model context"} aria-label={locale === "ko" ? "모델에게 전달될 컨텍스트" : "Model context"} aria-pressed={contextViewOpen} onClick={() => { setContextViewOpen(value => !value); if (!contextViewOpen) void refreshContextState(); }}><Layers size={16} /></button>
               : <button className="surface-action icon-only" title={c.temporaryChat} aria-label={c.temporaryChat} onClick={() => newChat(false, true)}><MessageSquareDashed size={16} /></button>}
+          {!agentOpen && conversation && schedulePulse.conversationId === conversation.id && schedulePulse.chatTasks > 0 && <button type="button" className="surface-action schedule-chip" title={locale === "ko" ? "이 채팅의 예약 작업" : "This chat's scheduled tasks"} aria-label={locale === "ko" ? `이 채팅의 예약 작업 ${schedulePulse.chatTasks}개` : `${schedulePulse.chatTasks} scheduled tasks in this chat`} onClick={() => setSchedulesOpen({ focusConversationId: conversation.id })}><AlarmClock size={16} /><span>{schedulePulse.chatTasks}</span></button>}
           {messages.length > 0 && conversation && <button type="button" className={`surface-action icon-only ${activityHidden ? "active" : ""}`} title={activityHidden ? c.showActivity : c.hideActivity} aria-label={activityHidden ? c.showActivity : c.hideActivity} aria-pressed={activityHidden} onClick={() => setHiddenActivityChats((current) => ({ ...current, [conversation.id]: !current[conversation.id] }))}>{activityHidden ? <EyeOff size={16} /> : <Eye size={16} />}</button>}
         </div>}
 
@@ -2079,7 +2129,7 @@ export default function Home() {
                 {contextViewOpen ? <ContextView ko={locale === "ko"} messages={messages} state={branchContext} includeReasoning={rememberReasoning} systemPrompt={selectedSystemPrompt} summaryEditing={contextSummaryEditing} setSummaryEditing={setContextSummaryEditing} onSave={saveContextState} confirm={askConfirm} onClose={() => setContextViewOpen(false)} /> : <>
                 {agentOpen && !visibleTranscript.length && <div className="agent-empty welcome"><h1>{locale === "ko" ? "무엇을 맡길까요?" : "What should I take care of?"}</h1><p>{locale === "ko" ? "일정·메일 확인, 알림 예약, 사이트·채널 추적처럼 계속 돌봐야 하는 일을 맡겨 보세요." : "Hand over ongoing work: checking schedules and mail, reminders, watching sites and channels."}</p></div>}
                 {hiddenMessageCount > 0 && <button className="load-earlier" onClick={loadEarlierMessages}>{c.loadEarlier} · {hiddenMessageCount}</button>}
-                <AgentThreadProvider value={agentOpen ? agentThread : null}><A2uiConversation value={a2uiConversation}>{renderedMessages.map((message) => <Message onToolInput={submitToolInput} agentMode={agentOpen} agentRunId={agentRunOf.get(message.id)} c={c} locale={locale} key={message.id} message={message} waitProgress={pendingWait?.messageId === message.id ? pendingWait.progress : undefined} waitPhase={isGenerating && pendingWait?.messageId === message.id ? pendingWait.phase : undefined} waitStartedAt={pendingWait?.messageId === message.id ? pendingWait.startedAt : undefined} renderStrikethrough={config.preferences.renderStrikethrough !== false} appearance={appearance} pending={isGenerating && message.id === messages[messages.length - 1]?.id} revisions={messageRevisions.get(message.revisionGroupId || message.id) || []} onFork={editUserRequest} onEditAssistant={editAssistantResponse} onEditArtifact={(eventId,artifact)=>void editArtifact(message.id,eventId,artifact)} onRegenerate={regenerateAssistantMessage} onRegenerateUser={regenerateUserMessage} onDeleteUser={deleteUserMessage} onRevision={(branchId) => void switchBranch(branchId)} />)}</A2uiConversation></AgentThreadProvider>
+                <ScheduledTaskOpener.Provider value={openScheduledTask}><AgentThreadProvider value={agentOpen ? agentThread : null}><A2uiConversation value={a2uiConversation}>{renderedMessages.map((message) => <Message onToolInput={submitToolInput} agentMode={agentOpen} agentRunId={agentRunOf.get(message.id)} c={c} locale={locale} key={message.id} message={message} waitProgress={pendingWait?.messageId === message.id ? pendingWait.progress : undefined} waitPhase={isGenerating && pendingWait?.messageId === message.id ? pendingWait.phase : undefined} waitStartedAt={pendingWait?.messageId === message.id ? pendingWait.startedAt : undefined} renderStrikethrough={config.preferences.renderStrikethrough !== false} appearance={appearance} pending={isGenerating && message.id === messages[messages.length - 1]?.id} revisions={messageRevisions.get(message.revisionGroupId || message.id) || []} onFork={editUserRequest} onEditAssistant={editAssistantResponse} onEditArtifact={(eventId,artifact)=>void editArtifact(message.id,eventId,artifact)} onRegenerate={regenerateAssistantMessage} onRegenerateUser={regenerateUserMessage} onDeleteUser={deleteUserMessage} onRevision={(branchId) => void switchBranch(branchId)} />)}</A2uiConversation></AgentThreadProvider></ScheduledTaskOpener.Provider>
                 {manualCompaction && manualCompaction.key === `${conversation?.id}:${activeBranch?.id}` && <div className="message-row assistant-message manual-compaction"><CompactionStep c={c} locale={locale} step={manualCompaction.step} live={manualCompaction.live} /></div>}
                 </>}
               </div>
@@ -2097,6 +2147,7 @@ export default function Home() {
         : agentDialog.kind === "schedule"
             ? (() => { const schedule = [...(agentState.reminders || []), ...(agentState.recurring || [])].find(item => item.id === agentDialog.runId); return schedule ? <ScheduleDialog key={schedule.id} ko={locale === "ko"} schedule={schedule} state={agentState} models={agentModels} onClose={() => setAgentDialog(null)} onChanged={() => { agentRevisionRef.current = undefined; agentSyncRef.current(); }} /> : null; })()
             : <WorkboardDialog ko={locale === "ko"} initialKind={agentDialog.kind} onClose={() => setAgentDialog(null)} onChanged={() => agentSyncRef.current()} />)}
+      {schedulesOpen && <ScheduledTasksManager ko={locale === "ko"} onClose={() => setSchedulesOpen(null)} chats={histories} models={configuredVisibleModels} currentConversationId={conversation && !conversation.temporary && !agentOpen ? conversation.id : undefined} focusId={schedulesOpen.focusId} focusConversationId={schedulesOpen.focusConversationId} onOpenConversation={id => void loadConversation(id)} onCountChange={active => setSchedulePulse(current => ({ ...current, activeTotal: active }))} />}
       {storageOpen && <StorageManager ko={locale === "ko"} onClose={() => setStorageOpen(false)} onOpenConversation={id=>void loadConversation(id)} onConversationsChanged={()=>void managedChatsChanged()} />}
       {storagePickerOpen && <StorageManager ko={locale === "ko"} selectMode maxSelectable={Math.max(0,config.toolSettings.maxAttachmentsPerMessage-draftAttachments.length)} onSelect={attachStoredFiles} onClose={() => setStoragePickerOpen(false)} />}
       {chatManagerOpen&&<ChatManager
@@ -2367,7 +2418,7 @@ function CodeSnippet({ c, children, fadeDurationMs = 0 }: { c: CopySet; children
   </div>;
 }
 
-const MENU_TOOL_ICONS: Record<ToolIcon, typeof Wrench> = { search: Globe2, link: Link2, braces: Braces, clock: Clock3, "map-pin": MapPin, "hard-drive": HardDrive, "list-checks": ListChecks, code: Code2, cable: Cable, wrench: Wrench, globe: Globe2, video: Video, monitor: Monitor, layout: LayoutTemplate };
+const MENU_TOOL_ICONS: Record<ToolIcon, typeof Wrench> = { search: Globe2, link: Link2, braces: Braces, clock: Clock3, alarm: AlarmClock, "map-pin": MapPin, "hard-drive": HardDrive, "list-checks": ListChecks, code: Code2, cable: Cable, wrench: Wrench, globe: Globe2, video: Video, monitor: Monitor, layout: LayoutTemplate };
 
 /** A bounded number option. Typing stays free; the value is clamped and saved when the field loses focus or on Enter. */
 function OptionNumber({ field, value, locale, onChange }: { field: Extract<ToolOptionField, { kind: "integer" }>; value: number; locale: Locale; onChange: (value: number) => void }) {
@@ -2648,7 +2699,7 @@ function MultipleChoiceResponse({ event }: { event: ToolEvent }) {
   })}</div></div>;
 }
 
-const EVENT_TOOL_ICONS: Record<ToolIcon, typeof Wrench> = { search: Search, link: Link2, braces: Braces, clock: Clock3, "map-pin": LocateFixed, "hard-drive": HardDrive, "list-checks": ListChecks, code: Code2, cable: Cable, wrench: Wrench, globe: Globe2, video: Video, monitor: Monitor, layout: LayoutTemplate };
+const EVENT_TOOL_ICONS: Record<ToolIcon, typeof Wrench> = { search: Search, link: Link2, braces: Braces, clock: Clock3, alarm: AlarmClock, "map-pin": LocateFixed, "hard-drive": HardDrive, "list-checks": ListChecks, code: Code2, cable: Cable, wrench: Wrench, globe: Globe2, video: Video, monitor: Monitor, layout: LayoutTemplate };
 
 function ToolEventIcon({ name, size = 15 }: { name: string; size?: number }) {
   const Icon = EVENT_TOOL_ICONS[toolIconFor(name)] || Wrench;
@@ -2798,7 +2849,7 @@ function Message({ c, locale, message, waitPhase, waitStartedAt, waitProgress, r
     ? createPortal(<MobileMessageActions c={c} locale={locale} role={message.role} canCopy={Boolean(message.content)} onClose={() => setMobileActionsOpen(false)} onRegenerate={regenerateMessage} onEdit={editMessage} onCopy={() => void copyMessage()} onDelete={message.role === "user" ? () => { setMobileActionsOpen(false); onDeleteUser(message.id); } : undefined} />, document.body)
     : null;
 
-  if (message.role === "user") return <div className="message-row user-message" data-message-id={message.id}><div className="user-message-actions"><div className="user-message-toolbar">{!agentMode && <button title={c.regenerateRequest} aria-label={c.regenerateRequest} onClick={() => onRegenerateUser(message.id)}><RefreshCw size={13} /></button>}{message.content && <button title={c.copy} aria-label={c.copy} onClick={() => void copyTextToClipboard(message.content)}><Copy size={13} /></button>}{!agentMode && <><button title={c.editBranch} aria-label={c.editBranch} onClick={() => setEditing(true)}><Pencil size={13} /></button><button className="delete" title={c.deleteMessage} aria-label={c.deleteMessage} onClick={() => onDeleteUser(message.id)}><Trash2 size={13} /></button></>}</div><div className="user-message-stack long-press-target" {...longPress}><div className="user-message-content">{message.attachments?.length ? <AttachmentGrid attachments={message.attachments} /> : null}{message.content && <div className="message-bubble">{message.content}</div>}</div><RevisionNavigator c={c} messageId={message.id} revisions={revisions} onRevision={onRevision} /></div></div>{editing && <TextDialog ko={locale === "ko"} title={c.editMessage} value={message.content} multiline saveLabel={c.forkSend} saveIcon={<GitBranch size={14} />} cancelLabel={c.cancel} preface={message.attachments?.length ? <AttachmentGrid attachments={message.attachments} /> : null} onClose={() => setEditing(false)} onSave={(value) => { if (value !== message.content) onFork(message.id, value); setEditing(false); }} />}{actions}</div>;
+  if (message.role === "user") return <div className={`message-row user-message ${message.scheduledTask ? `scheduled-message ${message.scheduledTask.mode === "wake" ? "scheduled-wake" : ""}` : ""}`} data-message-id={message.id}><div className="user-message-actions"><div className="user-message-toolbar">{!agentMode && <button title={c.regenerateRequest} aria-label={c.regenerateRequest} onClick={() => onRegenerateUser(message.id)}><RefreshCw size={13} /></button>}{message.content && <button title={c.copy} aria-label={c.copy} onClick={() => void copyTextToClipboard(message.content)}><Copy size={13} /></button>}{!agentMode && <><button title={c.editBranch} aria-label={c.editBranch} onClick={() => setEditing(true)}><Pencil size={13} /></button><button className="delete" title={c.deleteMessage} aria-label={c.deleteMessage} onClick={() => onDeleteUser(message.id)}><Trash2 size={13} /></button></>}</div><div className="user-message-stack long-press-target" {...longPress}><div className="user-message-content">{message.scheduledTask && <ScheduledMessageMark ko={locale === "ko"} mark={message.scheduledTask} />}{message.attachments?.length ? <AttachmentGrid attachments={message.attachments} /> : null}{message.content && <div className="message-bubble">{message.content}</div>}</div><RevisionNavigator c={c} messageId={message.id} revisions={revisions} onRevision={onRevision} /></div></div>{editing && <TextDialog ko={locale === "ko"} title={c.editMessage} value={message.content} multiline saveLabel={c.forkSend} saveIcon={<GitBranch size={14} />} cancelLabel={c.cancel} preface={message.attachments?.length ? <AttachmentGrid attachments={message.attachments} /> : null} onClose={() => setEditing(false)} onSave={(value) => { if (value !== message.content) onFork(message.id, value); setEditing(false); }} />}{actions}</div>;
   const steps = displaySteps(transcriptSteps(message), (ids) => formatToolCallMarkers(stepToolEvents(ids, message.toolEvents), locale));
   const liveContentIndex = lastContentStep(steps);
   // A prompt stage running now belongs to the last thinking block when no answer text has come after it, since the

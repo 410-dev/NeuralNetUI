@@ -75,22 +75,22 @@ export function agentToolSource(handlers: AgentToolHandlers): ToolProviderSource
             const kind = str(args.kind);
             const out: Record<string, unknown> = {};
             if (!kind || ITEM_KINDS.includes(kind)) for (const itemKind of kind ? [kind] : ITEM_KINDS) out[`${itemKind}s`] = listAgentItems(userId, itemKind as AgentItemKind).slice(0, 200);
-            if (!kind || kind === "schedules") out.schedules = listAgentSchedules(userId).slice(0, 200);
+            if (!kind || kind === "schedules") out.schedules = listAgentSchedules(userId, { target: "agent" }).slice(0, 200);
             if (!kind || kind === "subagents") out.subagents = listAgentRuns(userId, { limit: 20 }).runs.map(({ id, kind: runKind, title, status, result, error, createdAt, finishedAt }) => ({ id, kind: runKind, title, status, result: result?.slice(0, 1500), error, createdAt, finishedAt }));
             return { result: out };
           }
           if (name === "workboard_add") return { result: addAgentItem(userId, { kind: str(args.kind) as AgentItemKind, title: str(args.title), body: str(args.body), status: str(args.status), startsAt: str(args.starts_at), endsAt: str(args.ends_at) }) };
           if (name === "workboard_update") return { result: updateAgentItem(userId, String(args.id || ""), { title: str(args.title), body: str(args.body), status: str(args.status), startsAt: timeArg(args.starts_at), endsAt: timeArg(args.ends_at) }) };
           if (name === "workboard_remove") return { result: { removed: removeAgentItem(userId, String(args.id || "")) } };
-          if (name === "notify_wakeup") return { result: addAgentSchedule(userId, { title: str(args.title), instructions: str(args.instructions), at: str(args.at), inMinutes: typeof args.in_minutes === "number" ? args.in_minutes : undefined, everyMinutes: typeof args.every_minutes === "number" ? args.every_minutes : undefined }, handlers.minIntervalMinutes(userId)) };
+          if (name === "notify_wakeup") return { result: addAgentSchedule(userId, { title: str(args.title), instructions: str(args.instructions), at: str(args.at), inMinutes: typeof args.in_minutes === "number" ? args.in_minutes : undefined, everyMinutes: typeof args.every_minutes === "number" ? args.every_minutes : undefined, timeZone: request.clientContext?.timeZone }, handlers.minIntervalMinutes(userId)) };
           if (name === "update_wakeup") {
             const id = String(args.id || "");
-            if (!getAgentSchedule(userId, id)) throw new Error("Schedule not found.");
+            if (getAgentSchedule(userId, id)?.target !== "agent") throw new Error("Schedule not found.");
             const updated = updateAgentSchedule(userId, id, { title: str(args.title), instructions: str(args.instructions), at: str(args.at), everyMinutes: typeof args.every_minutes === "number" ? args.every_minutes : undefined, enabled: typeof args.enabled === "boolean" ? args.enabled : undefined }, handlers.minIntervalMinutes(userId));
             handlers.releaseSchedule?.(userId, id);
             return { result: updated };
           }
-          if (name === "cancel_wakeup") { const id = String(args.id || ""); const removed = removeAgentSchedule(userId, id); handlers.releaseSchedule?.(userId, id); return { result: { removed } }; }
+          if (name === "cancel_wakeup") { const id = String(args.id || ""); if (getAgentSchedule(userId, id)?.target !== "agent") throw new Error("Schedule not found."); const removed = removeAgentSchedule(userId, id); handlers.releaseSchedule?.(userId, id); return { result: { removed } }; }
           if (name === "spawn_subagent") return { result: await handlers.spawnSubagent(userId, { title: String(args.title || ""), instructions: String(args.instructions || "") }) };
           if (name === "report_failure") {
             if (!agent.runId) return { result: { error: "Only a subagent can report a failed task." } };

@@ -8,6 +8,41 @@ import { readConfig } from "@/lib/config";
 import { DEFAULT_HARNESS_SETTINGS } from "@/lib/harness";
 import { harnessCompletion } from "@/lib/harness-runtime";
 import { connectionForModel } from "@/lib/connection-drivers";
+import { scheduledMessageIdsAfter, scheduledSeqOf } from "@/lib/schedules/store";
+import { scheduledRunIn } from "@/lib/schedules/runtime";
+import type { Conversation, StoredMessage } from "@/lib/types";
+
+/**
+ * A save from a browser that has not seen the latest scheduled runs (its scheduledSeq is older) gets their messages put
+ * back where they were, after the message before them, instead of dropping them. Saves without a number (older clients,
+ * other callers) are taken as they are.
+ */
+async function withUnseenScheduledMessages(input: Conversation, id: string, userId: string): Promise<{ input: Conversation; changed: boolean }> {
+  const known = Number(input.scheduledSeq);
+  if (!Number.isFinite(known) || !Array.isArray(input.branches)) return { input, changed: false };
+  const latest = scheduledSeqOf(id);
+  if (known >= latest) return { input, changed: false };
+  const ids = new Set(scheduledMessageIdsAfter(id, known));
+  if (!ids.size) return { input, changed: false };
+  const stored = await readConversation(id, userId);
+  if (!stored) return { input, changed: false };
+  const present = new Set(input.branches.flatMap(branch => (branch.messages || []).map(message => message.id)));
+  let changed = false;
+  const branches = input.branches.map(branch => {
+    const source = stored.branches.find(item => item.id === branch.id);
+    if (!source) return branch;
+    const messages: StoredMessage[] = [...(branch.messages || [])];
+    source.messages.forEach((message, index) => {
+      if (!ids.has(message.id) || present.has(message.id)) return;
+      // After the nearest earlier message the save still has, or at the end.
+      let at = messages.length;
+      for (let back = index - 1; back >= 0; back--) { const position = messages.findIndex(item => item.id === source.messages[back].id); if (position >= 0) { at = position + 1; break; } }
+      messages.splice(at, 0, message); present.add(message.id); changed = true;
+    });
+    return { ...branch, messages };
+  });
+  return { input: { ...input, branches }, changed };
+}
 
 /**
  * Titles a chat the user just promoted out of temporary mode, following the harness settings the
@@ -45,7 +80,7 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
     await writeConversation(recovered, user.id, () => !active()).catch(() => undefined);
     conversation = await readConversation(id, user.id);
   }
-  return conversation ? NextResponse.json(conversation) : NextResponse.json({ error: "대화를 찾지 못했습니다." }, { status: 404 });
+  return conversation ? NextResponse.json({ ...conversation, scheduledSeq: scheduledSeqOf(id) }) : NextResponse.json({ error: "대화를 찾지 못했습니다." }, { status: 404 });
 }
 
 export async function PUT(request: Request, context: { params: Promise<{ id: string }> }) {
@@ -54,7 +89,11 @@ export async function PUT(request: Request, context: { params: Promise<{ id: str
     const user = requireUser(request);
     const input = await request.json();
     if (input.id !== id) return NextResponse.json({ error: "대화 ID가 일치하지 않습니다." }, { status: 400 });
-    return NextResponse.json(await writeConversation(input, user.id));
+    // A scheduled task is answering in this chat: its reply would overwrite this save when it ends.
+    if (scheduledRunIn(id)) return NextResponse.json({ error: "예약 작업이 이 채팅에서 응답하는 중입니다. 응답이 끝난 뒤 다시 시도해 주세요." }, { status: 409 });
+    const merged = await withUnseenScheduledMessages(input, id, user.id);
+    const saved = await writeConversation(merged.input, user.id);
+    return NextResponse.json({ ...saved, scheduledSeq: scheduledSeqOf(id), ...(merged.changed ? { scheduledMerged: true } : {}) });
   } catch (error) { return NextResponse.json({ error: error instanceof Error ? error.message : "대화를 저장하지 못했습니다." }, { status: 400 }); }
 }
 

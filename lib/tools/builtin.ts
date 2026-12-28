@@ -15,6 +15,7 @@ import { a2uiInstructions, RENDER_UI_TOOL } from "../a2ui/prompt";
 import { a2uiBatches, a2uiSurfaces } from "../a2ui/runtime";
 import { compileExpress, expressInstructions, RENDER_UI_EXPRESS_TOOL } from "../a2ui/express";
 import { validateMessages } from "../a2ui/validate";
+import { scheduledTasksProvider } from "../schedules/tool";
 
 /**
  * NeuralNetUI's own tools as providers. Each one is a thin adapter over the module that already implements the
@@ -298,6 +299,6 @@ const a2uiExpress: ToolProvider = {
   },
 };
 
-export const BUILTIN_PROVIDERS: readonly ToolProvider[] = [webSearch, pageVisit, browserProvider, youtube, time, location, storage, codeRunner, multipleChoice, artifact, a2ui, a2uiExpress];
+export const BUILTIN_PROVIDERS: readonly ToolProvider[] = [webSearch, pageVisit, browserProvider, youtube, time, location, storage, scheduledTasksProvider, codeRunner, multipleChoice, artifact, a2ui, a2uiExpress];
 
 export const builtinSource: ToolProviderSource = { id: "builtin", providers: () => [...BUILTIN_PROVIDERS] };

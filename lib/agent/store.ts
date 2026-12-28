@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { db } from "../database.ts";
 import type { ToolState } from "../tools/state.ts";
 import type { AgentToolRules } from "./policy.ts";
+import { nextOccurrence, normalizeRule, shortestGapMinutes, upcomingOccurrences, validTimeZone, type ScheduleRule } from "../schedules/rules.ts";
 
 /** Everything the person sets in the agent's own settings dialog, plus what the agent screen last used. */
 export type AgentSettings = {
@@ -40,8 +41,25 @@ export const DEFAULT_AGENT_SETTINGS: AgentSettings = { enabled: false, heartbeat
 export type AgentProfile = { userId: string; conversationId: string; settings: AgentSettings; nextHeartbeatAt?: string; lastHeartbeatAt?: string };
 export type AgentItemKind = "todo" | "event" | "memory";
 export type AgentItem = { id: string; kind: AgentItemKind; title: string; body?: string; status?: string; startsAt?: string; endsAt?: string; createdAt: string; updatedAt: string };
-/** modelId, reasoningPresetId and tools override the agent settings for this schedule's subagent runs; tools lists provider ids. */
-export type AgentSchedule = { id: string; kind: "once" | "recurring"; title: string; instructions: string; nextRunAt?: string; intervalMinutes?: number; enabled: boolean; lastRunAt?: string; modelId?: string; reasoningPresetId?: string; tools?: string[]; createdAt: string; updatedAt: string };
+/** Where a scheduled task runs: as one of the agent's subagents, or in a normal chat (one chat, or a new chat each time). */
+export type ScheduleTarget = "agent" | "chat";
+export type ScheduleRunStatus = "running" | "completed" | "skipped" | "failed" | "stopped" | "deferred";
+/** Why a schedule turned itself off: its one run happened, it ran as many times as allowed, its end time passed, its stop condition was met, or its chat was deleted. */
+export type ScheduleEndReason = "done" | "max_runs" | "ends_at" | "condition" | "chat_deleted" | "failed";
+/**
+ * modelId, reasoningPresetId and tools override the defaults for this schedule's runs; tools lists provider ids (agent).
+ * A chat schedule keeps the tool switches of the chat it was made in (toolState). A recurring schedule repeats by rule.
+ */
+export type AgentSchedule = { id: string; kind: "once" | "recurring"; title: string; instructions: string; nextRunAt?: string; intervalMinutes?: number; enabled: boolean; lastRunAt?: string; modelId?: string; reasoningPresetId?: string; tools?: string[]; createdAt: string; updatedAt: string;
+  target?: ScheduleTarget; conversationId?: string; sourceConversationId?: string; mode?: "prompt" | "wake"; rule?: ScheduleRule; timeZone?: string;
+  /** Run only when this holds (checked by the model at each run); otherwise the run leaves no trace. */
+  runCondition?: string;
+  /** The task ends once this holds (the model decides). */
+  stopCondition?: string;
+  endsAt?: string; maxRuns?: number; runCount?: number; notify?: boolean; toolState?: ToolState;
+  /** A note the last run left for the next one (what it saw, to compare against). */
+  memo?: string;
+  lastStatus?: ScheduleRunStatus; lastError?: string; endReason?: ScheduleEndReason; deferCount?: number };
 /** needs_input: the run stopped to ask the person something; their reply in the task's thread resumes it. */
 export type AgentRunStatus = "queued" | "running" | "waiting" | "needs_input" | "completed" | "failed" | "cancelled";
 /** One stage of a run as the subagent reported it with set_progress; the last one is the current stage while it runs. */
@@ -171,14 +189,31 @@ export function removeAgentItem(userId: string, id: string) {
   return db.prepare("DELETE FROM agent_items WHERE id = ? AND user_id = ?").run(id, userId).changes > 0;
 }
 
-// ---------------------------------------------------------------- schedules (notify-wakeup)
-type ScheduleRow = { id: string; kind: "once" | "recurring"; title: string; instructions: string; next_run_at: string | null; interval_minutes: number | null; enabled: number; last_run_at: string | null; model_id?: string | null; reasoning_preset_id?: string | null; tools?: string | null; created_at: string; updated_at: string };
+// ---------------------------------------------------------------- schedules (notify-wakeup and scheduled tasks)
+type ScheduleRow = { id: string; kind: "once" | "recurring"; title: string; instructions: string; next_run_at: string | null; interval_minutes: number | null; enabled: number; last_run_at: string | null; model_id?: string | null; reasoning_preset_id?: string | null; tools?: string | null; created_at: string; updated_at: string;
+  target?: string | null; conversation_id?: string | null; source_conversation_id?: string | null; mode?: string | null; rule?: string | null; time_zone?: string | null; run_condition?: string | null; stop_condition?: string | null; ends_at?: string | null; max_runs?: number | null; run_count?: number | null;
+  notify?: number | null; tool_state?: string | null; memo?: string | null; last_status?: string | null; last_error?: string | null; end_reason?: string | null; defer_count?: number | null };
 const toolList = (value: string | null | undefined): string[] | undefined => { if (!value) return undefined; try { const list = JSON.parse(value); return Array.isArray(list) ? list.filter((item): item is string => typeof item === "string") : undefined; } catch { return undefined; } };
+const ruleOf = (row: Pick<ScheduleRow, "rule" | "interval_minutes" | "kind">): ScheduleRule | undefined => {
+  if (row.rule) { try { return normalizeRule(JSON.parse(row.rule)); } catch { /* an unreadable rule falls back to the interval */ } }
+  return row.kind === "recurring" && row.interval_minutes ? { type: "interval", minutes: row.interval_minutes } : undefined;
+};
 const schedule = (row: ScheduleRow): AgentSchedule => ({ id: row.id, kind: row.kind, title: row.title, instructions: row.instructions, nextRunAt: optional(row.next_run_at), intervalMinutes: optional(row.interval_minutes), enabled: row.enabled === 1, lastRunAt: optional(row.last_run_at),
-  modelId: optional(row.model_id), reasoningPresetId: optional(row.reasoning_preset_id), tools: toolList(row.tools), createdAt: row.created_at, updatedAt: row.updated_at });
+  modelId: optional(row.model_id), reasoningPresetId: optional(row.reasoning_preset_id), tools: toolList(row.tools), createdAt: row.created_at, updatedAt: row.updated_at,
+  target: row.target === "chat" ? "chat" : "agent", conversationId: optional(row.conversation_id), sourceConversationId: optional(row.source_conversation_id), mode: row.mode === "wake" ? "wake" : "prompt",
+  rule: ruleOf(row), timeZone: optional(row.time_zone), runCondition: optional(row.run_condition), stopCondition: optional(row.stop_condition), endsAt: optional(row.ends_at), maxRuns: optional(row.max_runs), runCount: row.run_count ?? 0,
+  notify: row.notify !== 0, toolState: parsedToolState(row.tool_state), memo: optional(row.memo), lastStatus: optional(row.last_status) as AgentSchedule["lastStatus"], lastError: optional(row.last_error), endReason: optional(row.end_reason) as AgentSchedule["endReason"], deferCount: row.defer_count ?? 0 });
+function parsedToolState(value: string | null | undefined): ToolState | undefined {
+  if (!value) return undefined;
+  try { const parsed = JSON.parse(value) as ToolState; return parsed && typeof parsed === "object" && parsed.providers ? parsed : undefined; } catch { return undefined; }
+}
 
-export function listAgentSchedules(userId: string): AgentSchedule[] {
-  return (db.prepare("SELECT * FROM agent_schedules WHERE user_id = ? ORDER BY enabled DESC, next_run_at IS NULL, next_run_at").all(userId) as ScheduleRow[]).map(schedule);
+/** Every schedule of the account, or only the agent's own, the chat ones, or those of one chat. */
+export function listAgentSchedules(userId: string, filter: { target?: ScheduleTarget; conversationId?: string } = {}): AgentSchedule[] {
+  const conditions = ["user_id = ?"], values: string[] = [userId];
+  if (filter.target) { conditions.push("COALESCE(target, 'agent') = ?"); values.push(filter.target); }
+  if (filter.conversationId) { conditions.push("conversation_id = ?"); values.push(filter.conversationId); }
+  return (db.prepare(`SELECT * FROM agent_schedules WHERE ${conditions.join(" AND ")} ORDER BY enabled DESC, next_run_at IS NULL, next_run_at`).all(...values) as ScheduleRow[]).map(schedule);
 }
 
 export function getAgentSchedule(userId: string, id: string) {
@@ -186,47 +221,96 @@ export function getAgentSchedule(userId: string, id: string) {
   return row ? schedule(row) : undefined;
 }
 
-/** kind switches between one-time and recurring; null clears an override (model, reasoning, tools) back to the agent settings. */
-export type AgentScheduleInput = { title?: string; instructions?: string; at?: string; inMinutes?: number; everyMinutes?: number; enabled?: boolean; kind?: "once" | "recurring"; modelId?: string | null; reasoningPresetId?: string | null; tools?: string[] | null };
-const overrideText = (value: string | null | undefined, current: string | undefined) => value === undefined ? current ?? null : value === null ? null : value.trim().slice(0, 500) || null;
+/**
+ * kind switches between one-time and recurring; null clears an override (model, reasoning, tools) back to the defaults.
+ * A recurring schedule repeats by `rule`; the older `everyMinutes` is an interval rule.
+ */
+export type AgentScheduleInput = { title?: string; instructions?: string; at?: string | null; inMinutes?: number; everyMinutes?: number; enabled?: boolean; kind?: "once" | "recurring"; modelId?: string | null; reasoningPresetId?: string | null; tools?: string[] | null;
+  target?: ScheduleTarget; conversationId?: string | null; sourceConversationId?: string | null; mode?: "prompt" | "wake"; rule?: unknown; timeZone?: string | null; runCondition?: string | null; stopCondition?: string | null; endsAt?: string | null; maxRuns?: number | null;
+  notify?: boolean; toolState?: ToolState | null; memo?: string | null };
+const overrideText = (value: string | null | undefined, current: string | undefined, max = 500) => value === undefined ? current ?? null : value === null ? null : value.trim().slice(0, max) || null;
 const overrideTools = (value: string[] | null | undefined, current: string[] | undefined) => { const list = value === undefined ? current : value === null ? undefined : [...new Set(value.filter(item => typeof item === "string" && item).map(item => item.slice(0, 500)))].slice(0, 200); return list ? JSON.stringify(list) : null; };
+const fail = (message: string, status = 400) => Object.assign(new Error(message), { status });
+const timeOf = (value: string | null | undefined, label: string) => { if (!value) return undefined; const time = Date.parse(value); if (!Number.isFinite(time)) throw fail(`Invalid ${label}: ${value}`); return time; };
+const maxRunsOf = (value: number | null | undefined) => { if (value === null || value === undefined) return null; const runs = Math.round(Number(value)); if (!Number.isFinite(runs) || runs < 1 || runs > 100_000) throw fail("The number of runs must be between 1 and 100000."); return runs; };
 
-/** A one-time wakeup at `at` (or `inMinutes` from now), or a recurring one every `everyMinutes`, first at `at` or one interval from now. */
+/** The rule a recurring schedule follows, checked against the plan's shortest allowed gap. */
+function checkedRule(value: unknown, everyMinutes: number | undefined, timeZone: string, minIntervalMinutes: number): ScheduleRule {
+  let rule: ScheduleRule;
+  try { rule = value !== undefined && value !== null ? normalizeRule(value) : normalizeRule({ type: "interval", minutes: everyMinutes }); }
+  catch (error) { throw fail(error instanceof Error ? error.message : String(error)); }
+  const gap = shortestGapMinutes(rule, timeZone);
+  if (gap !== undefined && gap < minIntervalMinutes) throw fail(`Recurring work must be at least ${minIntervalMinutes} minutes apart.`);
+  if (rule.type !== "interval" && !upcomingOccurrences(rule, Date.now(), timeZone, 1).length) throw fail("This rule never runs.");
+  return rule;
+}
+
+/** A one-time wakeup at `at` (or `inMinutes` from now), or a recurring one by `rule` (or every `everyMinutes`), first at `at` or its first slot. */
 export function addAgentSchedule(userId: string, input: AgentScheduleInput, minIntervalMinutes: number, at = Date.now()): AgentSchedule {
   const title = String(input.title || "").trim().slice(0, 200), instructions = String(input.instructions || "").trim().slice(0, 20_000);
-  if (!title || !instructions) throw Object.assign(new Error("A title and instructions are required."), { status: 400 });
-  if ((db.prepare("SELECT COUNT(*) AS n FROM agent_schedules WHERE user_id = ? AND enabled = 1").get(userId) as { n: number }).n >= 200) throw Object.assign(new Error("Too many active schedules (200)."), { status: 409 });
+  if (!title || !instructions) throw fail("A title and instructions are required.");
+  if ((db.prepare("SELECT COUNT(*) AS n FROM agent_schedules WHERE user_id = ? AND enabled = 1").get(userId) as { n: number }).n >= 200) throw fail("Too many active schedules (200).", 409);
+  const timeZone = validTimeZone(input.timeZone);
   const every = input.everyMinutes !== undefined ? Math.round(Number(input.everyMinutes)) : undefined;
-  if (every !== undefined && (!Number.isFinite(every) || every < minIntervalMinutes)) throw Object.assign(new Error(`Recurring work must be at least ${minIntervalMinutes} minutes apart.`), { status: 400 });
-  const first = input.at ? Date.parse(input.at) : input.inMinutes !== undefined ? at + Math.max(0, Number(input.inMinutes)) * 60_000 : every ? at + every * 60_000 : NaN;
-  if (!Number.isFinite(first)) throw Object.assign(new Error("Give a time (at), a delay (in_minutes) or an interval (every_minutes)."), { status: 400 });
+  const recurring = input.kind === "recurring" || (input.kind !== "once" && (every !== undefined || (input.rule !== undefined && input.rule !== null)));
+  const rule = recurring ? checkedRule(input.rule, every, timeZone, minIntervalMinutes) : undefined;
+  const given = timeOf(input.at, "time");
+  const first = given ?? (input.inMinutes !== undefined ? at + Math.max(0, Number(input.inMinutes)) * 60_000 : rule ? nextOccurrence(rule, at, timeZone, rule.type === "interval" ? at : undefined) : undefined);
+  if (first === undefined || !Number.isFinite(first)) throw fail("Give a time (at), a delay (in_minutes) or a repeat rule.");
+  const endsAt = timeOf(input.endsAt, "end time");
+  if (endsAt !== undefined && endsAt <= Math.max(first, at)) throw fail("The end time must come after the first run.");
+  const target: ScheduleTarget = input.target === "chat" ? "chat" : "agent";
   const id = randomUUID(), stamp = now();
-  db.prepare("INSERT INTO agent_schedules(id, user_id, kind, title, instructions, next_run_at, interval_minutes, enabled, model_id, reasoning_preset_id, tools, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)")
-    .run(id, userId, every ? "recurring" : "once", title, instructions, new Date(Math.max(first, at)).toISOString(), every ?? null, overrideText(input.modelId, undefined), overrideText(input.reasoningPresetId, undefined), overrideTools(input.tools, undefined), stamp, stamp);
+  db.prepare(`INSERT INTO agent_schedules(id, user_id, kind, title, instructions, next_run_at, interval_minutes, enabled, model_id, reasoning_preset_id, tools, created_at, updated_at,
+      target, conversation_id, source_conversation_id, mode, rule, time_zone, run_condition, stop_condition, ends_at, max_runs, run_count, notify, tool_state, memo)
+    VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`)
+    .run(id, userId, rule ? "recurring" : "once", title, instructions, new Date(Math.max(first, at)).toISOString(), rule?.type === "interval" ? rule.minutes : null, overrideText(input.modelId, undefined), overrideText(input.reasoningPresetId, undefined), overrideTools(input.tools, undefined), stamp, stamp,
+      target, target === "chat" ? input.conversationId || null : null, input.sourceConversationId || null, input.mode === "wake" ? "wake" : "prompt", rule ? JSON.stringify(rule) : null, timeZone,
+      overrideText(input.runCondition, undefined, 4000), overrideText(input.stopCondition, undefined, 4000), endsAt !== undefined ? new Date(endsAt).toISOString() : null, maxRunsOf(input.maxRuns), input.notify === false ? 0 : 1,
+      input.toolState ? JSON.stringify(input.toolState) : null, overrideText(input.memo, undefined, 4000));
   return getAgentSchedule(userId, id)!;
 }
 
 export function updateAgentSchedule(userId: string, id: string, input: AgentScheduleInput, minIntervalMinutes: number): AgentSchedule {
   const current = getAgentSchedule(userId, id);
-  if (!current) throw Object.assign(new Error("Schedule not found."), { status: 404 });
-  const kind = input.kind === "once" || input.kind === "recurring" ? input.kind : current.kind;
-  const every = input.everyMinutes !== undefined ? Math.round(Number(input.everyMinutes)) : current.intervalMinutes;
-  if (kind === "recurring" && (!every || !Number.isFinite(every) || every < minIntervalMinutes)) throw Object.assign(new Error(`Recurring work must be at least ${minIntervalMinutes} minutes apart.`), { status: 400 });
-  if (input.at && !Number.isFinite(Date.parse(input.at))) throw Object.assign(new Error(`Invalid time: ${input.at}`), { status: 400 });
+  if (!current) throw fail("Schedule not found.", 404);
+  const kind = input.kind === "once" || input.kind === "recurring" ? input.kind : input.rule !== undefined && input.rule !== null ? "recurring" : current.kind;
+  const timeZone = validTimeZone(input.timeZone === undefined ? current.timeZone : input.timeZone);
+  const ruleChanged = input.rule !== undefined || input.everyMinutes !== undefined || input.timeZone !== undefined || kind !== current.kind;
+  const rule = kind === "recurring" ? (ruleChanged ? checkedRule(input.rule ?? (input.everyMinutes === undefined ? current.rule : undefined), input.everyMinutes ?? current.intervalMinutes, timeZone, minIntervalMinutes) : current.rule) : undefined;
+  if (kind === "recurring" && !rule) throw fail(`Recurring work must be at least ${minIntervalMinutes} minutes apart.`);
+  const given = timeOf(input.at, "time");
   const enabled = input.enabled === undefined ? current.enabled : input.enabled;
-  // A one-time wakeup that already ran has no next time; turning it back on needs one. Recurring work without one
-  // starts one interval from now.
-  let next = input.at ? new Date(Date.parse(input.at)).toISOString() : current.nextRunAt;
-  if (!next && enabled && kind === "recurring") next = new Date(Date.now() + every! * 60_000).toISOString();
-  if (!next && enabled) throw Object.assign(new Error("Give a time for the one-time run."), { status: 400 });
-  db.prepare("UPDATE agent_schedules SET kind = ?, title = ?, instructions = ?, next_run_at = ?, interval_minutes = ?, enabled = ?, model_id = ?, reasoning_preset_id = ?, tools = ?, updated_at = ? WHERE id = ? AND user_id = ?")
-    .run(kind, input.title?.trim().slice(0, 200) || current.title, input.instructions?.trim().slice(0, 20_000) || current.instructions, next ?? null, kind === "recurring" ? every : null, Number(enabled),
-      overrideText(input.modelId, current.modelId), overrideText(input.reasoningPresetId, current.reasoningPresetId), overrideTools(input.tools, current.tools), now(), id, userId);
+  const reviving = enabled && !current.enabled;
+  const endsAt = input.endsAt === undefined ? current.endsAt : input.endsAt === null ? undefined : new Date(timeOf(input.endsAt, "end time")!).toISOString();
+  const maxRuns = input.maxRuns === undefined ? current.maxRuns ?? null : maxRunsOf(input.maxRuns);
+  // Turning back on a task that ended after its last allowed run starts its count again.
+  const runCount = reviving && current.endReason === "max_runs" ? 0 : current.runCount ?? 0;
+  // A one-time wakeup that already ran has no next time; turning it back on needs one. A changed rule, or recurring
+  // work without a next time, starts at the rule's next slot.
+  let next = given !== undefined ? given : current.nextRunAt ? Date.parse(current.nextRunAt) : undefined;
+  if (rule && given === undefined && (ruleChanged || next === undefined || (reviving && next <= Date.now()))) next = nextOccurrence(rule, Date.now(), timeZone, rule.type === "interval" ? Date.now() : undefined);
+  if (next === undefined && enabled) throw fail("Give a time for the one-time run.");
+  if (enabled && endsAt && next !== undefined && next > Date.parse(endsAt)) throw fail("The next run would come after the end time. Move the end time first.");
+  if (enabled && maxRuns !== null && runCount >= maxRuns) throw fail("This task already ran as many times as allowed. Raise the number of runs first.");
+  const target: ScheduleTarget = input.target === undefined ? current.target ?? "agent" : input.target === "chat" ? "chat" : "agent";
+  db.prepare(`UPDATE agent_schedules SET kind = ?, title = ?, instructions = ?, next_run_at = ?, interval_minutes = ?, enabled = ?, model_id = ?, reasoning_preset_id = ?, tools = ?, updated_at = ?,
+      target = ?, conversation_id = ?, mode = ?, rule = ?, time_zone = ?, run_condition = ?, stop_condition = ?, ends_at = ?, max_runs = ?, run_count = ?, notify = ?, tool_state = ?, memo = ?,
+      end_reason = CASE WHEN ? THEN NULL ELSE end_reason END, defer_count = CASE WHEN ? THEN 0 ELSE defer_count END WHERE id = ? AND user_id = ?`)
+    .run(kind, input.title?.trim().slice(0, 200) || current.title, input.instructions?.trim().slice(0, 20_000) || current.instructions, next !== undefined ? new Date(next).toISOString() : null, rule?.type === "interval" ? rule.minutes : null, Number(enabled),
+      overrideText(input.modelId, current.modelId), overrideText(input.reasoningPresetId, current.reasoningPresetId), overrideTools(input.tools, current.tools), now(),
+      target, target === "chat" ? (input.conversationId === undefined ? current.conversationId ?? null : input.conversationId || null) : null, input.mode === undefined ? current.mode ?? "prompt" : input.mode === "wake" ? "wake" : "prompt",
+      rule ? JSON.stringify(rule) : null, timeZone, overrideText(input.runCondition, current.runCondition, 4000), overrideText(input.stopCondition, current.stopCondition, 4000), endsAt ?? null, maxRuns, runCount,
+      Number(input.notify === undefined ? current.notify !== false : input.notify), input.toolState === undefined ? (current.toolState ? JSON.stringify(current.toolState) : null) : input.toolState ? JSON.stringify(input.toolState) : null,
+      overrideText(input.memo, current.memo, 4000), Number(reviving), Number(reviving), id, userId);
   return getAgentSchedule(userId, id)!;
 }
 
 export function removeAgentSchedule(userId: string, id: string) {
-  return db.prepare("DELETE FROM agent_schedules WHERE id = ? AND user_id = ?").run(id, userId).changes > 0;
+  return db.transaction(() => {
+    db.prepare("DELETE FROM schedule_runs WHERE schedule_id = ? AND user_id = ?").run(id, userId);
+    return db.prepare("DELETE FROM agent_schedules WHERE id = ? AND user_id = ?").run(id, userId).changes > 0;
+  })();
 }
 
 /** Schedules due now, across every account. */
@@ -234,15 +318,38 @@ export function dueAgentSchedules(at = new Date()): Array<AgentSchedule & { user
   return (db.prepare("SELECT * FROM agent_schedules WHERE enabled = 1 AND next_run_at IS NOT NULL AND next_run_at <= ? ORDER BY next_run_at LIMIT 200").all(at.toISOString()) as Array<ScheduleRow & { user_id: string }>).map(row => ({ ...schedule(row), userId: row.user_id }));
 }
 
-/** Moves a schedule past this run: a one-time wakeup turns off, recurring work moves to its next slot after now. */
+/**
+ * Moves a schedule past this run: a one-time wakeup turns off, recurring work moves to its next slot after now. Work
+ * that reached its number of runs or its end time turns off too, with the reason.
+ */
 export function advanceAgentSchedule(id: string, at = Date.now()) {
   const row = db.prepare("SELECT * FROM agent_schedules WHERE id = ?").get(id) as ScheduleRow | undefined;
   if (!row) return;
-  if (row.kind === "once" || !row.interval_minutes) { db.prepare("UPDATE agent_schedules SET enabled = 0, last_run_at = ?, next_run_at = NULL, updated_at = ? WHERE id = ?").run(new Date(at).toISOString(), now(), id); return; }
-  const interval = row.interval_minutes * 60_000;
-  let next = Date.parse(row.next_run_at || new Date(at).toISOString());
-  while (next <= at) next += interval;
-  db.prepare("UPDATE agent_schedules SET next_run_at = ?, last_run_at = ?, updated_at = ? WHERE id = ?").run(new Date(next).toISOString(), new Date(at).toISOString(), now(), id);
+  const runCount = (row.run_count ?? 0) + 1, stamp = new Date(at).toISOString();
+  const stop = (reason: ScheduleEndReason) => db.prepare("UPDATE agent_schedules SET enabled = 0, last_run_at = ?, next_run_at = NULL, run_count = ?, end_reason = ?, defer_count = 0, updated_at = ? WHERE id = ?").run(stamp, runCount, reason, now(), id);
+  const rule = ruleOf(row);
+  if (row.kind === "once" || !rule) return stop("done");
+  if (row.max_runs && runCount >= row.max_runs) return stop("max_runs");
+  const next = nextOccurrence(rule, at, validTimeZone(row.time_zone), rule.type === "interval" && row.next_run_at ? Date.parse(row.next_run_at) : undefined);
+  if (next === undefined) return stop("done");
+  if (row.ends_at && next > Date.parse(row.ends_at)) return stop("ends_at");
+  db.prepare("UPDATE agent_schedules SET next_run_at = ?, last_run_at = ?, run_count = ?, defer_count = 0, updated_at = ? WHERE id = ?").run(new Date(next).toISOString(), stamp, runCount, now(), id);
+}
+
+/** Holds a due run back for a while (its chat is busy), without counting it as a run. */
+export function deferAgentSchedule(id: string, delayMs: number) {
+  db.prepare("UPDATE agent_schedules SET next_run_at = ?, defer_count = COALESCE(defer_count, 0) + 1, updated_at = ? WHERE id = ?").run(new Date(Date.now() + delayMs).toISOString(), now(), id);
+}
+
+/** Ends a schedule after this run: its stop condition was met, its chat is gone, or it failed for good. */
+export function endAgentSchedule(userId: string, id: string, reason: ScheduleEndReason) {
+  db.prepare("UPDATE agent_schedules SET enabled = 0, next_run_at = NULL, end_reason = ?, updated_at = ? WHERE id = ? AND user_id = ?").run(reason, now(), id, userId);
+}
+
+/** What the last run did, and the note it left for the next one. */
+export function recordScheduleOutcome(id: string, outcome: { status: ScheduleRunStatus; error?: string | null; memo?: string | null }) {
+  db.prepare(`UPDATE agent_schedules SET last_status = ?, last_error = ?${outcome.memo !== undefined ? ", memo = ?" : ""}, updated_at = ? WHERE id = ?`)
+    .run(...[outcome.status, outcome.error ?? null, ...(outcome.memo !== undefined ? [outcome.memo ? outcome.memo.slice(0, 4000) : null] : []), now(), id]);
 }
 
 // ---------------------------------------------------------------- subagent runs

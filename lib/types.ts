@@ -434,6 +434,8 @@ export interface StoredMessage {
   contextPrefix?: string;
   /** Agent chat only: the subagent run a notice or a subagent result came from. */
   agentRunId?: string;
+  /** A message a scheduled task put into the chat (its prompt or wake-up), and the reply it got. */
+  scheduledTask?: ScheduledTaskMark;
   /**
    * The reply's real context next to the donut's estimate of the same history when it ended: `real` is the next
    * request's input as the server measured it, `counted` the part the estimate took from token counters (answers,
@@ -446,6 +448,9 @@ export interface StoredMessage {
   attachments?: StoredAttachment[];
   createdAt: string;
 }
+
+/** Which scheduled task, and which of its runs, a chat message came from. */
+export type ScheduledTaskMark = { id: string; title: string; runId?: string; mode?: "prompt" | "wake" };
 
 export type ToolEventStatus = "calling" | "waiting" | "completed" | "error";
 
@@ -513,6 +518,12 @@ export interface Conversation {
   branches: ChatBranch[];
   createdAt: string;
   updatedAt: string;
+  /**
+   * The latest scheduled run that wrote into this chat, as the browser last saw it (not stored). A save that carries an
+   * older number gets back the scheduled messages it has not seen instead of dropping them; scheduledMerged says so.
+   */
+  scheduledSeq?: number;
+  scheduledMerged?: boolean;
 }
 
 export interface ConversationSummary {
