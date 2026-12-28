@@ -204,7 +204,8 @@ export interface McpConnection {
   /** OAuth sign-in through NeuralNetUI: the client and whether it is signed in (secrets and tokens never leave the server). */
   /** How the connection's tool definitions reach the model: as sent, length-capped, or on demand. */
   toolDefinitions: "full" | "trimmed" | "on_demand";
-  oauth?: { clientId: string; hasClientSecret: boolean; authorizationUrl: string; tokenUrl: string; scopes: string[]; signedIn: boolean; canRefresh: boolean; expiresAt?: string };
+  /** mode auto: discovered and registered by NeuralNetUI (issuer, once registered); client: typed in. */
+  oauth?: { mode: "auto" | "client"; clientId: string; hasClientSecret: boolean; authorizationUrl: string; tokenUrl: string; scopes: string[]; signedIn: boolean; canRefresh: boolean; expiresAt?: string; issuer?: string; registered?: boolean };
   createdAt: string;
   updatedAt: string;
 }

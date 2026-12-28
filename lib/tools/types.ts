@@ -61,6 +61,8 @@ export interface ToolRequestContext {
   agent?: { userId: string; mode: "main" | "sub"; runId?: string; autonomous: boolean };
   /** Set when a scheduled task started this reply: which task, and which of its runs. */
   scheduledRun?: { scheduleId: string; runId: string };
+  /** The model and reasoning preset the chat chose for this reply (a scheduled task made here can keep them). */
+  selection?: { modelId: string; reasoningPresetId?: string };
   /** The tool switches this request runs with (a scheduled task made here keeps them for its runs). */
   toolState?: ToolState;
 }

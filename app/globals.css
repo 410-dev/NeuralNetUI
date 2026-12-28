@@ -3129,3 +3129,12 @@ button.scheduled-mark:hover { color: var(--text); border-color: rgb(var(--accent
 }
 .harness-dialog.sched-dialog .sched-history > header { justify-content: flex-start; gap: 7px; }
 .sched-preset-row .subtle-action.active { box-shadow: inset 0 0 0 1px rgb(var(--accent-rgb) / .55); }
+.sched-model-row { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); gap: 10px; }
+.sched-row-text small.sched-row-model { color: var(--muted); }
+@media (max-width: 720px) { .sched-model-row { grid-template-columns: minmax(0, 1fr); } }
+.mcp-oauth-modes { display:flex;flex-wrap:wrap;gap:3px;padding:3px;border:1px solid var(--border);border-radius:var(--radius-pill);background:rgba(0,0,0,.22);align-self:flex-start; }
+.mcp-oauth-modes button { height:30px;padding:0 13px;border-radius:var(--radius-pill);background:transparent;color:var(--muted);font-size:12px;transition:background .18s,color .18s; }
+.mcp-oauth-modes button:hover { color:var(--text); }
+.mcp-oauth-modes button.active { background:rgba(255,255,255,.1);color:var(--text); }
+.mcp-oauth-help { margin:0;color:var(--dim);font-size:11px;line-height:1.6; }
+.mcp-oauth-help code { color:var(--muted);font-size:10.5px;overflow-wrap:anywhere; }

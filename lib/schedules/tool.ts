@@ -37,7 +37,7 @@ function forModel(schedule: AgentSchedule) {
     timing: scheduleTimingWords(schedule, false), time_zone: schedule.timeZone, next_runs: nextRuns(schedule).map(at => agentClock(new Date(at), schedule.timeZone)),
     ...(schedule.runCondition ? { run_if: schedule.runCondition } : {}), ...(schedule.stopCondition ? { stop_when: schedule.stopCondition } : {}),
     ...(schedule.endsAt ? { end_at: schedule.endsAt } : {}), ...(schedule.maxRuns ? { max_runs: schedule.maxRuns } : {}), runs_so_far: schedule.runCount ?? 0,
-    ...(schedule.lastStatus ? { last_status: schedule.lastStatus } : {}), ...(schedule.endReason ? { ended: schedule.endReason } : {}), ...(schedule.memo ? { note: schedule.memo } : {}),
+    model: schedule.modelId ? `pinned: ${schedule.modelId}` : "follows the chat's model", ...(schedule.lastStatus ? { last_status: schedule.lastStatus } : {}), ...(schedule.endReason ? { ended: schedule.endReason } : {}), ...(schedule.memo ? { note: schedule.memo } : {}),
   };
 }
 
@@ -66,6 +66,10 @@ function inputFromArgs(args: Record<string, unknown>, ctx: ToolContext, creating
     ...("end_at" in args ? { endsAt: str(args.end_at) ?? null } : {}), ...("max_runs" in args ? { maxRuns: num(args.max_runs) ?? null } : {}),
     ...(typeof args.notify === "boolean" ? { notify: args.notify } : {}), ...(typeof args.enabled === "boolean" ? { enabled: args.enabled } : {}),
   };
+  // Pinned by default when scheduling: the runs keep the model this reply ran on.
+  const pin = typeof args.pin_model === "boolean" ? args.pin_model : creating ? true : undefined;
+  if (pin === true && ctx.selection && !ctx.agent) Object.assign(input, { modelId: ctx.selection.modelId, reasoningPresetId: ctx.selection.reasoningPresetId ?? null });
+  if (pin === false) Object.assign(input, { modelId: null, reasoningPresetId: null });
   // Changing only the time of a one-time task keeps it one-time; a new `at` on a recurring one moves its next run.
   if (!creating && input.kind === "once" && !rule) delete input.kind;
   return input;
@@ -87,6 +91,7 @@ const TIMING_PROPERTIES = {
   end_at: { ...TIME, description: "No runs after this time." },
   max_runs: { type: "integer", minimum: 1, description: "End after this many runs." },
   notify: { type: "boolean", description: "Send the person a push notification with each result. Default true." },
+  pin_model: { type: "boolean", description: "Keep running on the model (and reasoning level) used in this reply, even if the chat switches models later. Default true when scheduling; false lets each run use the chat's model at that time." },
 };
 
 function specs(ctx: ToolContext): ToolSpec[] {
@@ -166,7 +171,7 @@ export const scheduledTasksProvider: ToolProvider = {
         // The chat's tool switches go with the task, so its runs can use what this reply could.
         ...(target !== "agent" && ctx.toolState ? { toolState: ctx.toolState } : {}),
       }, minimum);
-      return { result: { scheduled: true, task: forModel(created), ...(target === "agent" ? { note: "The personal agent runs it only while its automatic runs are switched on in the agent settings." } : {}) } };
+      return { result: { scheduled: true, task: forModel(created), ...(target === "agent" ? { note: "The personal agent runs it at its times; its results arrive in the agent chat." } : {}) } };
     }
     if (name === "update_scheduled_task") {
       const task = ownTask(ctx, String(args.id || ""));

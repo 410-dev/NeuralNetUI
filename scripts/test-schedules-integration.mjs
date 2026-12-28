@@ -74,7 +74,7 @@ try {
   assert.ok(!offered.includes('scheduled_task_control'), 'control is only offered in scheduled runs');
   let list = (await json('/api/schedules')).schedules;
   assert.equal(list.length, 1); const task = list[0];
-  assert.equal(task.target, 'chat'); assert.equal(task.conversationId, 'chat-a'); assert.equal(task.rule.type, 'interval'); assert.equal(task.timeZone, 'Asia/Seoul'); assert.equal(task.runCondition, 'there is something new'); assert.ok(task.nextRuns.length >= 1);
+  assert.equal(task.target, 'chat'); assert.equal(task.conversationId, 'chat-a'); assert.equal(task.modelId, 'base', 'a task the chat model schedules is pinned to that model'); assert.equal(task.rule.type, 'interval'); assert.equal(task.timeZone, 'Asia/Seoul'); assert.equal(task.runCondition, 'there is something new'); assert.ok(task.nextRuns.length >= 1);
   assert.equal((await json('/api/schedules/pulse?conversationId=chat-a')).chatTasks, 1);
 
   // Run 1: the run arrives as a marked message, the model leaves a note.
@@ -131,7 +131,16 @@ try {
   // A deleted chat ends its tasks at their next run.
   await json('/api/conversations/chat-a', 'DELETE'); forceDue(task.id);
   await waitFor(async () => (await json(`/api/schedules/${task.id}`)).schedule.endReason === 'chat_deleted', 'deleted chat ends the task');
-  await json('/api/schedules', 'DELETE', { ids: [task.id, created.id] });
+  // A pinned model that is gone fails the run instead of using another model.
+  const pinned = (await json('/api/schedules', 'POST', { title: 'Pinned', instructions: 'PING-RUN pinned', target: 'chat', conversationId: null, kind: 'once', at: new Date(Date.now() + 3600_000).toISOString(), modelId: 'gone-model', timeZone: 'UTC' })).schedule;
+  forceDue(pinned.id);
+  await waitFor(async () => { const value = await json(`/api/schedules/${pinned.id}`); return value.schedule.lastStatus === 'failed' && /gone-model/.test(value.schedule.lastError || '') && value; }, 'pinned model refuses to fall back');
+  // Agent tasks run on the schedule clock even though the agent's automatic runs are off (a new agent starts with them off).
+  const agentTask = (await json('/api/schedules', 'POST', { title: 'Agent job', instructions: 'check things', target: 'agent', kind: 'once', at: new Date(Date.now() + 3600_000).toISOString(), timeZone: 'UTC' })).schedule;
+  forceDue(agentTask.id);
+  await waitFor(async () => (await json(`/api/schedules/${agentTask.id}`)).runs.length > 0, 'agent task queued a subagent run');
+  assert.equal((await json('/api/agent')).settings.enabled, false);
+  await json('/api/schedules', 'DELETE', { ids: [task.id, created.id, pinned.id, agentTask.id] });
   assert.equal((await json('/api/schedules')).schedules.length, 0);
-  console.log('PASS: chat tool scheduling, scheduled runs with note/skip/finish, stale-save merge, calendar/new-chat/run-now, validation, deleted chat');
+  console.log('PASS: separate clock, model pinning (strict), agent tasks without automatic runs, chat tool scheduling, scheduled runs with note/skip/finish, stale-save merge, calendar/new-chat/run-now, validation, deleted chat');
 } catch (error) { console.error(logs.slice(-6000)); throw error; } finally { child.kill(); mock.close(); }

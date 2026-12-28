@@ -12,10 +12,13 @@ import { readApiResponse } from "@/lib/client-response";
 import { MCP_OAUTH_CALLBACK_PATH, mcpOAuthPreset } from "@/lib/mcp-oauth-presets";
 
 type McpDraft = { id?: string; name: string; description: string; url: string; authType: McpAuthType; credential: string; enabled: boolean; toolTimeoutSeconds: string; hasCredential?: boolean;
+  /** auto: discover and register (standard MCP); client: a client typed in; token: a pasted access token. */
+  oauthMode: "auto" | "client" | "token";
   oauthClientId: string; oauthClientSecret: string; oauthAuthorizationUrl: string; oauthTokenUrl: string; oauthScopes: string; toolDefinitions: "full" | "trimmed" | "on_demand" };
 const MIN_TOOL_TIMEOUT = 5, MAX_TOOL_TIMEOUT = 600, DEFAULT_TOOL_TIMEOUT = 20;
-const emptyDraft = (): McpDraft => ({ name: "", description: "", url: "", authType: "none", credential: "", enabled: true, toolTimeoutSeconds: String(DEFAULT_TOOL_TIMEOUT), oauthClientId: "", oauthClientSecret: "", oauthAuthorizationUrl: "", oauthTokenUrl: "", oauthScopes: "", toolDefinitions: "trimmed" });
+const emptyDraft = (): McpDraft => ({ name: "", description: "", url: "", authType: "none", credential: "", enabled: true, toolTimeoutSeconds: String(DEFAULT_TOOL_TIMEOUT), oauthMode: "auto", oauthClientId: "", oauthClientSecret: "", oauthAuthorizationUrl: "", oauthTokenUrl: "", oauthScopes: "", toolDefinitions: "trimmed" });
 const draftFrom = (connection: McpConnection): McpDraft => ({ ...emptyDraft(), ...connection, description: connection.description || "", credential: "", toolTimeoutSeconds: String(connection.toolTimeoutSeconds ?? DEFAULT_TOOL_TIMEOUT),
+  oauthMode: connection.oauth ? connection.oauth.mode : connection.authType === "oauth" ? "token" : "auto",
   oauthClientId: connection.oauth?.clientId || "", oauthAuthorizationUrl: connection.oauth?.authorizationUrl || "", oauthTokenUrl: connection.oauth?.tokenUrl || "", oauthScopes: (connection.oauth?.scopes || []).join("\n") });
 /** A known server (Google's Workspace MCP servers) fills the OAuth endpoints and scopes left blank. */
 function withPreset(draft: McpDraft): McpDraft {
@@ -23,7 +26,8 @@ function withPreset(draft: McpDraft): McpDraft {
   if (!draft.id && mcpOAuthPreset(draft.url)?.scopes.length && draft.toolDefinitions === "trimmed") draft = { ...draft, toolDefinitions: "on_demand" };
   const preset = draft.authType === "oauth" ? mcpOAuthPreset(draft.url) : undefined;
   if (!preset) return draft;
-  return { ...draft, oauthAuthorizationUrl: draft.oauthAuthorizationUrl || preset.authorizationUrl, oauthTokenUrl: draft.oauthTokenUrl || preset.tokenUrl, oauthScopes: draft.oauthScopes || preset.scopes.join("\n") };
+  // Google has no client registration: its servers need a client of the person's own.
+  return { ...draft, oauthMode: draft.oauthMode === "auto" ? "client" : draft.oauthMode, oauthAuthorizationUrl: draft.oauthAuthorizationUrl || preset.authorizationUrl, oauthTokenUrl: draft.oauthTokenUrl || preset.tokenUrl, oauthScopes: draft.oauthScopes || preset.scopes.join("\n") };
 }
 
 const policies:McpToolPolicy[]=["blocked","always_ask","session_ask","always_allow"];
@@ -44,13 +48,17 @@ function McpConnectionDialog({ ko, initial, onClose, onSaved }: { ko: boolean; i
   const toolTimeoutSeconds = Number(draft.toolTimeoutSeconds);
   const timeoutValid = Number.isInteger(toolTimeoutSeconds) && toolTimeoutSeconds >= MIN_TOOL_TIMEOUT && toolTimeoutSeconds <= MAX_TOOL_TIMEOUT;
   // OAuth with a client signs in through NeuralNetUI; OAuth without one takes a pasted access token, as before.
-  const oauthClient = draft.authType === "oauth" && Boolean(draft.oauthClientId.trim());
-  const { oauthClientId, oauthClientSecret, oauthAuthorizationUrl, oauthTokenUrl, oauthScopes, ...base } = draft;
-  const payload = { ...base, credential: draft.credential.trim(), toolTimeoutSeconds,
-    ...(oauthClient ? { oauth: { clientId: oauthClientId.trim(), clientSecret: oauthClientSecret.trim(), authorizationUrl: oauthAuthorizationUrl.trim(), tokenUrl: oauthTokenUrl.trim(), scopes: oauthScopes.split(/[\s,]+/).map(item => item.trim()).filter(Boolean) } } : {}) };
-  const credentialNeeded = draft.authType !== "none" && !oauthClient && !draft.credential.trim() && !draft.hasCredential;
+  const oauthAuto = draft.authType === "oauth" && draft.oauthMode === "auto";
+  const oauthClient = draft.authType === "oauth" && draft.oauthMode === "client";
+  const oauthSignIn = oauthAuto || oauthClient;
+  const { oauthMode: _mode, oauthClientId, oauthClientSecret, oauthAuthorizationUrl, oauthTokenUrl, oauthScopes, ...base } = draft;
+  const payload = { ...base, credential: oauthSignIn ? "" : draft.credential.trim(), toolTimeoutSeconds,
+    ...(oauthAuto ? { oauth: { mode: "auto" } } : {}),
+    ...(oauthClient ? { oauth: { mode: "client", clientId: oauthClientId.trim(), clientSecret: oauthClientSecret.trim(), authorizationUrl: oauthAuthorizationUrl.trim(), tokenUrl: oauthTokenUrl.trim(), scopes: oauthScopes.split(/[\s,]+/).map(item => item.trim()).filter(Boolean) } } : {}) };
+  const credentialNeeded = draft.authType !== "none" && !oauthSignIn && !draft.credential.trim() && !(draft.hasCredential && !saved?.oauth);
   const redirectUri = typeof window === "undefined" ? "" : `${window.location.origin}${MCP_OAUTH_CALLBACK_PATH}`;
-  const secretNeeded = oauthClient && !draft.oauthClientSecret.trim() && !saved?.oauth?.hasClientSecret;
+  // A public client (PKCE only) has no secret; confidential ones (Google) need theirs, which their server says when missing.
+  const secretNeeded = false;
   async function persist() {
     const response = await fetch(saved ? `/api/mcp-connections/${saved.id}` : "/api/mcp-connections", { method: saved ? "PUT" : "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
     const body = await readApiResponse<{ connection: McpConnection }>(response, ko ? "ko" : "en");
@@ -81,7 +89,7 @@ function McpConnectionDialog({ ko, initial, onClose, onSaved }: { ko: boolean; i
     } catch (error) { if (popup && !popup.closed) popup.close(); setNotice(error instanceof Error ? error.message : String(error)); }
     finally { setSigningIn(false); }
   }
-  const valid = Boolean(draft.name.trim() && draft.url.trim() && !credentialNeeded && timeoutValid && (!oauthClient || (draft.oauthAuthorizationUrl.trim() && draft.oauthTokenUrl.trim())));
+  const valid = Boolean(draft.name.trim() && draft.url.trim() && !credentialNeeded && timeoutValid && (!oauthClient || (draft.oauthClientId.trim() && draft.oauthAuthorizationUrl.trim() && draft.oauthTokenUrl.trim())));
   async function test() {
     if (!valid) return;
     setTesting(true); setNotice("");
@@ -110,16 +118,18 @@ function McpConnectionDialog({ ko, initial, onClose, onSaved }: { ko: boolean; i
       <label className="field"><span>{ko ? "연결 URL" : "Connection URL"}</span><input required type="url" value={draft.url} onChange={event=>setDraft(current=>withPreset({...current,url:event.target.value}))} placeholder="https://example.com/mcp"/><small>{ko ? "Streamable HTTP를 지원하는 MCP 엔드포인트를 입력하세요." : "Enter an MCP endpoint that supports Streamable HTTP."}</small></label>
       <label className="field"><span>{ko ? "인증" : "Authentication"}</span><SelectMenu label={ko ? "인증" : "Authentication"} value={draft.authType} options={[{value:"oauth",label:"OAuth"},{value:"api_key",label:ko?"API Key":"API key"},{value:"none",label:ko?"인증 없음":"No authentication"}]} onChange={value=>setDraft(current=>withPreset({...current,authType:value as McpAuthType,credential:value==="none"?"":current.credential}))}/></label>
       {draft.authType==="oauth"&&<div className="mcp-oauth-box">
-        <div className="form-grid"><label className="field"><span>{ko?"클라이언트 ID":"Client ID"}</span><input autoComplete="off" value={draft.oauthClientId} onChange={event=>setDraft(current=>({...current,oauthClientId:event.target.value}))} placeholder="1234-abc.apps.googleusercontent.com"/></label>
-          <label className="field"><span>{ko?"클라이언트 시크릿":"Client secret"}</span><input type="password" autoComplete="off" value={draft.oauthClientSecret} onChange={event=>setDraft(current=>({...current,oauthClientSecret:event.target.value}))} placeholder={saved?.oauth?.hasClientSecret?(ko?"저장된 값 유지":"Keep saved value"):"••••••••"}/></label></div>
-        {oauthClient&&<><div className="form-grid"><label className="field"><span>{ko?"인증 주소":"Authorization URL"}</span><input value={draft.oauthAuthorizationUrl} onChange={event=>setDraft(current=>({...current,oauthAuthorizationUrl:event.target.value}))} placeholder="https://…/authorize"/></label>
+        <div className="mcp-oauth-modes" role="radiogroup" aria-label={ko?"OAuth 방식":"OAuth method"}>{([["auto",ko?"자동 등록 (권장)":"Automatic (recommended)"],["client",ko?"클라이언트 직접 입력":"Own client"],["token",ko?"토큰 붙여넣기":"Paste a token"]] as const).map(([mode,label])=><button key={mode} type="button" role="radio" aria-checked={draft.oauthMode===mode} className={draft.oauthMode===mode?"active":""} onClick={()=>setDraft(current=>({...current,oauthMode:mode}))}>{label}</button>)}</div>
+        {oauthAuto&&<p className="mcp-oauth-help">{ko?"MCP 서버가 알려 주는 인증 서버를 찾아 NeuralNetUI를 클라이언트로 등록한 뒤 로그인합니다. 클라이언트 ID나 토큰을 넣을 필요가 없고, 토큰은 자동으로 갱신됩니다. 표준 MCP 인증(동적 클라이언트 등록)을 지원하는 서버에서 쓸 수 있습니다.":"Finds the authorization server the MCP server names, registers NeuralNetUI as a client and signs in. No client ID or token to enter, and tokens renew themselves. Works with servers that support standard MCP authorization (dynamic client registration)."}{saved?.oauth?.mode==="auto"&&saved.oauth.issuer?<><br/>{ko?"인증 서버":"Authorization server"}: <code>{saved.oauth.issuer}</code></>:null}</p>}
+        {oauthClient&&<><div className="form-grid"><label className="field"><span>{ko?"클라이언트 ID":"Client ID"}</span><input autoComplete="off" value={draft.oauthClientId} onChange={event=>setDraft(current=>({...current,oauthClientId:event.target.value}))} placeholder="1234-abc.apps.googleusercontent.com"/></label>
+          <label className="field"><span>{ko?"클라이언트 시크릿 (선택)":"Client secret (optional)"}</span><input type="password" autoComplete="off" value={draft.oauthClientSecret} onChange={event=>setDraft(current=>({...current,oauthClientSecret:event.target.value}))} placeholder={saved?.oauth?.hasClientSecret?(ko?"저장된 값 유지":"Keep saved value"):"••••••••"}/></label></div>
+          <div className="form-grid"><label className="field"><span>{ko?"인증 주소":"Authorization URL"}</span><input value={draft.oauthAuthorizationUrl} onChange={event=>setDraft(current=>({...current,oauthAuthorizationUrl:event.target.value}))} placeholder="https://…/authorize"/></label>
           <label className="field"><span>{ko?"토큰 주소":"Token URL"}</span><input value={draft.oauthTokenUrl} onChange={event=>setDraft(current=>({...current,oauthTokenUrl:event.target.value}))} placeholder="https://…/token"/></label></div>
         <label className="field"><span>{ko?"권한 범위 (scope)":"Scopes"}</span><textarea rows={3} spellCheck={false} value={draft.oauthScopes} onChange={event=>setDraft(current=>({...current,oauthScopes:event.target.value}))}/><small>{ko?"한 줄에 하나씩. Google Gmail·Calendar MCP 주소를 넣으면 인증·토큰 주소와 권한이 자동으로 채워집니다.":"One per line. Google's Gmail and Calendar MCP URLs fill in the endpoints and scopes."}</small></label>
-        <div className="field"><span>{ko?"리디렉션 URI (OAuth 클라이언트에 등록)":"Redirect URI (register it on the OAuth client)"}</span><div className="mcp-oauth-redirect"><code>{redirectUri}</code><button type="button" className="subtle-action" onClick={()=>void navigator.clipboard?.writeText(redirectUri)}><Copy size={13}/>{ko?"복사":"Copy"}</button></div></div>
-        <div className="mcp-oauth-status"><span>{saved?.oauth?.signedIn?(ko?`로그인됨${saved.oauth.canRefresh?" · 자동 갱신":" · 갱신 토큰 없음(만료되면 다시 로그인)"}`:`Signed in${saved.oauth.canRefresh?" · renews itself":" · no refresh token (sign in again when it expires)"}`):(ko?"로그인 필요":"Not signed in")}</span>
-          <button type="button" className="secondary-button" disabled={!valid||secretNeeded||signingIn||busy} onClick={()=>void signIn()}>{signingIn?<LoaderCircle className="spin" size={15}/>:<LogIn size={15}/>} {saved?.oauth?.signedIn?(ko?"다시 로그인":"Sign in again"):(ko?"저장하고 로그인":"Save and sign in")}</button></div></>}
+        <div className="field"><span>{ko?"리디렉션 URI (OAuth 클라이언트에 등록)":"Redirect URI (register it on the OAuth client)"}</span><div className="mcp-oauth-redirect"><code>{redirectUri}</code><button type="button" className="subtle-action" onClick={()=>void navigator.clipboard?.writeText(redirectUri)}><Copy size={13}/>{ko?"복사":"Copy"}</button></div></div></>}
+        {oauthSignIn&&<div className="mcp-oauth-status"><span>{saved?.oauth?.signedIn&&saved.oauth.mode===draft.oauthMode?(ko?`로그인됨${saved.oauth.canRefresh?" · 자동 갱신":" · 갱신 토큰 없음(만료되면 다시 로그인)"}`:`Signed in${saved.oauth.canRefresh?" · renews itself":" · no refresh token (sign in again when it expires)"}`):(ko?"로그인 필요":"Not signed in")}</span>
+          <button type="button" className="secondary-button" disabled={!valid||secretNeeded||signingIn||busy} onClick={()=>void signIn()}>{signingIn?<LoaderCircle className="spin" size={15}/>:<LogIn size={15}/>} {saved?.oauth?.signedIn&&saved.oauth.mode===draft.oauthMode?(ko?"다시 로그인":"Sign in again"):(ko?"저장하고 로그인":"Save and sign in")}</button></div>}
       </div>}
-      {draft.authType!=="none"&&!oauthClient&&<label className="field"><span>{credentialLabel}</span><input type="password" autoComplete="off" required={!draft.hasCredential} value={draft.credential} onChange={event=>setDraft(current=>({...current,credential:event.target.value}))} placeholder={draft.hasCredential?(ko?"저장된 값 유지":"Keep saved value"):"••••••••"}/><small>{draft.authType==="oauth"?(ko?"발급된 OAuth 액세스 토큰을 Bearer 인증으로 전송합니다. 클라이언트 ID를 넣으면 NeuralNetUI가 직접 로그인하고 토큰을 갱신합니다.":"The issued OAuth access token is sent as Bearer authentication. Enter a client ID to have NeuralNetUI sign in and renew the token."):(ko?"API 키를 Bearer 인증으로 전송합니다.":"The API key is sent as Bearer authentication.")}</small></label>}
+      {draft.authType!=="none"&&!oauthSignIn&&<label className="field"><span>{credentialLabel}</span><input type="password" autoComplete="off" required={!draft.hasCredential} value={draft.credential} onChange={event=>setDraft(current=>({...current,credential:event.target.value}))} placeholder={draft.hasCredential?(ko?"저장된 값 유지":"Keep saved value"):"••••••••"}/><small>{draft.authType==="oauth"?(ko?"이미 발급받은 OAuth 액세스 토큰을 Bearer 인증으로 보냅니다. 만료되면 직접 바꿔 넣어야 합니다. 보통은 자동 등록을 쓰세요.":"Sends an access token you already have as Bearer authentication; replace it yourself when it expires. Automatic registration is usually better."):(ko?"API 키를 Bearer 인증으로 전송합니다.":"The API key is sent as Bearer authentication.")}</small></label>}
       <label className="field"><span>{ko?"도구 정의 전달 방식":"Tool definitions sent to the model"}</span><SelectMenu label={ko?"도구 정의 전달 방식":"Tool definitions"} value={draft.toolDefinitions} options={[{value:"trimmed",label:ko?"길이 제한 (기본)":"Length-capped (default)"},{value:"on_demand",label:ko?"필요할 때만":"On demand"},{value:"full",label:ko?"전체":"Full"}]} onChange={value=>setDraft(current=>({...current,toolDefinitions:value as McpDraft["toolDefinitions"]}))}/><small>{draft.toolDefinitions==="on_demand"
         ?(ko?"요청마다 도구 이름과 한 줄 설명만 보냅니다. 모델이 쓰려는 도구의 전체 설명과 입력 형식은 get_tool_details로 그때 받아 봅니다(처음 쓰는 도구마다 한 번 더 왕복). 도구가 많고 설명이 긴 서버(Google Gmail·Calendar 등)에 알맞습니다.":"Only names and one-line summaries go with each request; the model reads a tool's full description and arguments with get_tool_details when it needs them (one extra round trip per tool). Suits servers with many, long tools such as Google Gmail and Calendar.")
         :draft.toolDefinitions==="full"?(ko?"서버가 보낸 설명과 입력 형식을 그대로 보냅니다.":"Descriptions and argument schemas go as the server sends them.")

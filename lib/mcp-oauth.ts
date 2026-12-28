@@ -9,50 +9,201 @@ export class McpOAuthError extends Error {
 }
 
 /**
- * OAuth 2.0 sign-in for MCP connections (authorization code with PKCE). The account's client id and secret are stored
- * with the connection; after the person signs in, the access token is kept in the connection's credential and the
- * refresh token in its OAuth record, and the access token is renewed shortly before it expires. Nothing here is shown
- * to the browser except whether the connection is signed in.
+ * OAuth 2.1 sign-in for MCP connections (authorization code with PKCE), in two ways:
+ *
+ * - auto: what MCP clients do by default. NeuralNetUI finds the server's authorization server from the MCP URL
+ *   (protected resource metadata, RFC 9728, from the 401's WWW-Authenticate or the well-known path; then the
+ *   authorization server metadata, RFC 8414 / OpenID discovery), registers itself as a client there (dynamic client
+ *   registration, RFC 7591) with the redirect URI the person sees, and names the MCP server as the resource
+ *   (RFC 8707). Nothing has to be typed in. A new redirect URI (another address) registers again.
+ * - client: the person gives a client id (and secret) and the endpoints, for servers without registration (Google).
+ *
+ * After sign-in the access token is kept in the connection's credential and the refresh token in its OAuth record, and
+ * the access token is renewed shortly before it expires. Nothing here is shown to the browser except the sign-in state.
  */
-export type McpOAuthConfig = { clientId: string; clientSecret?: string; authorizationUrl: string; tokenUrl: string; scopes: string[]; refreshToken?: string; expiresAt?: number; account?: string };
+export type McpOAuthConfig = {
+  clientId: string; clientSecret?: string; authorizationUrl: string; tokenUrl: string; scopes: string[];
+  refreshToken?: string; expiresAt?: number; account?: string;
+  /** Discovered and registered by NeuralNetUI rather than typed in. */
+  auto?: boolean;
+  /** The MCP server as the resource the tokens are for (auto). */
+  resource?: string;
+  /** The authorization server that issued the client (auto). */
+  issuer?: string;
+  /** The redirect URI the client was registered with (auto). */
+  redirectUri?: string;
+  registrationUrl?: string;
+  /** How the token endpoint wants the client to authenticate. */
+  tokenAuthMethod?: "none" | "client_secret_post" | "client_secret_basic";
+};
 type Pending = { userId: string; connectionId: string; verifier: string; redirectUri: string; expiresAt: number };
-declare global { var neuralMcpOAuth: { pending: Map<string, Pending>; refreshing: Map<string, Promise<string>> } | undefined; }
-const state = globalThis.neuralMcpOAuth ??= { pending: new Map(), refreshing: new Map() };
-const PENDING_MS = 10 * 60_000, REFRESH_MARGIN_MS = 90_000;
+/** Checks that a URL is one this account may reach (the MCP network rules); set by lib/mcp.ts. */
+type NetworkGuard = (userId: string, url: string) => Promise<void>;
+type OAuthState = { pending: Map<string, Pending>; refreshing: Map<string, Promise<string>>; guard?: NetworkGuard };
+declare global { var neuralMcpOAuth: OAuthState | undefined; }
+const state: OAuthState = globalThis.neuralMcpOAuth ??= { pending: new Map(), refreshing: new Map() };
+const PENDING_MS = 10 * 60_000, REFRESH_MARGIN_MS = 90_000, FETCH_MS = 15_000;
+
+export function configureOAuthNetwork(guard: NetworkGuard) { state.guard = guard; }
 
 export function readOAuthConfig(raw: unknown): McpOAuthConfig | undefined {
   if (typeof raw !== "string" || !raw) return undefined;
   try {
     const value = JSON.parse(raw) as Partial<McpOAuthConfig>;
-    if (!value.clientId || !value.authorizationUrl || !value.tokenUrl) return undefined;
-    return { clientId: value.clientId, clientSecret: value.clientSecret || undefined, authorizationUrl: value.authorizationUrl, tokenUrl: value.tokenUrl, scopes: Array.isArray(value.scopes) ? value.scopes.filter(item => typeof item === "string") : [],
-      refreshToken: value.refreshToken || undefined, expiresAt: typeof value.expiresAt === "number" ? value.expiresAt : undefined, account: value.account || undefined };
+    // An automatic record exists before discovery and registration have filled it in.
+    if (!value.auto && (!value.clientId || !value.authorizationUrl || !value.tokenUrl)) return undefined;
+    const method = value.tokenAuthMethod === "none" || value.tokenAuthMethod === "client_secret_post" || value.tokenAuthMethod === "client_secret_basic" ? value.tokenAuthMethod : undefined;
+    return { clientId: value.clientId || "", clientSecret: value.clientSecret || undefined, authorizationUrl: value.authorizationUrl || "", tokenUrl: value.tokenUrl || "", scopes: Array.isArray(value.scopes) ? value.scopes.filter(item => typeof item === "string") : [],
+      refreshToken: value.refreshToken || undefined, expiresAt: typeof value.expiresAt === "number" ? value.expiresAt : undefined, account: value.account || undefined,
+      ...(value.auto ? { auto: true } : {}), ...(value.resource ? { resource: value.resource } : {}), ...(value.issuer ? { issuer: value.issuer } : {}), ...(value.redirectUri ? { redirectUri: value.redirectUri } : {}),
+      ...(value.registrationUrl ? { registrationUrl: value.registrationUrl } : {}), ...(method ? { tokenAuthMethod: method } : {}) };
   } catch { return undefined; }
+}
+
+function store(connectionId: string, config: McpOAuthConfig, credential?: string) {
+  if (credential === undefined) db.prepare("UPDATE mcp_connections SET oauth=?, updated_at=? WHERE id=?").run(JSON.stringify(config), new Date().toISOString(), connectionId);
+  else db.prepare("UPDATE mcp_connections SET credential=?, oauth=?, updated_at=? WHERE id=?").run(credential, JSON.stringify(config), new Date().toISOString(), connectionId);
 }
 
 function saveTokens(connectionId: string, config: McpOAuthConfig, tokens: { access_token: string; refresh_token?: string; expires_in?: number }) {
   const next: McpOAuthConfig = { ...config, refreshToken: tokens.refresh_token || config.refreshToken, expiresAt: Date.now() + Math.max(60, Number(tokens.expires_in) || 3600) * 1000 };
-  db.prepare("UPDATE mcp_connections SET credential=?, oauth=?, updated_at=? WHERE id=?").run(tokens.access_token, JSON.stringify(next), new Date().toISOString(), connectionId);
+  store(connectionId, next, tokens.access_token);
   return next;
 }
 
-async function tokenRequest(config: McpOAuthConfig, params: Record<string, string>) {
-  const body = new URLSearchParams({ client_id: config.clientId, ...(config.clientSecret ? { client_secret: config.clientSecret } : {}), ...params });
-  const response = await fetch(config.tokenUrl, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" }, body, signal: AbortSignal.timeout(20_000), redirect: "error" });
+/** A fetch to an OAuth endpoint: checked against the account's network rules, no redirects, bounded in time. */
+async function oauthFetch(userId: string, url: string, init: RequestInit = {}) {
+  await state.guard?.(userId, url);
+  return fetch(url, { ...init, redirect: "error", signal: AbortSignal.timeout(FETCH_MS), headers: { Accept: "application/json", ...init.headers } });
+}
+
+const isLoopback = (host: string) => ["localhost", "127.0.0.1", "[::1]", "::1"].includes(host);
+/** Discovered endpoints must be HTTPS (plain HTTP only on this machine, for local servers). */
+function endpoint(value: unknown, label: string): string {
+  if (typeof value !== "string" || !value) throw new McpOAuthError(`MCP 서버의 OAuth 정보에 ${label}가 없습니다.`, 400);
+  let url: URL;
+  try { url = new URL(value); } catch { throw new McpOAuthError(`MCP 서버가 알려 준 ${label}가 올바른 주소가 아닙니다.`, 400); }
+  if (url.username || url.password || !(url.protocol === "https:" || (url.protocol === "http:" && isLoopback(url.hostname)))) throw new McpOAuthError(`MCP 서버가 알려 준 ${label}는 HTTPS여야 합니다.`, 400);
+  return value;
+}
+
+/** `resource_metadata` and `scope` from a 401's WWW-Authenticate: Bearer challenge. */
+export function parseBearerChallenge(header: string | null) {
+  if (!header) return {};
+  const values: Record<string, string> = {};
+  for (const match of header.matchAll(/([a-zA-Z_]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^\s,]+))/g)) values[match[1].toLowerCase()] = (match[2] ?? match[3] ?? "").replace(/\\(.)/g, "$1");
+  return { resourceMetadata: values.resource_metadata, scope: values.scope };
+}
+
+async function readJson(userId: string, url: string): Promise<Record<string, unknown> | undefined> {
+  try {
+    const response = await oauthFetch(userId, url);
+    if (!response.ok) return undefined;
+    const value = await response.json();
+    return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+  } catch (error) { if (error instanceof McpOAuthError || (error as { status?: number })?.status === 403) throw error; return undefined; }
+}
+
+/** Well-known locations for a URL with a path: the path goes after the well-known name (RFC 8414 §3.1, RFC 9728 §3.1). */
+function wellKnown(base: URL, name: string) {
+  const path = base.pathname.replace(/\/+$/, "");
+  return [...(path ? [`${base.origin}/.well-known/${name}${path}`] : []), `${base.origin}/.well-known/${name}`];
+}
+
+export type DiscoveredOAuth = { resource: string; issuer: string; authorizationUrl: string; tokenUrl: string; registrationUrl?: string; scopes: string[]; tokenAuthMethods: string[] };
+
+/** Finds the authorization server of an MCP server and its endpoints. */
+export async function discoverOAuth(userId: string, mcpUrl: string): Promise<DiscoveredOAuth> {
+  const target = new URL(mcpUrl);
+  // The server's own answer without a token names its metadata; servers that do not still publish it at the well-known path.
+  let challenge: ReturnType<typeof parseBearerChallenge> = {};
+  try {
+    const probe = await oauthFetch(userId, mcpUrl, { method: "POST", headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "NeuralNetUI", version: "3.0.0" } } }) });
+    if (probe.status === 401) challenge = parseBearerChallenge(probe.headers.get("www-authenticate"));
+    await probe.body?.cancel().catch(() => undefined);
+  } catch (error) { if (error instanceof McpOAuthError || (error as { status?: number })?.status === 403) throw error; }
+  let resourceMeta: Record<string, unknown> | undefined;
+  for (const url of [...(challenge.resourceMetadata ? [challenge.resourceMetadata] : []), ...wellKnown(target, "oauth-protected-resource")]) {
+    resourceMeta = await readJson(userId, url);
+    if (resourceMeta && Array.isArray(resourceMeta.authorization_servers) && resourceMeta.authorization_servers.length) break;
+    resourceMeta = undefined;
+  }
+  // Older servers (2025-03-26) act as their own authorization server at the MCP server's origin.
+  const issuer = resourceMeta ? endpoint((resourceMeta.authorization_servers as unknown[])[0], "인증 서버 주소") : target.origin;
+  const issuerUrl = new URL(issuer);
+  let serverMeta: Record<string, unknown> | undefined;
+  for (const url of [...wellKnown(issuerUrl, "oauth-authorization-server"), ...wellKnown(issuerUrl, "openid-configuration"), ...(issuerUrl.pathname.replace(/\/+$/, "") ? [`${issuer.replace(/\/+$/, "")}/.well-known/openid-configuration`] : [])]) {
+    serverMeta = await readJson(userId, url);
+    if (serverMeta?.authorization_endpoint && serverMeta.token_endpoint) break;
+    serverMeta = undefined;
+  }
+  if (!serverMeta && !resourceMeta) serverMeta = { authorization_endpoint: `${target.origin}/authorize`, token_endpoint: `${target.origin}/token`, registration_endpoint: `${target.origin}/register` };
+  if (!serverMeta) throw new McpOAuthError("MCP 서버의 인증 서버 정보를 찾지 못했습니다. 고급에서 클라이언트 ID와 주소를 직접 입력해 주세요.", 400);
+  const scopes = challenge.scope ? challenge.scope.split(/\s+/).filter(Boolean) : Array.isArray(resourceMeta?.scopes_supported) ? (resourceMeta!.scopes_supported as unknown[]).filter((item): item is string => typeof item === "string") : [];
+  return {
+    resource: typeof resourceMeta?.resource === "string" && resourceMeta.resource ? resourceMeta.resource : `${target.origin}${target.pathname}`,
+    issuer, authorizationUrl: endpoint(serverMeta.authorization_endpoint, "인증 주소"), tokenUrl: endpoint(serverMeta.token_endpoint, "토큰 주소"),
+    ...(serverMeta.registration_endpoint ? { registrationUrl: endpoint(serverMeta.registration_endpoint, "클라이언트 등록 주소") } : {}),
+    scopes: scopes.slice(0, 50),
+    tokenAuthMethods: Array.isArray(serverMeta.token_endpoint_auth_methods_supported) ? (serverMeta.token_endpoint_auth_methods_supported as unknown[]).filter((item): item is string => typeof item === "string") : [],
+  };
+}
+
+/** Registers NeuralNetUI as a client of the authorization server (RFC 7591): a public client with PKCE when allowed. */
+async function registerClient(userId: string, found: DiscoveredOAuth, redirectUri: string) {
+  if (!found.registrationUrl) throw new McpOAuthError("이 MCP 서버는 자동 클라이언트 등록을 지원하지 않습니다. 고급에서 클라이언트 ID와 주소를 직접 입력해 주세요.", 400);
+  const methods = found.tokenAuthMethods;
+  const method = !methods.length || methods.includes("none") ? "none" : methods.includes("client_secret_post") ? "client_secret_post" : "client_secret_basic";
+  const response = await oauthFetch(userId, found.registrationUrl, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({
+    client_name: "NeuralNetUI", redirect_uris: [redirectUri], grant_types: ["authorization_code", "refresh_token"], response_types: ["code"], token_endpoint_auth_method: method,
+    ...(found.scopes.length ? { scope: found.scopes.join(" ") } : {}),
+  }) });
+  const payload = await response.json().catch(() => ({})) as Record<string, unknown>;
+  if (!response.ok || typeof payload.client_id !== "string" || !payload.client_id) {
+    const reason = [payload.error, payload.error_description].filter(item => typeof item === "string").join(": ") || `HTTP ${response.status}`;
+    const hint = /redirect/i.test(reason) && redirectUri.startsWith("http://") ? " 이 서버는 HTTPS 주소(또는 localhost)로 연 NeuralNetUI에서만 로그인할 수 있습니다." : "";
+    throw new McpOAuthError(`MCP 서버에 클라이언트를 등록하지 못했습니다 (${reason}).${hint}`, 400);
+  }
+  const returned = payload.token_endpoint_auth_method;
+  return { clientId: payload.client_id, clientSecret: typeof payload.client_secret === "string" ? payload.client_secret : undefined,
+    tokenAuthMethod: (returned === "none" || returned === "client_secret_post" || returned === "client_secret_basic" ? returned : method) as McpOAuthConfig["tokenAuthMethod"] };
+}
+
+async function tokenRequest(userId: string, config: McpOAuthConfig, params: Record<string, string>) {
+  const basic = config.tokenAuthMethod === "client_secret_basic" && config.clientSecret;
+  const body = new URLSearchParams({ ...(basic ? {} : { client_id: config.clientId }), ...(!basic && config.clientSecret && config.tokenAuthMethod !== "none" ? { client_secret: config.clientSecret } : {}), ...(config.resource ? { resource: config.resource } : {}), ...params });
+  const headers: Record<string, string> = { "Content-Type": "application/x-www-form-urlencoded", ...(basic ? { Authorization: `Basic ${Buffer.from(`${encodeURIComponent(config.clientId)}:${encodeURIComponent(config.clientSecret!)}`).toString("base64")}` } : {}) };
+  const response = await oauthFetch(userId, config.tokenUrl, { method: "POST", headers, body });
   const payload = await response.json().catch(() => ({})) as Record<string, unknown>;
   if (!response.ok || typeof payload.access_token !== "string") {
     const reason = [payload.error, payload.error_description].filter(item => typeof item === "string").join(": ") || `HTTP ${response.status}`;
-    throw new McpOAuthError(`OAuth 토큰을 받지 못했습니다 (${reason}).`, 400);
+    throw Object.assign(new McpOAuthError(`OAuth 토큰을 받지 못했습니다 (${reason}).`, 400), { oauthError: typeof payload.error === "string" ? payload.error : undefined });
   }
   return payload as { access_token: string; refresh_token?: string; expires_in?: number };
 }
 
-/** Starts a sign-in: the authorization URL to open, with a one-time state bound to this account and connection. */
-export function startOAuth(userId: string, connectionId: string, redirectUri: string) {
-  const row = db.prepare("SELECT oauth FROM mcp_connections WHERE id=? AND user_id=?").get(connectionId, userId) as { oauth: string | null } | undefined;
+function connectionRow(connectionId: string, userId?: string) {
+  return (userId ? db.prepare("SELECT user_id, url, credential, oauth FROM mcp_connections WHERE id=? AND user_id=?").get(connectionId, userId) : db.prepare("SELECT user_id, url, credential, oauth FROM mcp_connections WHERE id=?").get(connectionId)) as { user_id: string; url: string; credential: string; oauth: string | null } | undefined;
+}
+
+/**
+ * Starts a sign-in: the authorization URL to open, with a one-time state bound to this account and connection. An
+ * automatic connection discovers its server and registers first (again when the redirect URI or the server changed).
+ */
+export async function startOAuth(userId: string, connectionId: string, redirectUri: string) {
+  const row = connectionRow(connectionId, userId);
   if (!row) throw new McpOAuthError("MCP 연결을 찾을 수 없습니다.", 404);
-  const config = readOAuthConfig(row.oauth);
+  let config = readOAuthConfig(row.oauth);
   if (!config) throw new McpOAuthError("OAuth 클라이언트 ID와 인증·토큰 주소를 먼저 저장해 주세요.", 400);
+  if (config.auto && (!config.clientId || config.redirectUri !== redirectUri || !config.authorizationUrl || !config.tokenUrl)) {
+    const found = await discoverOAuth(userId, row.url);
+    const client = await registerClient(userId, found, redirectUri);
+    // A new client starts signed out: the old refresh token belongs to the old client.
+    config = { auto: true, clientId: client.clientId, clientSecret: client.clientSecret, tokenAuthMethod: client.tokenAuthMethod, authorizationUrl: found.authorizationUrl, tokenUrl: found.tokenUrl, registrationUrl: found.registrationUrl, scopes: found.scopes, resource: found.resource, issuer: found.issuer, redirectUri };
+    store(connectionId, config, "");
+    console.info(`MCP OAuth: registered connection ${connectionId} with ${found.issuer} as ${client.clientId}`);
+  }
   for (const [key, item] of state.pending) if (item.expiresAt < Date.now()) state.pending.delete(key);
   const verifier = randomBytes(48).toString("base64url"), id = randomBytes(24).toString("base64url");
   state.pending.set(id, { userId, connectionId, verifier, redirectUri, expiresAt: Date.now() + PENDING_MS });
@@ -64,6 +215,7 @@ export function startOAuth(userId: string, connectionId: string, redirectUri: st
   url.searchParams.set("state", id);
   url.searchParams.set("code_challenge", createHash("sha256").update(verifier).digest("base64url"));
   url.searchParams.set("code_challenge_method", "S256");
+  if (config.resource) url.searchParams.set("resource", config.resource);
   if (isGoogleAuthorization(config.authorizationUrl)) { url.searchParams.set("access_type", "offline"); url.searchParams.set("prompt", "consent"); url.searchParams.set("include_granted_scopes", "true"); }
   return url.toString();
 }
@@ -74,10 +226,10 @@ export async function finishOAuth(stateId: string, code: string) {
   state.pending.delete(stateId);
   if (!pending || pending.expiresAt < Date.now()) throw new McpOAuthError("로그인 요청이 만료되었습니다. 다시 시도해 주세요.", 400);
   const userId = pending.userId;
-  const row = db.prepare("SELECT oauth FROM mcp_connections WHERE id=? AND user_id=?").get(pending.connectionId, userId) as { oauth: string | null } | undefined;
+  const row = connectionRow(pending.connectionId, userId);
   const config = row ? readOAuthConfig(row.oauth) : undefined;
-  if (!config) throw new McpOAuthError("MCP 연결의 OAuth 설정을 찾을 수 없습니다.", 404);
-  const tokens = await tokenRequest(config, { grant_type: "authorization_code", code, redirect_uri: pending.redirectUri, code_verifier: pending.verifier });
+  if (!config || !config.clientId) throw new McpOAuthError("MCP 연결의 OAuth 설정을 찾을 수 없습니다.", 404);
+  const tokens = await tokenRequest(userId, config, { grant_type: "authorization_code", code, redirect_uri: pending.redirectUri, code_verifier: pending.verifier });
   if (!tokens.refresh_token && !config.refreshToken) console.warn(`MCP connection ${pending.connectionId}: the provider returned no refresh token; it will need signing in again when the access token expires.`);
   saveTokens(pending.connectionId, config, tokens);
   return pending.connectionId;
@@ -85,7 +237,7 @@ export async function finishOAuth(stateId: string, code: string) {
 
 /** The access token to send: renewed with the refresh token shortly before it expires (one renewal at a time). */
 export async function oauthAccessToken(connectionId: string): Promise<string | undefined> {
-  const row = db.prepare("SELECT credential, oauth FROM mcp_connections WHERE id=?").get(connectionId) as { credential: string; oauth: string | null } | undefined;
+  const row = connectionRow(connectionId);
   if (!row) return undefined;
   const config = readOAuthConfig(row.oauth);
   // A connection without an OAuth client keeps working with a pasted token, as before.
@@ -95,9 +247,14 @@ export async function oauthAccessToken(connectionId: string): Promise<string | u
   if (!config.refreshToken) throw new McpOAuthError("로그인이 만료되었습니다. MCP 설정에서 다시 로그인해 주세요.", 401);
   const running = state.refreshing.get(connectionId);
   if (running) return running;
-  const refresh = tokenRequest(config, { grant_type: "refresh_token", refresh_token: config.refreshToken })
+  const refresh = tokenRequest(row.user_id, config, { grant_type: "refresh_token", refresh_token: config.refreshToken })
     .then(tokens => { saveTokens(connectionId, config, tokens); return tokens.access_token; })
-    .catch(error => { throw new McpOAuthError(`로그인을 갱신하지 못했습니다. MCP 설정에서 다시 로그인해 주세요. (${error instanceof Error ? error.message : String(error)})`, 401); })
+    .catch(error => {
+      // A refused refresh token (or a client the server no longer knows) cannot be used again: sign in afresh.
+      const code = (error as { oauthError?: string }).oauthError;
+      if (code === "invalid_grant" || code === "invalid_client") store(connectionId, { ...config, refreshToken: undefined, expiresAt: undefined, ...(code === "invalid_client" && config.auto ? { clientId: "", clientSecret: undefined } : {}) }, "");
+      throw new McpOAuthError(`로그인을 갱신하지 못했습니다. MCP 설정에서 다시 로그인해 주세요. (${error instanceof Error ? error.message : String(error)})`, 401);
+    })
     .finally(() => state.refreshing.delete(connectionId));
   state.refreshing.set(connectionId, refresh);
   return refresh;

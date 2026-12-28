@@ -11,7 +11,7 @@ import type { McpAuthType, McpConnection, McpEntitlement, McpToolInfo, McpToolPo
 import type { ModelContentPart } from "./document-processing";
 import { classifyMcpAddress, describeMcpFailure, mcpStorageLink, mcpToolAlias, type McpStorageLink } from "./mcp-utils";
 import { importStreamToStorage } from "./storage-chunk-upload";
-import { McpOAuthError, oauthAccessToken, readOAuthConfig, type McpOAuthConfig } from "./mcp-oauth";
+import { configureOAuthNetwork, McpOAuthError, oauthAccessToken, readOAuthConfig, type McpOAuthConfig } from "./mcp-oauth";
 import { mcpOAuthPreset } from "./mcp-oauth-presets";
 import { TOOL_DEFINITION_MODES, type ToolDefinitionMode } from "./mcp-tool-definitions";
 import { statelessListTools, statelessToolCall, usesStatelessProtocol, type ElicitationAnswer, type ElicitationRequest } from "./mcp-stateless";
@@ -30,13 +30,15 @@ type McpRow = {
 };
 
 const oauthSchema = z.object({
-  clientId: z.string().trim().min(1).max(500),
+  // auto: NeuralNetUI finds the server's authorization server and registers itself when the person signs in.
+  mode: z.enum(["auto", "client"]).optional().default("client"),
+  clientId: z.string().trim().max(500).optional().default(""),
   clientSecret: z.string().trim().max(2000).optional().default(""),
   // Blank endpoints are filled from a known server's preset.
   authorizationUrl: z.string().trim().max(2000).optional().default("").refine(value => !value || /^https:\/\/[^\s]+$/.test(value), "OAuth 인증 주소는 HTTPS여야 합니다."),
   tokenUrl: z.string().trim().max(2000).optional().default("").refine(value => !value || /^https:\/\/[^\s]+$/.test(value), "OAuth 토큰 주소는 HTTPS여야 합니다."),
   scopes: z.array(z.string().trim().min(1).max(500)).max(50).optional().default([]),
-});
+}).refine(value => value.mode === "auto" || value.clientId, { message: "OAuth 클라이언트 ID를 입력하거나 자동 등록을 고르세요.", path: ["clientId"] });
 
 const connectionSchema = z.object({
   name: z.string().trim().min(1).max(80),
@@ -64,7 +66,7 @@ const VM_TOOL_TIMEOUT_SECONDS = 600;
 function publicConnection(row: McpRow): McpConnection {
   const oauth = row.auth_type === "oauth" ? readOAuthConfig(row.oauth) : undefined;
   return { id: row.id, name: row.name, description: row.description || undefined, url: row.url, authType: row.auth_type, hasCredential: Boolean(row.credential), enabled: row.enabled === 1, toolTimeoutSeconds: row.tool_timeout_seconds, kind: row.kind === "vm" ? "vm" : "user", toolDefinitions: row.tool_definitions || (row.kind === "vm" ? "on_demand" : "trimmed"),
-    ...(oauth ? { oauth: { clientId: oauth.clientId, hasClientSecret: Boolean(oauth.clientSecret), authorizationUrl: oauth.authorizationUrl, tokenUrl: oauth.tokenUrl, scopes: oauth.scopes, signedIn: Boolean(row.credential || oauth.refreshToken), canRefresh: Boolean(oauth.refreshToken), ...(oauth.expiresAt ? { expiresAt: new Date(oauth.expiresAt).toISOString() } : {}) } } : {}),
+    ...(oauth ? { oauth: { mode: oauth.auto ? "auto" as const : "client" as const, ...(oauth.issuer ? { issuer: oauth.issuer } : {}), registered: Boolean(oauth.clientId), clientId: oauth.auto ? "" : oauth.clientId, hasClientSecret: Boolean(oauth.clientSecret), authorizationUrl: oauth.authorizationUrl, tokenUrl: oauth.tokenUrl, scopes: oauth.scopes, signedIn: Boolean(row.credential || oauth.refreshToken), canRefresh: Boolean(oauth.refreshToken), ...(oauth.expiresAt ? { expiresAt: new Date(oauth.expiresAt).toISOString() } : {}) } } : {}),
     createdAt: row.created_at, updatedAt: row.updated_at };
 }
 
@@ -76,6 +78,11 @@ function publicConnection(row: McpRow): McpConnection {
 function oauthRecord(input: z.infer<typeof oauthSchema>, url: string, previous?: McpRow): { oauth: string; keepTokens: boolean } {
   const preset = mcpOAuthPreset(url);
   const before = previous ? readOAuthConfig(previous.oauth) : undefined;
+  // Automatic: the registration and sign-in stay while the MCP URL does; a new URL discovers and registers again.
+  if (input.mode === "auto") {
+    const keep = Boolean(before?.auto && previous?.url === url);
+    return { oauth: JSON.stringify(keep && before ? before : { auto: true, clientId: "", authorizationUrl: "", tokenUrl: "", scopes: [] }), keepTokens: keep };
+  }
   const next: McpOAuthConfig = { clientId: input.clientId, clientSecret: input.clientSecret || before?.clientSecret, authorizationUrl: input.authorizationUrl || preset?.authorizationUrl || "", tokenUrl: input.tokenUrl || preset?.tokenUrl || "", scopes: input.scopes.length ? input.scopes : preset?.scopes || [] };
   if (!next.authorizationUrl || !next.tokenUrl) throw new AuthError("OAuth 인증 주소와 토큰 주소를 입력해 주세요.", 400);
   const keepTokens = Boolean(before && before.clientId === next.clientId && before.tokenUrl === next.tokenUrl && before.authorizationUrl === next.authorizationUrl && before.scopes.join(" ") === next.scopes.join(" ") && previous?.url === url);
@@ -129,11 +136,13 @@ export function updateMcpConnection(userId: string, id: string, input: unknown):
   const previous = ownedRow(userId, id), value = connectionSchema.parse(input);
   if (previous.kind !== "vm") assertEntitled(userId);
   const oauth = value.authType === "oauth" && value.oauth ? oauthRecord(value.oauth, value.url, previous.auth_type === "oauth" ? previous : undefined) : undefined;
-  const credential = value.authType === "none" ? "" : oauth ? (oauth.keepTokens ? previous.credential : "") : value.credential.trim() || (value.authType === previous.auth_type ? previous.credential : "");
+  // OAuth without a sign-in method is a pasted token: the old sign-in record (and its token) go.
+  const pasted = value.authType === "oauth" && !oauth;
+  const credential = value.authType === "none" ? "" : oauth ? (oauth.keepTokens ? previous.credential : "") : value.credential.trim() || (value.authType === previous.auth_type && !(pasted && previous.oauth) ? previous.credential : "");
   if (value.authType !== "none" && !oauth && !credential) throw new AuthError("선택한 인증 방식의 토큰 또는 API 키를 입력해 주세요.", 400);
   try {
     db.prepare("UPDATE mcp_connections SET name=?,description=?,url=?,auth_type=?,credential=?,enabled=?,tool_timeout_seconds=?,oauth=?,tool_definitions=?,updated_at=? WHERE id=? AND user_id=?")
-      .run(value.name, value.description, value.url, value.authType, credential, value.enabled ? 1 : 0, value.toolTimeoutSeconds ?? previous.tool_timeout_seconds, oauth ? oauth.oauth : value.authType === "oauth" ? previous.oauth ?? null : null, value.toolDefinitions ?? previous.tool_definitions ?? defaultToolDefinitions(previous.url, previous.kind === "vm" ? "vm" : "user"), new Date().toISOString(), id, userId);
+      .run(value.name, value.description, value.url, value.authType, credential, value.enabled ? 1 : 0, value.toolTimeoutSeconds ?? previous.tool_timeout_seconds, oauth ? oauth.oauth : null, value.toolDefinitions ?? previous.tool_definitions ?? defaultToolDefinitions(previous.url, previous.kind === "vm" ? "vm" : "user"), new Date().toISOString(), id, userId);
   } catch (error) {
     if (String(error).includes("UNIQUE")) throw new AuthError("같은 이름의 MCP 연결이 이미 있습니다.", 409);
     throw error;
@@ -151,6 +160,8 @@ export function deleteMcpConnection(userId: string, id: string) {
 function requestSignal(signal?: AbortSignal, timeoutMs = CONNECTION_TIMEOUT_MS) {
   return signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs);
 }
+
+configureOAuthNetwork((userId, url) => assertNetworkTarget(userId, url));
 
 async function assertNetworkTarget(userId:string,rawUrl:string){
   const url=new URL(rawUrl);if(!["http:","https:"].includes(url.protocol)||url.username||url.password)throw new AuthError("안전하지 않은 MCP URL입니다.",400);

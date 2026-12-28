@@ -90,19 +90,19 @@ function TargetIcon({ target, size = 16 }: { target: Target; size?: number }) {
 type Draft = {
   title: string; instructions: string; target: Target; conversationId: string; mode: "prompt" | "wake"; timing: Timing;
   at: string; every: number; unit: number; windowOn: boolean; from: string; until: string; days: number[]; times: string[]; monthDays: number[]; cron: string;
-  timeZone: string; runCondition: string; stopCondition: string; endsAt: string; maxRuns: string; notify: boolean; modelId: string; reasoningPresetId: string;
+  timeZone: string; runCondition: string; stopCondition: string; endsAt: string; maxRuns: string; notify: boolean; pinModel: boolean; modelId: string; reasoningPresetId: string;
 };
 const UNITS = [1, 60, 1440];
 
 function blankDraft(conversationId: string | undefined): Draft {
-  return { title: "", instructions: "", target: conversationId ? "chat" : "new_chat", conversationId: conversationId || "", mode: "prompt", timing: "calendar", at: "", every: 1, unit: 60, windowOn: false, from: "09:00", until: "18:00", days: [], times: ["09:00"], monthDays: [1], cron: "0 9 * * 1-5", timeZone: browserZone(), runCondition: "", stopCondition: "", endsAt: "", maxRuns: "", notify: true, modelId: "", reasoningPresetId: "" };
+  return { title: "", instructions: "", target: conversationId ? "chat" : "new_chat", conversationId: conversationId || "", mode: "prompt", timing: "calendar", at: "", every: 1, unit: 60, windowOn: false, from: "09:00", until: "18:00", days: [], times: ["09:00"], monthDays: [1], cron: "0 9 * * 1-5", timeZone: browserZone(), runCondition: "", stopCondition: "", endsAt: "", maxRuns: "", notify: true, pinModel: false, modelId: "", reasoningPresetId: "" };
 }
 
 function draftOf(task: ScheduleView): Draft {
   const base = blankDraft(task.conversationId);
   const rule = task.kind === "recurring" ? task.rule : undefined;
   const draft: Draft = { ...base, title: task.title, instructions: task.instructions, target: targetOf(task), conversationId: task.conversationId || "", mode: task.mode || "prompt", timeZone: task.timeZone || base.timeZone,
-    runCondition: task.runCondition || "", stopCondition: task.stopCondition || "", endsAt: localInput(task.endsAt), maxRuns: task.maxRuns ? String(task.maxRuns) : "", notify: task.notify !== false, modelId: task.modelId || "", reasoningPresetId: task.reasoningPresetId || "",
+    runCondition: task.runCondition || "", stopCondition: task.stopCondition || "", endsAt: localInput(task.endsAt), maxRuns: task.maxRuns ? String(task.maxRuns) : "", notify: task.notify !== false, pinModel: Boolean(task.modelId), modelId: task.modelId || "", reasoningPresetId: task.reasoningPresetId || "",
     timing: !rule ? "once" : rule.type === "interval" ? "interval" : rule.type === "cron" ? "cron" : rule.monthDays?.length ? "monthly" : "calendar", at: !rule ? localInput(task.nextRunAt) : "" };
   if (rule?.type === "interval") { const unit = [...UNITS].reverse().find(item => rule.minutes % item === 0) ?? 1; Object.assign(draft, { every: rule.minutes / unit, unit, windowOn: Boolean(rule.window), from: rule.window?.start || base.from, until: rule.window?.end || base.until, days: rule.days || [] }); }
   if (rule?.type === "calendar") Object.assign(draft, { times: rule.times, days: rule.days || [], monthDays: rule.monthDays?.length ? rule.monthDays : base.monthDays });
@@ -130,7 +130,8 @@ function bodyOf(draft: Draft) {
   return {
     title: draft.title.trim(), instructions: draft.instructions.trim(), target: draft.target === "agent" ? "agent" : "chat", conversationId: draft.target === "chat" ? draft.conversationId || null : null, mode: draft.mode,
     timeZone: draft.timeZone, runCondition: draft.runCondition.trim() || null, stopCondition: draft.stopCondition.trim() || null, endsAt: fromLocalInput(draft.endsAt) ?? null,
-    maxRuns: draft.maxRuns.trim() ? Math.max(1, Math.round(Number(draft.maxRuns))) : null, notify: draft.notify, modelId: draft.modelId || null, reasoningPresetId: draft.reasoningPresetId || null,
+    maxRuns: draft.maxRuns.trim() ? Math.max(1, Math.round(Number(draft.maxRuns))) : null, notify: draft.notify,
+    modelId: draft.pinModel ? draft.modelId || null : null, reasoningPresetId: draft.pinModel ? draft.reasoningPresetId || null : null,
   };
 }
 
@@ -169,8 +170,8 @@ function Segmented<T extends string>({ value, options, onChange, label }: { valu
 
 // ------------------------------------------------------------------ editor
 
-function Editor({ ko, task, chats, models, minInterval, currentConversationId, onSaved, onDeleted, onBack, onOpenConversation, confirm }: {
-  ko: boolean; task?: ScheduleView; chats: ConversationSummary[]; models: ModelConfig[]; minInterval: number; currentConversationId?: string;
+function Editor({ ko, task, chats, models, minInterval, currentConversationId, currentModelId, onSaved, onDeleted, onBack, onOpenConversation, confirm }: {
+  ko: boolean; task?: ScheduleView; chats: ConversationSummary[]; models: ModelConfig[]; minInterval: number; currentConversationId?: string; currentModelId?: string;
   onSaved: (task: ScheduleView) => void; onDeleted: (id: string) => void; onBack?: () => void; onOpenConversation: (id: string) => void;
   confirm: ReturnType<typeof useMessageDialog>["confirm"];
 }) {
@@ -180,7 +181,7 @@ function Editor({ ko, task, chats, models, minInterval, currentConversationId, o
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [runs, setRuns] = useState<RunView[] | null>(null);
-  const [advanced, setAdvanced] = useState(Boolean(task && (task.modelId || task.reasoningPresetId || task.endsAt || task.maxRuns)));
+  const [advanced, setAdvanced] = useState(Boolean(task && (task.endsAt || task.maxRuns)));
   const [conditions, setConditions] = useState(Boolean(task && (task.runCondition || task.stopCondition)));
   useEffect(() => { setDraft(initial); setError(""); setNotice(""); }, [initial]);
   const loadRuns = useCallback(() => { if (!task) { setRuns(null); return; } void api<{ runs: RunView[] }>(`/api/schedules/${task.id}`).then(body => setRuns(body.runs)).catch(() => setRuns([])); }, [task]);
@@ -202,12 +203,16 @@ function Editor({ ko, task, chats, models, minInterval, currentConversationId, o
   }, [chats, draft.conversationId, task?.conversationTitle, ko]);
   const usableModels = models.filter(model => model.visible !== false && !model.imageGeneration);
   const presets = usableModels.find(model => model.id === draft.modelId)?.reasoningPresets || [];
+  // A model that is no longer listed stays selectable, so opening an older task does not silently change its pin.
+  const pinnedOptions = [...(draft.modelId && !usableModels.some(model => model.id === draft.modelId) ? [{ value: draft.modelId, label: `${draft.modelId} (${ko ? "목록에 없음" : "not listed"})` }] : []), ...usableModels.map(model => ({ value: model.id, label: model.name }))];
+  const chatModelId = currentModelId && usableModels.some(model => model.id === currentModelId) ? currentModelId : usableModels[0]?.id;
   const zones = useMemo(zoneList, []);
 
   async function save() {
     if (!draft.title.trim() || !draft.instructions.trim()) { setError(ko ? "이름과 지시 내용을 입력해 주세요." : "Give the task a name and instructions."); return; }
     if (draft.target === "chat" && !draft.conversationId) { setError(ko ? "작업을 실행할 채팅을 골라 주세요." : "Choose the chat the task runs in."); return; }
     if (ruleError) { setError(ruleError); return; }
+    if (draft.pinModel && !draft.modelId) { setError(ko ? "고정할 모델을 골라 주세요." : "Choose the model to pin."); return; }
     if (draft.timing === "once" && !draft.at) { setError(ko ? "실행 시각을 정해 주세요." : "Choose when it runs."); return; }
     setBusy("save"); setError(""); setNotice("");
     try {
@@ -265,7 +270,17 @@ function Editor({ ko, task, chats, models, minInterval, currentConversationId, o
         {draft.target !== "agent" && <Field label={ko ? "방식" : "Kind"}>
           <Segmented label={ko ? "방식" : "Kind"} value={draft.mode} onChange={value => set("mode", value)} options={[{ value: "prompt", label: ko ? "지시 보내기" : "Send a prompt" }, { value: "wake", label: ko ? "깨우기" : "Wake up" }]} />
         </Field>}
-        {draft.target === "agent" && <p className="sched-note">{ko ? "에이전트의 서브에이전트가 혼자 실행하고, 알릴 것이 있을 때만 에이전트 채팅과 알림으로 알려 줍니다. 에이전트 설정의 자동 실행이 켜져 있어야 합니다." : "One of the agent's subagents runs it alone and reports in the agent chat only when there is something to tell. The agent's automatic runs must be on."}</p>}
+        {draft.target === "agent" && <p className="sched-note">{ko ? "에이전트의 서브에이전트가 혼자 실행하고, 알릴 것이 있을 때만 에이전트 채팅과 알림으로 알려 줍니다. 에이전트의 자동 실행 스위치와 상관없이 정한 시간에 실행됩니다." : "One of the agent's subagents runs it alone and reports in the agent chat only when there is something to tell. It runs at its times whether or not the agent's automatic runs are on."}</p>}
+      </div>
+
+      <div className="sched-group">
+        <Field label={ko ? "모델 고정" : "Pin the model"} className="row"><button type="button" role="switch" aria-checked={draft.pinModel} aria-label={ko ? "모델 고정" : "Pin the model"} className={`toggle ${draft.pinModel ? "on" : ""}`} onClick={() => setDraft(current => ({ ...current, pinModel: !current.pinModel, modelId: current.modelId || (!current.pinModel ? chatModelId || "" : "") }))}><i /></button></Field>
+        <small className="sched-hint">{draft.pinModel ? (ko ? "채팅의 모델을 바꿔도 항상 이 모델로 실행합니다. 이 모델을 쓸 수 없으면 다른 모델로 대신하지 않고 그 실행은 실패로 남습니다." : "Always runs on this model, even if the chat switches models. If it is unavailable the run fails rather than using another model.")
+          : draft.target === "agent" ? (ko ? "에이전트 설정의 서브에이전트 모델로 실행합니다." : "Runs on the agent settings' subagent model.") : (ko ? "실행할 때 그 채팅이 쓰는 모델(새 채팅이면 기본 모델)로 실행합니다." : "Runs on whatever model the chat uses at that time (the default model for new chats).")}</small>
+        {draft.pinModel && <div className="sched-model-row">
+          <Field label={ko ? "모델" : "Model"}><SelectMenu label={ko ? "모델" : "Model"} placeholder={ko ? "모델 선택" : "Choose a model"} value={draft.modelId} onChange={value => setDraft(current => ({ ...current, modelId: value, reasoningPresetId: "" }))} options={pinnedOptions} /></Field>
+          {presets.length > 0 && <Field label={ko ? "추론 수준" : "Reasoning"}><SelectMenu label={ko ? "추론 수준" : "Reasoning"} value={draft.reasoningPresetId} onChange={value => set("reasoningPresetId", value)} options={[{ value: "", label: ko ? "모델 기본값" : "Model default" }, ...presets.map(preset => ({ value: preset.id, label: preset.name }))]} /></Field>}
+        </div>}
       </div>
 
       <div className="sched-group">
@@ -302,15 +317,11 @@ function Editor({ ko, task, chats, models, minInterval, currentConversationId, o
         {task?.memo && <Field label={ko ? "지난 실행이 남긴 메모" : "Note from the last run"}><p className="sched-memo">{task.memo}</p></Field>}
       </div></Collapse>
 
-      <button type="button" className="sched-disclosure" aria-expanded={advanced} onClick={() => setAdvanced(!advanced)}><Clock3 size={14} />{ko ? "종료·알림·모델" : "Ending, notifications, model"}</button>
+      <button type="button" className="sched-disclosure" aria-expanded={advanced} onClick={() => setAdvanced(!advanced)}><Clock3 size={14} />{ko ? "종료·알림" : "Ending, notifications"}</button>
       <Collapse open={advanced} lazy><div className="sched-group">
         <Field label={ko ? "종료 시각" : "End at"}><input type="datetime-local" value={draft.endsAt} onChange={event => set("endsAt", event.target.value)} /></Field>
         <Field label={ko ? "최대 실행 횟수" : "Most runs"}><input className="sched-number" type="number" min={1} value={draft.maxRuns} placeholder={ko ? "제한 없음" : "No limit"} onChange={event => set("maxRuns", event.target.value)} /></Field>
         <Field label={ko ? "결과 알림" : "Notify"} className="row"><button type="button" role="switch" aria-checked={draft.notify} aria-label={ko ? "결과 알림" : "Notify"} className={`toggle ${draft.notify ? "on" : ""}`} onClick={() => set("notify", !draft.notify)}><i /></button></Field>
-        <Field label={ko ? "모델" : "Model"} hint={draft.target === "agent" ? (ko ? "비우면 에이전트 설정의 모델을 씁니다." : "Empty: the agent settings' model.") : (ko ? "비우면 채팅의 모델(새 채팅이면 기본 모델)을 씁니다." : "Empty: the chat's model (the default one for new chats).")}>
-          <SelectMenu label={ko ? "모델" : "Model"} value={draft.modelId} onChange={value => setDraft(current => ({ ...current, modelId: value, reasoningPresetId: "" }))} options={[{ value: "", label: ko ? "기본값" : "Default" }, ...usableModels.map(model => ({ value: model.id, label: model.name }))]} />
-        </Field>
-        {presets.length > 0 && <Field label={ko ? "추론 수준" : "Reasoning"}><SelectMenu label={ko ? "추론 수준" : "Reasoning"} value={draft.reasoningPresetId} onChange={value => set("reasoningPresetId", value)} options={[{ value: "", label: ko ? "기본값" : "Default" }, ...presets.map(preset => ({ value: preset.id, label: preset.name }))]} /></Field>}
       </div></Collapse>
 
       {task && <section className="sched-history">
@@ -339,8 +350,8 @@ function Editor({ ko, task, chats, models, minInterval, currentConversationId, o
  * time and the agent's own wakeups. A list on the left, the chosen task's editor and runs on the right (one at a time
  * on a phone).
  */
-export function ScheduledTasksManager({ ko, onClose, chats, models, currentConversationId, focusId, focusConversationId, onOpenConversation, onCountChange }: {
-  ko: boolean; onClose: () => void; chats: ConversationSummary[]; models: ModelConfig[]; currentConversationId?: string; focusId?: string; focusConversationId?: string;
+export function ScheduledTasksManager({ ko, onClose, chats, models, currentConversationId, currentModelId, focusId, focusConversationId, onOpenConversation, onCountChange }: {
+  ko: boolean; onClose: () => void; chats: ConversationSummary[]; models: ModelConfig[]; currentConversationId?: string; currentModelId?: string; focusId?: string; focusConversationId?: string;
   onOpenConversation: (id: string) => void; onCountChange?: (active: number) => void;
 }) {
   const ref = useModalFocus(onClose);
@@ -391,14 +402,14 @@ export function ScheduledTasksManager({ ko, onClose, chats, models, currentConve
       return <li key={task.id} className={`${selected === task.id ? "selected" : ""} ${task.enabled ? "" : "off"}`}>
         <button type="button" className="sched-row" onClick={() => setSelected(task.id)}>
           <span className={`sched-row-icon ${task.mode === "wake" && target !== "agent" ? "wake" : ""}`}>{task.mode === "wake" && target !== "agent" ? <AlarmClock size={16} /> : <TargetIcon target={target} />}</span>
-          <span className="sched-row-text"><strong>{task.title}</strong><small>{timingWords(task, ko)}{target === "chat" ? ` · ${task.conversationMissing ? (ko ? "삭제된 채팅" : "deleted chat") : task.conversationTitle || ""}` : target === "new_chat" ? ` · ${ko ? "새 채팅" : "new chat"}` : ` · ${ko ? "에이전트" : "agent"}`}</small><small className="sched-row-next">{task.lastStatus && task.lastStatus !== "running" && task.enabled ? <span className={`sched-dot ${task.lastStatus}`} /> : null}{line}</small></span>
+          <span className="sched-row-text"><strong>{task.title}</strong><small>{timingWords(task, ko)}{target === "chat" ? ` · ${task.conversationMissing ? (ko ? "삭제된 채팅" : "deleted chat") : task.conversationTitle || ""}` : target === "new_chat" ? ` · ${ko ? "새 채팅" : "new chat"}` : ` · ${ko ? "에이전트" : "agent"}`}</small>{task.modelId && <small className="sched-row-model">{models.find(model => model.id === task.modelId)?.name || task.modelId}</small>}<small className="sched-row-next">{task.lastStatus && task.lastStatus !== "running" && task.enabled ? <span className={`sched-dot ${task.lastStatus}`} /> : null}{line}</small></span>
         </button>
         <button type="button" role="switch" aria-checked={task.enabled} aria-label={`${task.title} · ${task.enabled ? (ko ? "켜짐" : "on") : (ko ? "꺼짐" : "off")}`} className={`toggle small ${task.enabled ? "on" : ""}`} onClick={() => void quickToggle(task)}><i /></button>
       </li>;
     })}</ul> : <div className="sched-empty-state"><AlarmClock size={28} /><p>{tasks.length ? (ko ? "이 보기에 해당하는 작업이 없습니다." : "Nothing here.") : (ko ? "아직 예약된 작업이 없습니다. 채팅에서 \"매일 아침 9시에 날씨 알려줘\"처럼 부탁하거나 새 작업을 만들어 보세요." : "Nothing scheduled yet. Ask in a chat, e.g. \"tell me the weather every morning at 9\", or create a task.")}</p></div>}
   </div>;
 
-  const detail = selected ? <Editor key={selected} ko={ko} task={current} chats={chats} models={models} minInterval={access.minIntervalMinutes} currentConversationId={onlyChat || currentConversationId}
+  const detail = selected ? <Editor key={selected} ko={ko} task={current} chats={chats} models={models} minInterval={access.minIntervalMinutes} currentConversationId={onlyChat || currentConversationId} currentModelId={currentModelId}
     onSaved={saved} onDeleted={deleted} onBack={wide ? undefined : () => setSelected(undefined)} onOpenConversation={id => { onOpenConversation(id); onClose(); }} confirm={confirm} />
     : <div className="sched-placeholder"><CalendarClock size={30} /><p>{ko ? "작업을 고르거나 새로 만드세요." : "Choose a task or create one."}</p></div>;
 

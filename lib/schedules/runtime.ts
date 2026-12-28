@@ -50,10 +50,11 @@ async function push(userId: string, payload: { title: string; body: string; url:
 }
 
 /** The model a run uses: the task's own, else the chat's, else the account default, else the first one it may use. */
-async function modelFor(userId: string, preferred: Array<string | undefined>) {
+async function modelFor(userId: string, preferred: Array<string | undefined>, pinned?: string) {
   const config = await readConfig();
   const prefs = readUserPreferences(userId) as { defaultModelId?: string; aliasBaseModelIds?: Record<string, string> };
-  const candidates = [...preferred, prefs.defaultModelId, ...config.models.filter(model => model.visible !== false && !model.imageGeneration).map(model => model.id)];
+  // A pinned model is used or the run fails: it never falls back to another one.
+  const candidates = pinned ? [pinned] : [...preferred, prefs.defaultModelId, ...config.models.filter(model => model.visible !== false && !model.imageGeneration).map(model => model.id)];
   for (const modelId of [...new Set(candidates.filter((value): value is string => Boolean(value)))]) {
     try {
       const aliasBaseModelId = prefs.aliasBaseModelIds?.[modelId];
@@ -62,6 +63,7 @@ async function modelFor(userId: string, preferred: Array<string | undefined>) {
       return { model: selected, aliasBaseModelId: selected.isAlias ? aliasBaseModelId : undefined };
     } catch { /* not usable for this account: try the next */ }
   }
+  if (pinned) { const name = config.models.find(model => model.id === pinned)?.name || pinned; throw new Error(korean(userId) ? `고정한 모델(${name})을 지금 쓸 수 없습니다. 모델이 연결되어 있는지 확인하거나 작업의 모델 고정을 바꿔 주세요.` : `The pinned model (${name}) is not available now. Check its connection or change the task's pinned model.`); }
   throw new Error(korean(userId) ? "이 계정이 쓸 수 있는 모델이 없습니다." : "No model is available to this account.");
 }
 
@@ -112,7 +114,7 @@ export async function runChatSchedule(task: AgentSchedule & { userId: string }, 
     }
   }
   let resolved: Awaited<ReturnType<typeof modelFor>>;
-  try { resolved = await modelFor(userId, [task.modelId, conversation?.modelId]); }
+  try { resolved = await modelFor(userId, [conversation?.modelId], task.modelId); }
   catch (error) { failStart(task, error instanceof Error ? error.message : String(error), { advance: !options.manual }); return { started: false, reason: "model" }; }
   // The slot is used up before the reply starts, so the next tick does not run it again.
   const runNumber = (task.runCount ?? 0) + 1;

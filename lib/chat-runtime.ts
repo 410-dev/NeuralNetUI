@@ -785,6 +785,7 @@ async function run(job: ChatJob) {
       disabledTools: planDisabledToolIds(job.userId),
       managedTools: managedToolsInstalled(job.userId),
       ...(job.agent ? { gate: job.agent.gate, agent: { userId: job.userId, mode: job.agent.mode, runId: job.agent.runId, autonomous: job.agent.autonomous } } : {}),
+      selection: { modelId: job.input.modelId, ...(job.input.reasoningPresetId ? { reasoningPresetId: job.input.reasoningPresetId } : {}) },
       ...(job.scheduled ? { scheduledRun: { scheduleId: job.scheduled.scheduleId, runId: job.scheduled.runId } } : job.agent?.scheduledRun ? { scheduledRun: job.agent.scheduledRun } : {}),
     };
     // Every provider the request switched on and the server allows, fixed for the whole reply. A scheduled run has no

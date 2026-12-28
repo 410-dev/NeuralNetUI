@@ -17,7 +17,7 @@ import { agentToolSource } from "./tools";
 import { agentClockLine, applySubagentTemplate, defaultAgentInstructions, defaultAgentMainPrompt } from "./defaults";
 import { isViewingAgent } from "./presence";
 import {
-  advanceAgentSchedule, agentRunLoad, AGENT_RUN_LIMITS, createAgentProfile, createAgentRun, dueAgentSchedules, failInterruptedAgentRuns, getAgentRun, listAgentItems,
+  advanceAgentSchedule, agentRunLoad, AGENT_RUN_LIMITS, createAgentProfile, createAgentRun, failInterruptedAgentRuns, getAgentRun, listAgentItems,
   listAgentProfiles, queuedAgentRuns, readAgentProfile, registerAgentConversation, runningAgentRunCount, saveAgentSettings, setAgentHeartbeat,
   updateAgentRun, addAgentRunStep, DEFAULT_AGENT_SETTINGS, type AgentRunQuestion, getAgentSchedule, endAgentSchedule, recordScheduleOutcome, type AgentSchedule, keptSeriesConversation, scheduleConversationsWithSessions, type AgentProfile, type AgentRun, type AgentSettings,
 } from "./store";
@@ -25,7 +25,7 @@ import { keepsSeriesSession, reusesSeriesSession } from "./series";
 import { scheduleToolState } from "./overrides";
 import { BUILTIN_TOOL_PROVIDERS } from "../tools/catalog";
 import { agentModelAllowed } from "./models";
-import { runChatSchedule, watchScheduledRuns } from "../schedules/runtime";
+import { runChatSchedule } from "../schedules/runtime";
 import { scheduleConditionLines, takeScheduleControl } from "../schedules/control";
 import { SCHEDULED_TASKS_PROVIDER_ID } from "../schedules/tool";
 
@@ -552,23 +552,25 @@ async function tick() {
       markAgentChanged(profile.userId);
     }
   }
-  for (const due of dueAgentSchedules(new Date(at))) {
-    // Chat tasks write into a normal chat; the scheduled-task runtime runs them.
-    if (due.target === "chat") { await runChatSchedule(due).catch(error => console.error("Scheduled chat run failed to start", error)); continue; }
-    const profile = readAgentProfile(due.userId);
-    advanceAgentSchedule(due.id, at);
-    if (!profile || !planAgentAccess(due.userId).enabled || !profile.settings.enabled) {
-      recordScheduleOutcome(due.id, { status: "failed", error: profile && !profile.settings.enabled ? (ko(profile.settings) ? "에이전트의 자동 실행이 꺼져 있어 건너뛰었습니다." : "Skipped: the agent's automatic runs are off.") : "The agent is not available." });
-      continue;
-    }
-    if (agentRunLoad(due.userId).recent >= AGENT_RUN_LIMITS.perHour) { recordScheduleOutcome(due.id, { status: "failed", error: `More than ${AGENT_RUN_LIMITS.perHour} runs this hour.` }); continue; }
-    createAgentRun(due.userId, { kind: "schedule", title: due.title, instructions: scheduleInstructions(due), scheduleId: due.id });
-    recordScheduleOutcome(due.id, { status: "running", error: null });
-    markAgentChanged(due.userId);
-  }
-  watchScheduledRuns();
+  // Scheduled tasks run on their own clock (lib/schedules/clock.ts), whatever the automatic-run switch says.
   await pumpRuns();
   for (const userId of state.pending.keys()) await flushMain(userId);
+}
+
+/**
+ * A due agent task, from the scheduled-task clock: it queues a subagent run whether or not the agent's automatic runs
+ * (its periodic check) are on, since the person scheduled it themselves. The agent is set up if it never was.
+ */
+export async function startScheduledAgentRun(due: AgentSchedule & { userId: string }, at = Date.now()) {
+  advanceAgentSchedule(due.id, at);
+  if (!planAgentAccess(due.userId).enabled) { recordScheduleOutcome(due.id, { status: "failed", error: "The plan does not include the agent." }); return; }
+  const language = readUserPreferences(due.userId).language === "en" ? "en" : "ko";
+  await ensureAgent(due.userId, language);
+  if (agentRunLoad(due.userId).recent >= AGENT_RUN_LIMITS.perHour) { recordScheduleOutcome(due.id, { status: "failed", error: `More than ${AGENT_RUN_LIMITS.perHour} agent runs this hour.` }); return; }
+  createAgentRun(due.userId, { kind: "schedule", title: due.title, instructions: scheduleInstructions(due), scheduleId: due.id });
+  recordScheduleOutcome(due.id, { status: "running", error: null });
+  markAgentChanged(due.userId);
+  void pumpRuns();
 }
 
 /** A scheduled subagent's instructions, with the task's conditions and the note its previous run left. */

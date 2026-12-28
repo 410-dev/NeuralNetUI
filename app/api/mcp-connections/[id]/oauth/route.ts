@@ -14,6 +14,6 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
     const origin = request.headers.get("origin");
     const redirectUri = `${origin && /^https?:\/\/[^/\s]+$/.test(origin) ? origin : publicOrigin(request)}${MCP_OAUTH_CALLBACK_PATH}`;
     console.info(`MCP OAuth sign-in for connection ${id}: redirect_uri ${redirectUri}`);
-    return Response.json({ url: startOAuth(user.id, id, redirectUri), redirectUri });
+    return Response.json({ url: await startOAuth(user.id, id, redirectUri), redirectUri });
   } catch (error) { return authErrorResponse(error); }
 }

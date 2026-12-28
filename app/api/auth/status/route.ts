@@ -9,7 +9,7 @@ import { effectivePolicies, type SignupMode } from "@/lib/policies";
 export const dynamic = "force-dynamic";
 
 export async function GET(request: Request) {
-  ensureRetentionMaintenanceScheduled(); ensureAgentScheduler();
+  ensureRetentionMaintenanceScheduled(); ensureAgentScheduler(); void import("@/lib/schedules/clock").then(module => module.ensureScheduleClock());
   const user = getUser(request);
   // The sign-in screen paints itself before any account exists, so the workspace accent for it
   // travels with the unauthenticated status rather than the per-user configuration.

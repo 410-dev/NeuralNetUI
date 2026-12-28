@@ -1,6 +1,7 @@
 import { authErrorResponse, requireUser } from "@/lib/auth";
 import { addAgentSchedule, getAgentSchedule, listAgentSchedules, removeAgentSchedule, updateAgentSchedule } from "@/lib/agent/store";
-import { ensureAgentScheduler, markAgentChanged, releaseScheduleSessions } from "@/lib/agent/runtime";
+import { markAgentChanged, releaseScheduleSessions } from "@/lib/agent/runtime";
+import { ensureScheduleClock } from "@/lib/schedules/clock";
 import { planAgentAccess } from "@/lib/plans";
 import { chatTitles, presentSchedule, scheduleInputFromBody, usableChat } from "@/lib/schedules/api";
 
@@ -25,7 +26,7 @@ function checkChat(userId: string, target: unknown, conversationId: unknown) {
 /** Every scheduled task of the account: chat tasks and the agent's own. */
 export async function GET(request: Request) {
   try {
-    const user = requireUser(request); ensureAgentScheduler();
+    const user = requireUser(request); ensureScheduleClock();
     const access = planAgentAccess(user.id);
     if (!access.enabled) return Response.json({ access, schedules: [] });
     const conversationId = new URL(request.url).searchParams.get("conversationId") || undefined;

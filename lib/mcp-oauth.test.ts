@@ -25,7 +25,7 @@ test("Google presets fill endpoints and per-product scopes", () => {
 
 test("sign-in: PKCE authorization URL, code exchange, renewal before expiry", async () => {
   await assert.rejects(oauth.oauthAccessToken("m1"), /로그인되지 않았습니다/);
-  const url = new URL(oauth.startOAuth("u1", "m1", "https://nnui.example/api/mcp-connections/oauth/callback"));
+  const url = new URL(await oauth.startOAuth("u1", "m1", "https://nnui.example/api/mcp-connections/oauth/callback"));
   assert.equal(url.origin + url.pathname, "https://accounts.google.com/o/oauth2/v2/auth");
   assert.equal(url.searchParams.get("code_challenge_method"), "S256");
   assert.equal(url.searchParams.get("access_type"), "offline");
@@ -56,4 +56,55 @@ test("sign-in: PKCE authorization URL, code exchange, renewal before expiry", as
     const saved = JSON.parse((db.prepare("SELECT oauth FROM mcp_connections WHERE id='m1'").get() as { oauth: string }).oauth);
     assert.equal(saved.refreshToken, "refresh-1");   // kept when the renewal returns none
   } finally { globalThis.fetch = realFetch; }
+});
+
+test("auto: discovery from the 401, client registration, resource indicator and a re-registration for a new address", async () => {
+  db.prepare("INSERT INTO mcp_connections(id,user_id,name,description,url,auth_type,credential,enabled,tool_timeout_seconds,kind,oauth,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)")
+    .run("m2", "u1", "Journal", "", "https://journal.example/mcp", "oauth", "", 1, 20, "user", JSON.stringify({ auto: true, clientId: "", authorizationUrl: "", tokenUrl: "", scopes: [] }), stamp, stamp);
+  const seen: Array<{ url: string; method: string; body?: string }> = [];
+  let registrations = 0;
+  const realFetch = globalThis.fetch;
+  const json = (value: unknown, status = 200, headers: Record<string, string> = {}) => new Response(JSON.stringify(value), { status, headers: { "Content-Type": "application/json", ...headers } });
+  globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+    const url = String(input); const method = init?.method || "GET"; seen.push({ url, method, body: init?.body ? String(init.body) : undefined });
+    if (url === "https://journal.example/mcp") return json({ error: "unauthorized" }, 401, { "WWW-Authenticate": 'Bearer error="invalid_token", resource_metadata="https://journal.example/.well-known/oauth-protected-resource/mcp", scope="journal"' });
+    if (url === "https://journal.example/.well-known/oauth-protected-resource/mcp") return json({ resource: "https://journal.example/mcp", authorization_servers: ["https://journal.example"], scopes_supported: ["journal"] });
+    if (url === "https://journal.example/.well-known/oauth-authorization-server") return json({ issuer: "https://journal.example", authorization_endpoint: "https://journal.example/oauth/authorize", token_endpoint: "https://journal.example/oauth/token", registration_endpoint: "https://journal.example/oauth/register", token_endpoint_auth_methods_supported: ["none", "client_secret_post"] });
+    if (url === "https://journal.example/oauth/register") { registrations++; const meta = JSON.parse(String(init?.body)); return json({ client_id: `jc_${registrations}`, redirect_uris: meta.redirect_uris, token_endpoint_auth_method: meta.token_endpoint_auth_method }, 201); }
+    if (url === "https://journal.example/oauth/token") return json({ access_token: "jo_1", refresh_token: "jr_1", expires_in: 3600 });
+    return json({}, 404);
+  }) as typeof fetch;
+  try {
+    const url = new URL(await oauth.startOAuth("u1", "m2", "https://nnui.example/api/mcp-connections/oauth/callback"));
+    assert.equal(url.origin + url.pathname, "https://journal.example/oauth/authorize");
+    assert.equal(url.searchParams.get("client_id"), "jc_1");
+    assert.equal(url.searchParams.get("resource"), "https://journal.example/mcp");
+    assert.equal(url.searchParams.get("scope"), "journal");
+    const registration = JSON.parse(seen.find(call => call.url.endsWith("/oauth/register"))!.body!);
+    assert.deepEqual(registration.redirect_uris, ["https://nnui.example/api/mcp-connections/oauth/callback"]);
+    assert.equal(registration.token_endpoint_auth_method, "none");
+    await oauth.finishOAuth(url.searchParams.get("state")!, "code-1");
+    const exchange = new URLSearchParams(seen.find(call => call.url.endsWith("/oauth/token"))!.body!);
+    assert.equal(exchange.get("client_id"), "jc_1"); assert.equal(exchange.get("client_secret"), null); assert.equal(exchange.get("resource"), "https://journal.example/mcp");
+    assert.equal(await oauth.oauthAccessToken("m2"), "jo_1");
+    // Same address: no second registration. Another address: registers again and starts signed out.
+    await oauth.startOAuth("u1", "m2", "https://nnui.example/api/mcp-connections/oauth/callback"); assert.equal(registrations, 1);
+    await oauth.startOAuth("u1", "m2", "https://other.example/api/mcp-connections/oauth/callback"); assert.equal(registrations, 2);
+    await assert.rejects(oauth.oauthAccessToken("m2"), /로그인되지 않았습니다/);
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test("auto: a server without registration says to enter a client by hand", async () => {
+  db.prepare("INSERT INTO mcp_connections(id,user_id,name,description,url,auth_type,credential,enabled,tool_timeout_seconds,kind,oauth,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)")
+    .run("m3", "u1", "NoDcr", "", "https://nodcr.example/mcp", "oauth", "", 1, 20, "user", JSON.stringify({ auto: true, clientId: "", authorizationUrl: "", tokenUrl: "", scopes: [] }), stamp, stamp);
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: unknown) => {
+    const url = String(input);
+    if (url === "https://nodcr.example/.well-known/oauth-protected-resource/mcp") return new Response(JSON.stringify({ authorization_servers: ["https://auth.nodcr.example"] }), { status: 200 });
+    if (url === "https://auth.nodcr.example/.well-known/oauth-authorization-server") return new Response(JSON.stringify({ authorization_endpoint: "https://auth.nodcr.example/a", token_endpoint: "https://auth.nodcr.example/t" }), { status: 200 });
+    if (url === "https://nodcr.example/mcp") return new Response("", { status: 401 });
+    return new Response("{}", { status: 404 });
+  }) as typeof fetch;
+  try { await assert.rejects(oauth.startOAuth("u1", "m3", "https://nnui.example/cb"), /자동 클라이언트 등록을 지원하지 않습니다/); }
+  finally { globalThis.fetch = realFetch; }
 });
