@@ -3,10 +3,10 @@ import { db } from "../database";
 import { readConfig } from "../config";
 import { readUserPreferences } from "../auth";
 import { readConversation, renameConversation, writeConversation } from "../conversations";
-import { getChatJob, runtimeModel, startChatJob, stopChatJob } from "../chat-runtime";
+import { chatReplying, getChatJob, runtimeModel, startChatJob, stopChatJob } from "../chat-runtime";
 import { connectionForModel } from "../connection-drivers";
 import { planAgentAccess } from "../plans";
-import { agentConversation, advanceAgentSchedule, deferAgentSchedule, endAgentSchedule, getAgentSchedule, recordScheduleOutcome, type AgentSchedule } from "../agent/store";
+import { agentConversation, advanceAgentSchedule, deferAgentSchedule, endAgentSchedule, failInterruptedSchedules, getAgentSchedule, recordScheduleOutcome, type AgentSchedule } from "../agent/store";
 import { agentClock } from "../agent/defaults";
 import { requestToolState } from "../tools/state";
 import type { Conversation, StoredMessage, UserRole } from "../types";
@@ -23,17 +23,18 @@ const APPROVAL_WAIT_LIMIT_MS = 6 * 3600_000;
 const nowIso = () => new Date().toISOString();
 const id = (prefix: string) => `${prefix}-${randomUUID()}`;
 
-type Active = { userId: string; scheduleId: string; conversationId: string; title: string; startedAt: number; waitingSince?: number; notifiedWaiting?: boolean };
-type State = { active: Map<string, Active>; viewing: Map<string, number>; cleaned?: boolean };
+type Active = { userId: string; scheduleId: string; conversationId: string; title: string; startedAt: number; missingSince?: number; waitingSince?: number; notifiedWaiting?: boolean };
+type State = { active: Map<string, Active>; viewing: Map<string, number>; starting: Set<string> };
 declare global { var neuralScheduleRuntime: State | undefined; }
-const state: State = globalThis.neuralScheduleRuntime ??= { active: new Map(), viewing: new Map() };
+const state: State = globalThis.neuralScheduleRuntime ??= { active: new Map(), viewing: new Map(), starting: new Set() };
 
 /** The browser reports that this chat is open, so a result there needs no push notification. */
 export function markChatViewed(userId: string, conversationId: string) { state.viewing.set(`${userId}:${conversationId}`, Date.now()); }
 const viewing = (userId: string, conversationId: string) => Date.now() - (state.viewing.get(`${userId}:${conversationId}`) ?? 0) < 45_000;
 
-/** Whether a scheduled run is writing into this chat right now. */
+/** Whether a scheduled run is writing into this chat right now, or about to. */
 export function scheduledRunIn(conversationId: string) {
+  if (state.starting.has(conversationId)) return true;
   for (const run of state.active.values()) if (run.conversationId === conversationId) return true;
   return false;
 }
@@ -92,11 +93,24 @@ function failStart(task: AgentSchedule & { userId: string }, error: string, opti
   if (task.notify !== false) void push(task.userId, { title: `${korean(task.userId) ? "예약 작업 실패" : "Scheduled task failed"} · ${task.title}`, body: error.slice(0, 300), url: task.conversationId ? `/chat/${task.conversationId}` : "/?schedules=1", tag: `schedule-${task.id}` });
 }
 
+/** After this long without its reply job a run is given up; a reply that was only cut off settles long before. */
+const MISSING_JOB_LIMIT_MS = 60_000;
+
 /**
  * Runs a due chat task: its message goes into its chat (or a new chat) and the chat's model answers there, with the
- * chat's tools minus those only a watching browser can answer. `manual` runs (Run now) leave the timing alone.
+ * chat's tools minus those only a watching browser can answer. `manual` runs (Run now) leave the timing alone. The chat
+ * is reserved from the busy check until the reply runs, so the clock and Run now never start two runs in it.
  */
-export async function runChatSchedule(task: AgentSchedule & { userId: string }, options: { manual?: boolean } = {}): Promise<{ started: boolean; conversationId?: string; reason?: string }> {
+export async function runChatSchedule(task: AgentSchedule & { userId: string }, options: { manual?: boolean } = {}): Promise<ChatScheduleStart> {
+  const reserved = task.conversationId && !scheduledRunIn(task.conversationId) ? task.conversationId : undefined;
+  if (reserved) state.starting.add(reserved);
+  try { return await startChatSchedule(task, options, Boolean(task.conversationId && !reserved)); }
+  finally { if (reserved) state.starting.delete(reserved); }
+}
+
+type ChatScheduleStart = { started: boolean; conversationId?: string; reason?: string };
+
+async function startChatSchedule(task: AgentSchedule & { userId: string }, options: { manual?: boolean }, taken: boolean): Promise<ChatScheduleStart> {
   const { userId } = task;
   const ko = korean(userId);
   if (!planAgentAccess(userId).enabled) { if (!options.manual) failStart(task, ko ? "현재 플랜에서는 예약 작업을 실행할 수 없습니다." : "The plan does not allow scheduled tasks.", { advance: true }); return { started: false, reason: "plan" }; }
@@ -105,20 +119,25 @@ export async function runChatSchedule(task: AgentSchedule & { userId: string }, 
   if (task.conversationId) {
     conversation = await readConversation(task.conversationId, userId);
     if (!conversation || agentConversation(task.conversationId)) { failStart(task, ko ? "작업을 실행할 채팅이 삭제되어 작업을 끝냈습니다." : "The task's chat was deleted, so the task ended.", { advance: false, end: "chat_deleted" }); return { started: false, reason: "deleted" }; }
-    const job = getChatJob(task.conversationId, userId);
-    if ((job && (job.status === "running" || job.status === "waiting")) || scheduledRunIn(task.conversationId)) {
+  }
+  let resolved: Awaited<ReturnType<typeof modelFor>>;
+  try { resolved = await modelFor(userId, [conversation?.modelId], task.modelId); }
+  catch (error) { failStart(task, error instanceof Error ? error.message : String(error), { advance: !options.manual }); return { started: false, reason: "model" }; }
+  if (task.conversationId) {
+    // Read again after the wait above: what the person wrote meanwhile stays, and nothing waits between the busy check
+    // and the slot being taken.
+    conversation = await readConversation(task.conversationId, userId);
+    if (!conversation) return { started: false, reason: "deleted" }; // just now: the next tick ends the task
+    if (taken || chatReplying(task.conversationId)) {
       if (options.manual) return { started: false, reason: "busy" };
       if ((task.deferCount ?? 0) < MAX_DEFERS) { deferAgentSchedule(task.id, 60_000); recordScheduleOutcome(task.id, { status: "deferred", error: null }); return { started: false, reason: "busy" }; }
       failStart(task, ko ? "채팅이 30분 동안 계속 응답 중이어서 이번 실행을 건너뛰었습니다." : "The chat stayed busy for 30 minutes, so this run was skipped.", { advance: true });
       return { started: false, reason: "busy" };
     }
   }
-  let resolved: Awaited<ReturnType<typeof modelFor>>;
-  try { resolved = await modelFor(userId, [conversation?.modelId], task.modelId); }
-  catch (error) { failStart(task, error instanceof Error ? error.message : String(error), { advance: !options.manual }); return { started: false, reason: "model" }; }
   // The slot is used up before the reply starts, so the next tick does not run it again.
   const runNumber = (task.runCount ?? 0) + 1;
-  if (!options.manual) advanceAgentSchedule(task.id);
+  if (!options.manual && !advanceAgentSchedule(task.id, Date.now(), task.nextRunAt)) return { started: false, reason: "moved" };
   const stamp = nowIso();
   const prefs = readUserPreferences(userId) as { defaultReasoningPresetId?: string; enabledTools?: unknown; language?: "ko" | "en" };
   if (!conversation) {
@@ -144,13 +163,14 @@ export async function runChatSchedule(task: AgentSchedule & { userId: string }, 
   const presets = resolved.model.reasoningPresets || [];
   const preset = [task.reasoningPresetId, conversation.reasoningPresetId, prefs.defaultReasoningPresetId].find(value => value && presets.some(item => item.id === value));
   const conversationId = conversation.id;
-  state.active.set(run.id, { userId, scheduleId: task.id, conversationId, title: task.title, startedAt: Date.now() });
+  const active: Active = { userId, scheduleId: task.id, conversationId, title: task.title, startedAt: Date.now() };
+  state.active.set(run.id, active);
   try {
     await startChatJob({
       conversationId, branchId: branch.id, assistantMessageId, modelId: resolved.model.id, aliasBaseModelId: resolved.aliasBaseModelId, reasoningPresetId: preset, tools,
       messages: branch.messages.map(item => ({ id: item.id, role: item.role, content: item.content, ...(item.contextPrefix ? { contextPrefix: item.contextPrefix } : {}), reasoning_content: item.reasoning, toolEvents: item.toolEvents, attachments: item.attachments?.map(({ id: attachmentId }) => ({ id: attachmentId })) })),
       clientContext: { timeZone: task.timeZone, language: prefs.language === "en" ? "en" : "ko", locale: prefs.language === "en" ? "en-US" : "ko-KR" },
-    }, userId, userRole(userId), { scheduled: { scheduleId: task.id, runId: run.id, mark, onSettled: result => void settleChatRun(run.id, result) } });
+    }, userId, userRole(userId), { scheduled: { scheduleId: task.id, runId: run.id, mark, onSettled: result => void settleChatRun(run.id, active, result).catch(error => console.error("Scheduled run could not be settled", error)) } });
   } catch (error) {
     state.active.delete(run.id);
     const reason = error instanceof Error ? error.message : String(error);
@@ -174,11 +194,9 @@ async function eraseRun(userId: string, conversationId: string, messageIds: stri
   await writeConversation(conversation, userId, () => { const job = getChatJob(conversationId, userId); return !job || !(job.status === "running" || job.status === "waiting"); });
 }
 
-async function settleChatRun(runId: string, result: { status: string; content: string; error?: string; messageId: string }) {
-  const active = state.active.get(runId);
-  state.active.delete(runId);
+async function settleChatRun(runId: string, active: Active, result: { status: string; content: string; error?: string; messageId: string }) {
   const run = getScheduleRun(runId);
-  if (!active || !run) return;
+  if (!run) { state.active.delete(runId); return; }
   const { userId, scheduleId, conversationId, title } = active;
   const control = takeScheduleControl(runId);
   const task = getAgentSchedule(userId, scheduleId);
@@ -187,7 +205,9 @@ async function settleChatRun(runId: string, result: { status: string; content: s
   try {
     if (status === "skipped") await eraseRun(userId, conversationId, [run.userMessageId, run.assistantMessageId].filter((value): value is string => Boolean(value)));
   } catch (error) { console.warn("Unable to remove a skipped scheduled run", error instanceof Error ? error.message : error); }
-  finishScheduleRun(runId, { status, note: control.note ?? null, error: status === "failed" ? result.error || "The reply failed." : null });
+  // Only now may the next run write into the chat: removing a skipped one rewrites it.
+  state.active.delete(runId);
+  if (!finishScheduleRun(runId, { status, note: control.note ?? null, error: status === "failed" ? result.error || "The reply failed." : null })) return;
   if (task) {
     recordScheduleOutcome(scheduleId, { status, error: status === "failed" ? result.error || null : null, ...(control.note !== undefined ? { memo: control.note } : {}) });
     if (control.finish && task.enabled) endAgentSchedule(userId, scheduleId, "condition");
@@ -197,16 +217,29 @@ async function settleChatRun(runId: string, result: { status: string; content: s
   void push(userId, { title: `${status === "failed" ? (ko ? "예약 작업 실패" : "Scheduled task failed") : (ko ? "예약 작업" : "Scheduled task")} · ${title}${control.finish ? (ko ? " (종료)" : " (ended)") : ""}`, body, url: `/chat/${conversationId}`, tag: `schedule-${scheduleId}` });
 }
 
+/** At server start, before the clock starts any run: what was running when the server stopped cannot resume. */
+export function failInterruptedScheduledWork() {
+  const message = "The server restarted while this run was in progress.";
+  try { failInterruptedScheduleRuns(message); failInterruptedSchedules(message); } catch (error) { console.error("Scheduled run cleanup failed", error); }
+}
+
 /**
- * Called from the agent scheduler's tick: runs waiting for a tool approval tell the person once, and are stopped
+ * Called from the scheduled-task clock: runs waiting for a tool approval tell the person once, and are stopped
  * after a long wait so the chat is free for the next run.
  */
 export function watchScheduledRuns() {
-  if (!state.cleaned) { state.cleaned = true; try { failInterruptedScheduleRuns("The server restarted while this run was in progress."); } catch (error) { console.error("Scheduled run cleanup failed", error); } }
   const now = Date.now();
   for (const [runId, active] of state.active) {
     const job = getChatJob(active.conversationId, active.userId);
-    if (!job) { state.active.delete(runId); continue; }
+    if (!job) {
+      // Starting, or cut off (its chat was deleted) and about to settle: only one that never does is ended here.
+      active.missingSince ??= now;
+      if (now - active.missingSince < MISSING_JOB_LIMIT_MS) continue;
+      state.active.delete(runId);
+      if (finishScheduleRun(runId, { status: "failed", error: "The reply ended without a result." })) recordScheduleOutcome(active.scheduleId, { status: "failed", error: "The reply ended without a result." });
+      continue;
+    }
+    active.missingSince = undefined;
     if (job.status !== "waiting") { active.waitingSince = undefined; continue; }
     active.waitingSince ??= now;
     if (!active.notifiedWaiting && now - active.waitingSince > 20_000) {

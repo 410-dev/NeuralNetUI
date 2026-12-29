@@ -1107,16 +1107,24 @@ async function run(job: ChatJob) {
   }
 }
 
+/**
+ * A person's second request joins the reply in progress. An unattended run cannot: its own reply would never start and
+ * its settle handler never be called, which left it "running" for good.
+ */
+function refuseSecondRun(options: { agent?: AgentJobOptions; scheduled?: ScheduledJobOptions }) {
+  if (options.scheduled || options.agent?.mode === "sub") throw new Error("Another reply started in this chat first.");
+}
+
 export async function startChatJob(input: StartChatJobInput, userId: string, userRole: UserRole = "user", options: { agent?: AgentJobOptions; scheduled?: ScheduledJobOptions } = {}) {
   // The agent's own sessions start only through the agent runtime, which supplies their tools and rules.
   if (!options.agent && agentConversation(input.conversationId)) throw new Error("This chat belongs to the agent. Send messages from the agent screen.");
   let existing = jobs.get(input.conversationId);
-  if (existing && existing.userId === userId && ["running", "waiting"].includes(existing.status)) return snapshot(existing);
+  if (existing && existing.userId === userId && ["running", "waiting"].includes(existing.status)) { refuseSecondRun(options); return snapshot(existing); }
   const conversation = await readConversation(input.conversationId, userId);
   if (!conversation) throw new Error("Conversation not found.");
   if (!conversation.branches.some((branch) => branch.id === input.branchId)) throw new Error("Conversation branch not found.");
   existing = jobs.get(input.conversationId);
-  if (existing && existing.userId === userId && ["running", "waiting"].includes(existing.status)) return snapshot(existing);
+  if (existing && existing.userId === userId && ["running", "waiting"].includes(existing.status)) { refuseSecondRun(options); return snapshot(existing); }
   assertRoomForChat(userId);
   const config=await readConfig();const {base}=runtimeModel(config,input,userId);
   // Agent sessions run beside the person's own chats, so they do not take the one-reply-at-a-time slot; limits still apply.
@@ -1144,6 +1152,11 @@ function discardJob(job: ChatJob) {
 
 export function getChatJob(conversationId: string, userId: string) {
   const job = jobs.get(conversationId); return job?.userId === userId ? job : undefined;
+}
+
+/** Whether a reply is being written in this chat (or waits for a tool approval). */
+export function chatReplying(conversationId: string) {
+  const job = jobs.get(conversationId); return job?.status === "running" || job?.status === "waiting";
 }
 
 export function subscribeToChatJob(job: ChatJob) {

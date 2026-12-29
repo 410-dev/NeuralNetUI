@@ -20,8 +20,9 @@ export function getScheduleRun(id: string) {
   return row ? run(row) : undefined;
 }
 
+/** Ends a run once: false when it had already ended (or was removed), and nothing changes then. */
 export function finishScheduleRun(id: string, outcome: { status: ScheduleRunStatus; note?: string | null; error?: string | null }) {
-  db.prepare("UPDATE schedule_runs SET status = ?, note = ?, error = ?, finished_at = ? WHERE id = ?").run(outcome.status, outcome.note?.slice(0, 4000) ?? null, outcome.error?.slice(0, 4000) ?? null, new Date().toISOString(), id);
+  return db.prepare("UPDATE schedule_runs SET status = ?, note = ?, error = ?, finished_at = ? WHERE id = ? AND status = 'running'").run(outcome.status, outcome.note?.slice(0, 4000) ?? null, outcome.error?.slice(0, 4000) ?? null, new Date().toISOString(), id).changes === 1;
 }
 
 export function listScheduleRuns(userId: string, scheduleId: string, limit = 30): ScheduleRun[] {

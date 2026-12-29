@@ -1,6 +1,6 @@
-import { dueAgentSchedules } from "../agent/store";
+import { advanceAgentSchedule, dueAgentSchedules, recordScheduleOutcome } from "../agent/store";
 import { pumpRuns, startScheduledAgentRun } from "../agent/runtime";
-import { runChatSchedule, watchScheduledRuns } from "./runtime";
+import { failInterruptedScheduledWork, runChatSchedule, watchScheduledRuns } from "./runtime";
 
 /**
  * The scheduled-task clock, apart from the agent's: it checks for due tasks every few seconds, on the second, so a task
@@ -18,7 +18,12 @@ async function tick() {
     try {
       if (due.target === "chat") await runChatSchedule(due);
       else await startScheduledAgentRun(due, at);
-    } catch (error) { console.error(`Scheduled task ${due.id} failed to start`, error); }
+    } catch (error) {
+      console.error(`Scheduled task ${due.id} failed to start`, error);
+      // The failure shows on the task, and a slot not used up yet is, instead of failing again every few seconds.
+      recordScheduleOutcome(due.id, { status: "failed", error: error instanceof Error ? error.message : String(error) });
+      advanceAgentSchedule(due.id, Date.now(), due.nextRunAt);
+    }
   }
   watchScheduledRuns();
   await pumpRuns().catch(error => console.error("Agent runs failed to start", error));
@@ -28,6 +33,7 @@ async function tick() {
 export function ensureScheduleClock() {
   if (state.started) return;
   state.started = true;
+  failInterruptedScheduledWork();
   const run = () => { state.ticking ??= tick().catch(error => console.error("Scheduled task tick failed", error)).finally(() => { state.ticking = undefined; }); };
   // On the second, so runs land close to the minute they are due.
   setTimeout(() => { run(); state.timer = setInterval(run, TICK_MS); state.timer.unref?.(); }, 1_000 - (Date.now() % 1_000) + 50).unref?.();

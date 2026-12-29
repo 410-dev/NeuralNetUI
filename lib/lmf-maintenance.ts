@@ -1,5 +1,5 @@
 import { connectionHeaders, envApiKey } from "./connection-drivers";
-import { deleteRemoteLmfSession, dropLmfSessionRow, lmfSessionCache, lmfSessionRowsFor, staleLmfSessions } from "./lmf";
+import { deleteRemoteLmfSession, dropLmfSessionRow, lmfSessionCache, lmfSessionRowsFor, restoreLmfSessionRow, staleLmfSessions } from "./lmf";
 
 declare global {
   var neuralLmfSweep: Promise<void> | undefined;
@@ -45,14 +45,25 @@ export async function lmfCacheOfConversation(conversationId: string) {
   return undefined;
 }
 
-/** Closes (and purges) a chat's LMFuseFramework sessions now; the chat keeps its history and opens a new session next time. */
+/**
+ * Closes (and purges) a chat's LMFuseFramework sessions now; the chat keeps its history and opens a new session next
+ * time. Closing cancels what the session is answering, so a chat with a reply in progress (the person answered in the
+ * thread, or the next run continues it) is left alone. The record goes first, in the same step as that check: a reply
+ * that starts while the server is being asked no longer finds the session.
+ */
 export async function closeLmfSessionsOf(conversationId: string) {
   const { readConfig } = await import("./config");
+  const { chatReplying } = await import("./chat-runtime");
   const { connections } = await readConfig();
   for (const row of lmfSessionRowsFor(conversationId)) {
+    if (chatReplying(conversationId)) return;
     const connection = connections.find(item => item.id === row.connectionId);
-    if (!connection || connection.driver !== "lmf") { dropLmfSessionRow(row); continue; }
-    try { if (await deleteRemoteLmfSession(connection, connectionHeaders(connection, envApiKey(connection.driver)), row.sessionId)) dropLmfSessionRow(row); }
-    catch (error) { console.warn(`Unable to close LMFuseFramework session ${row.sessionId}; the sweep retries later`, error instanceof Error ? error.message : error); }
+    dropLmfSessionRow(row);
+    if (!connection || connection.driver !== "lmf") continue;
+    try { if (!await deleteRemoteLmfSession(connection, connectionHeaders(connection, envApiKey(connection.driver)), row.sessionId)) restoreLmfSessionRow(row); }
+    catch (error) {
+      restoreLmfSessionRow(row);
+      console.warn(`Unable to close LMFuseFramework session ${row.sessionId}; the sweep retries later`, error instanceof Error ? error.message : error);
+    }
   }
 }

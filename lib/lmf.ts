@@ -120,6 +120,11 @@ export function dropLmfSessionRow(row: Pick<LmfSessionRow, "conversationId" | "c
   db.prepare("DELETE FROM lmf_sessions WHERE conversation_id = ? AND connection_id = ? AND model = ? AND session_id = ?").run(row.conversationId, row.connectionId, row.model, row.sessionId);
 }
 
+/** Puts a dropped record back so the sweep can retry, unless the chat has opened a new session meanwhile. */
+export function restoreLmfSessionRow(row: Pick<LmfSessionRow, "conversationId" | "connectionId" | "model" | "sessionId" | "updatedAt">) {
+  db.prepare("INSERT OR IGNORE INTO lmf_sessions(conversation_id, connection_id, model, session_id, updated_at) VALUES (?, ?, ?, ?, ?)").run(row.conversationId, row.connectionId, row.model, row.sessionId, row.updatedAt);
+}
+
 /** `DELETE /v1/lmf/sessions/{id}?purge=1`: closes the session and asks the server to delete its records. A session already gone counts as done. */
 export async function deleteRemoteLmfSession(connection: Pick<ConnectionConfig, "baseUrl">, headers: Record<string, string>, sessionId: string, request: typeof fetch = fetch) {
   const response = await request(`${lmfEndpoint(connection.baseUrl, `sessions/${encodeURIComponent(sessionId)}`)}?purge=1`, { method: "DELETE", headers, signal: AbortSignal.timeout(15_000), cache: "no-store" });

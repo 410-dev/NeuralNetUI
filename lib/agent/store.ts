@@ -320,20 +320,21 @@ export function dueAgentSchedules(at = new Date()): Array<AgentSchedule & { user
 
 /**
  * Moves a schedule past this run: a one-time wakeup turns off, recurring work moves to its next slot after now. Work
- * that reached its number of runs or its end time turns off too, with the reason.
+ * that reached its number of runs or its end time turns off too, with the reason. With `due` (the time the caller found
+ * it due), only while that is still its next run: false means it was removed, turned off, moved or taken meanwhile.
  */
-export function advanceAgentSchedule(id: string, at = Date.now()) {
+export function advanceAgentSchedule(id: string, at = Date.now(), due?: string): boolean {
   const row = db.prepare("SELECT * FROM agent_schedules WHERE id = ?").get(id) as ScheduleRow | undefined;
-  if (!row) return;
+  if (!row || (due !== undefined && (row.enabled !== 1 || row.next_run_at !== due))) return false;
   const runCount = (row.run_count ?? 0) + 1, stamp = new Date(at).toISOString();
-  const stop = (reason: ScheduleEndReason) => db.prepare("UPDATE agent_schedules SET enabled = 0, last_run_at = ?, next_run_at = NULL, run_count = ?, end_reason = ?, defer_count = 0, updated_at = ? WHERE id = ?").run(stamp, runCount, reason, now(), id);
+  const stop = (reason: ScheduleEndReason) => db.prepare("UPDATE agent_schedules SET enabled = 0, last_run_at = ?, next_run_at = NULL, run_count = ?, end_reason = ?, defer_count = 0, updated_at = ? WHERE id = ?").run(stamp, runCount, reason, now(), id).changes > 0;
   const rule = ruleOf(row);
   if (row.kind === "once" || !rule) return stop("done");
   if (row.max_runs && runCount >= row.max_runs) return stop("max_runs");
   const next = nextOccurrence(rule, at, validTimeZone(row.time_zone), rule.type === "interval" && row.next_run_at ? Date.parse(row.next_run_at) : undefined);
   if (next === undefined) return stop("done");
   if (row.ends_at && next > Date.parse(row.ends_at)) return stop("ends_at");
-  db.prepare("UPDATE agent_schedules SET next_run_at = ?, last_run_at = ?, run_count = ?, defer_count = 0, updated_at = ? WHERE id = ?").run(new Date(next).toISOString(), stamp, runCount, now(), id);
+  return db.prepare("UPDATE agent_schedules SET next_run_at = ?, last_run_at = ?, run_count = ?, defer_count = 0, updated_at = ? WHERE id = ?").run(new Date(next).toISOString(), stamp, runCount, now(), id).changes > 0;
 }
 
 /** Holds a due run back for a while (its chat is busy), without counting it as a run. */
@@ -420,6 +421,14 @@ export function queuedAgentRuns(): AgentRun[] {
   return (db.prepare("SELECT * FROM agent_runs WHERE status = 'queued' ORDER BY created_at LIMIT 500").all() as RunRow[]).map(run);
 }
 
+/**
+ * Takes a queued run for starting it. Only one caller gets true, however many saw it queued: several clocks and events
+ * look at the queue, and a run started twice has two chats, of which the first to end closes the other's session.
+ */
+export function claimAgentRun(id: string, startedAt = now()) {
+  return db.prepare("UPDATE agent_runs SET status = 'running', started_at = ?, updated_at = ? WHERE id = ? AND status = 'queued'").run(startedAt, startedAt, id).changes === 1;
+}
+
 export function runningAgentRunCount(userId: string) {
   return (db.prepare("SELECT COUNT(*) AS n FROM agent_runs WHERE user_id = ? AND status = 'running'").get(userId) as { n: number }).n;
 }
@@ -447,4 +456,10 @@ export function addAgentRunStep(id: string, title: string, summary?: string) {
 /** Runs left running when the server stopped cannot resume; they are marked failed at start. */
 export function failInterruptedAgentRuns(message: string) {
   return db.prepare("UPDATE agent_runs SET status = 'failed', error = ?, finished_at = ? WHERE status IN ('running', 'waiting')").run(message, now()).changes;
+}
+
+/** Tasks whose last run was cut off by the restart no longer say "running"; one whose run is still queued will run. */
+export function failInterruptedSchedules(message: string) {
+  return db.prepare(`UPDATE agent_schedules SET last_status = 'failed', last_error = ? WHERE last_status = 'running'
+    AND NOT EXISTS (SELECT 1 FROM agent_runs r WHERE r.schedule_id = agent_schedules.id AND r.status = 'queued')`).run(message).changes;
 }

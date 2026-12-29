@@ -19,7 +19,7 @@ import { isViewingAgent } from "./presence";
 import {
   advanceAgentSchedule, agentRunLoad, AGENT_RUN_LIMITS, createAgentProfile, createAgentRun, failInterruptedAgentRuns, getAgentRun, listAgentItems,
   listAgentProfiles, queuedAgentRuns, readAgentProfile, registerAgentConversation, runningAgentRunCount, saveAgentSettings, setAgentHeartbeat,
-  updateAgentRun, addAgentRunStep, DEFAULT_AGENT_SETTINGS, type AgentRunQuestion, getAgentSchedule, endAgentSchedule, recordScheduleOutcome, type AgentSchedule, keptSeriesConversation, scheduleConversationsWithSessions, type AgentProfile, type AgentRun, type AgentSettings,
+  claimAgentRun, updateAgentRun, addAgentRunStep, DEFAULT_AGENT_SETTINGS, type AgentRunQuestion, getAgentSchedule, endAgentSchedule, recordScheduleOutcome, type AgentSchedule, keptSeriesConversation, scheduleConversationsWithSessions, type AgentProfile, type AgentRun, type AgentSettings,
 } from "./store";
 import { keepsSeriesSession, reusesSeriesSession } from "./series";
 import { scheduleToolState } from "./overrides";
@@ -30,7 +30,7 @@ import { scheduleConditionLines, takeScheduleControl } from "../schedules/contro
 import { SCHEDULED_TASKS_PROVIDER_ID } from "../schedules/tool";
 
 type Pending = { messages: StoredMessage[]; trigger: boolean; autonomous: boolean };
-type RuntimeState = { pending: Map<string, Pending>; locks: Map<string, Promise<unknown>>; changed: Map<string, number>; timer?: ReturnType<typeof setInterval>; started: boolean; ticking?: Promise<void> };
+type RuntimeState = { pending: Map<string, Pending>; locks: Map<string, Promise<unknown>>; changed: Map<string, number>; timer?: ReturnType<typeof setInterval>; started: boolean; ticking?: Promise<void>; pumping?: Promise<void>; pumpAgain?: boolean };
 declare global { var neuralAgentRuntime: RuntimeState | undefined; }
 const state: RuntimeState = globalThis.neuralAgentRuntime ??= { pending: new Map(), locks: new Map(), changed: new Map(), started: false };
 /** Runs a subagent declared failed (report_failure), with the reason; read when the run ends. */
@@ -353,8 +353,9 @@ export async function releaseScheduleSessions(userId: string, scheduleId: string
 }
 
 async function startRun(run: AgentRun) {
+  if (!claimAgentRun(run.id)) return;
   const profile = readAgentProfile(run.userId);
-  if (!profile) { updateAgentRun(run.id, { status: "failed", error: "No agent profile.", finishedAt: nowIso() }); return; }
+  if (!profile) throw new Error("No agent profile.");
   const { settings, userId } = profile;
   // Fails the run before anything is written when no model is usable by the agent.
   await agentModel(userId, settings.subagentModelId || settings.modelId);
@@ -378,13 +379,14 @@ async function startRun(run: AgentRun) {
     await writeConversation({ id: conversationId, title: run.title, modelId: "agent", activeBranchId: branchId, createdAt: stamp, updatedAt: stamp, branches: [{ id: branchId, name: "Main", messages: [first], createdAt: stamp, updatedAt: stamp }] }, userId);
   }
   registerAgentConversation(userId, conversationId, "sub", run.id);
-  updateAgentRun(run.id, { status: "running", startedAt: stamp, conversationId });
+  updateAgentRun(run.id, { startedAt: stamp, conversationId });
   markAgentChanged(userId);
   await startRunJob(run, profile, conversationId, branchId, history, 0);
 }
 
 /** One attempt at a run's reply; a reply discarded for repeating itself is attempted again. */
-async function startRunJob(run: AgentRun, profile: AgentProfile, conversationId: string, branchId: string, history: StoredMessage[], attempt: number) {
+async function startRunJob(started: AgentRun, profile: AgentProfile, conversationId: string, branchId: string, history: StoredMessage[], attempt: number) {
+  const run: AgentRun = { ...started, conversationId };
   const { settings, userId } = profile;
   // A scheduled run uses its schedule's model, reasoning preset and tools where the person set them.
   const schedule = run.kind === "schedule" && run.scheduleId ? getAgentSchedule(userId, run.scheduleId) : undefined;
@@ -447,7 +449,8 @@ async function finishRun(run: AgentRun, result: { status: string; content: strin
     void pumpRuns();
     return;
   }
-  void settleRunSession(getAgentRun(run.userId, run.id) ?? run).catch(error => console.warn("Unable to settle a subagent session", error instanceof Error ? error.message : error));
+  // The chat this reply was written in, not whatever the record names by now.
+  void settleRunSession(run).catch(error => console.warn("Unable to settle a subagent session", error instanceof Error ? error.message : error));
   // Work the person asked for always posts its result; automatic runs speak through notify_user, except a reported
   // failure. The result goes into the agent chat as a short notice in the person's language without starting a main
   // turn (which would read the whole main chat again just to restate it); the main agent reads it with the next message.
@@ -518,7 +521,18 @@ async function concurrencyLimit(userId: string) {
 }
 
 /** Starts queued runs while each account's subagent server has room: in parallel only up to its concurrent request limit. */
-export async function pumpRuns() {
+export function pumpRuns(): Promise<void> {
+  // One pass at a time, so two passes never both count the same free room; a call during a pass asks for another one,
+  // since the running pass may have read the queue already.
+  state.pumpAgain = true;
+  return state.pumping ??= (async () => {
+    // Cleared in the same step as the last look at pumpAgain, so no call falls between two passes.
+    try { while (state.pumpAgain) { state.pumpAgain = false; await startQueuedRuns(); } }
+    finally { state.pumping = undefined; }
+  })();
+}
+
+async function startQueuedRuns() {
   const byUser = new Map<string, AgentRun[]>();
   for (const run of queuedAgentRuns()) byUser.set(run.userId, [...(byUser.get(run.userId) ?? []), run]);
   for (const [userId, runs] of byUser) {
@@ -528,7 +542,9 @@ export async function pumpRuns() {
       if (room <= 0) break;
       room--;
       await startRun(run).catch(error => {
-        updateAgentRun(run.id, { status: "failed", error: error instanceof Error ? error.message : String(error), finishedAt: nowIso() });
+        const reason = error instanceof Error ? error.message : String(error);
+        updateAgentRun(run.id, { status: "failed", error: reason, finishedAt: nowIso() });
+        if (run.scheduleId) recordScheduleOutcome(run.scheduleId, { status: "failed", error: reason });
         markAgentChanged(userId);
       });
     }
@@ -562,7 +578,7 @@ async function tick() {
  * (its periodic check) are on, since the person scheduled it themselves. The agent is set up if it never was.
  */
 export async function startScheduledAgentRun(due: AgentSchedule & { userId: string }, at = Date.now()) {
-  advanceAgentSchedule(due.id, at);
+  if (!advanceAgentSchedule(due.id, at, due.nextRunAt)) return;
   if (!planAgentAccess(due.userId).enabled) { recordScheduleOutcome(due.id, { status: "failed", error: "The plan does not include the agent." }); return; }
   const language = readUserPreferences(due.userId).language === "en" ? "en" : "ko";
   await ensureAgent(due.userId, language);
@@ -570,7 +586,7 @@ export async function startScheduledAgentRun(due: AgentSchedule & { userId: stri
   createAgentRun(due.userId, { kind: "schedule", title: due.title, instructions: scheduleInstructions(due), scheduleId: due.id });
   recordScheduleOutcome(due.id, { status: "running", error: null });
   markAgentChanged(due.userId);
-  void pumpRuns();
+  // The clock starts queued runs once every due task is in the queue.
 }
 
 /** A scheduled subagent's instructions, with the task's conditions and the note its previous run left. */
