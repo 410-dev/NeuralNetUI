@@ -100,7 +100,11 @@ const fetcher = (settings: Pick<SsoSettings, "issuer" | "internalUrl">) => (url:
 };
 
 type Provider = { config: oidc.Configuration; keys: ReturnType<typeof createRemoteJWKSet>; at: number };
-declare global { var neuralSsoProvider: { id: string; provider: Promise<Provider> } | undefined; }
+/**
+ * Kept in this module, not on globalThis: the build puts openid-client into the server twice (for the routes and for
+ * instrumentation.ts, which checks accounts every hour), and one copy refuses a Configuration the other one made.
+ */
+let cached: { id: string; provider: Promise<Provider> } | undefined;
 async function discover(settings: SsoSettings): Promise<Provider> {
   const secret = secretOf(settings);
   if (!secret) throw new SsoError("unavailable", "The client secret cannot be read.");
@@ -113,11 +117,11 @@ async function discover(settings: SsoSettings): Promise<Provider> {
 }
 async function provider(settings: SsoSettings) {
   const id = createHash("sha256").update(JSON.stringify([settings.issuer, settings.clientId, settings.clientSecret, settings.internalUrl])).digest("hex");
-  let known = globalThis.neuralSsoProvider;
+  let known = cached;
   if (known?.id === id) { const ready = await known.provider.catch(() => undefined); if (ready && Date.now() - ready.at < 60 * 60_000) return ready; }
-  known = globalThis.neuralSsoProvider = { id, provider: discover(settings) };
+  known = cached = { id, provider: discover(settings) };
   try { return await known.provider; }
-  catch (error) { if (globalThis.neuralSsoProvider === known) globalThis.neuralSsoProvider = undefined; if (error instanceof SsoError) throw error; throw new SsoError("unavailable", `Discovery failed: ${reason(error)}`); }
+  catch (error) { if (cached === known) cached = undefined; if (error instanceof SsoError) throw error; throw new SsoError("unavailable", `Discovery failed: ${reason(error)}`); }
 }
 export function reason(error: unknown): string {
   if (!(error instanceof Error)) return String(error);

@@ -247,6 +247,15 @@ try {
   assert.equal((await new Browser().json("/api/auth/status")).sso, false); assert.equal((await new Browser().go("/api/auth/sso/start")).headers.get("location"), "/#sso=off"); assert.equal(await (await asUser("quiet")).signedIn(), "quiet");
   await setting({ action: "update", enabled: true }); await stop(); await start(); assert.equal(await newbie.sso(), "/", "after a restart too");
 
+  // -- the hourly check and the sign-in routes are separate copies of the code in the build: whichever reaches the SSO
+  // server first, the other must still work. Only this start runs the check's five-minute clock every half second.
+  await stop(); env.NODE_OPTIONS = `--import data:text/javascript,${encodeURIComponent("const real = setInterval; globalThis.setInterval = (run, ms, ...rest) => real(run, ms === 300000 ? 500 : ms, ...rest);")}`;
+  const { sub } = people.newbie, checkAgain = async what => { db.prepare("UPDATE sso_identities SET checked_at = NULL WHERE subject = ?").run(sub); await until(what, () => db.prepare("SELECT checked_at FROM sso_identities WHERE subject = ?").get(sub).checked_at); };
+  await start(); await checkAgain("the check after a start"); assert.equal(await newbie.sso(), "/", "signing in after the check");
+  await checkAgain("the check after a sign-in"); assert.equal(await newbie.sso(), "/", "and once more");
+  await stop(); if (process.env.NODE_OPTIONS === undefined) delete env.NODE_OPTIONS; else env.NODE_OPTIONS = process.env.NODE_OPTIONS;
+  await start();
+
   // -- a database without its key: nothing breaks, it just has to be connected again
   await stop(); await rm(path.join(data, "sso.key")); await start();
   assert.equal((await admin.json("/api/system/sso")).broken, true); assert.equal((await new Browser().json("/api/auth/status")).sso, false);
