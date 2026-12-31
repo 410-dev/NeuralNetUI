@@ -1,4 +1,5 @@
 import { grantFor, recordCall } from "@/lib/computer-apps";
+import { recordComputerCall } from "@/lib/computer-calls";
 import { computerFetch, LINK_SCHEME } from "@/lib/computers";
 import { db } from "@/lib/database";
 import { toolPolicies } from "@/lib/mcp";
@@ -54,14 +55,21 @@ function runTool(grant: Grant, message: Message, signal: AbortSignal) {
       const beat = setInterval(() => write(encoder.encode(": working\n\n")), BEAT_MS);
       const stop = AbortSignal.any([signal, abort.signal]);
       try {
-        const policy = toolPolicies(connectionOf(grant)).get(name);
+        const connectionId = connectionOf(grant), policy = toolPolicies(connectionId).get(name), started = Date.now();
         if (policy === "blocked") throw new Error(`The owner of this computer has blocked ${name}.`);
         recordCall(grant, name);
-        if (name.startsWith("browser_")) event(answer(message.id, await callObscuraTool(grant.user_id, browserSession(grant), name, (message.params?.arguments || {}) as Record<string, unknown>, stop)));
+        if (name.startsWith("browser_")) event(answer(message.id, await callObscuraTool(grant.user_id, browserSession(grant), name, (message.params?.arguments || {}) as Record<string, unknown>, stop, undefined, grant.app_name)));
         else {
-          const response = await ask(grant, message, stop);
-          if ((response.headers.get("content-type") || "").includes("text/event-stream") && response.body) for (const reader = response.body.getReader();;) { const { value, done } = await reader.read(); if (done) break; write(value); }
-          else event(await response.json());
+          let ok = false;
+          try {
+            const response = await ask(grant, message, stop);
+            // The answer passes through unread; only its end tells whether the tool reported an error.
+            let tail = "";
+            const decoder = new TextDecoder();
+            if ((response.headers.get("content-type") || "").includes("text/event-stream") && response.body) for (const reader = response.body.getReader();;) { const { value, done } = await reader.read(); if (done) break; write(value); tail = (tail + decoder.decode(value, { stream: true })).slice(-200); }
+            else { const body = await response.json(); event(body); tail = JSON.stringify(body).slice(-200); }
+            ok = response.ok && !/"isError":\s*true\s*\}\s*\}\s*$/.test(tail);
+          } finally { recordComputerCall(connectionId, name, ok, Date.now() - started, grant.app_name); }
         }
       } catch (error) { event(answer(message.id, { content: [{ type: "text", text: `Error: ${error instanceof Error ? error.message : String(error)}` }], isError: true })); }
       finally { clearInterval(beat); try { controller.close(); } catch { /* already closed */ } }

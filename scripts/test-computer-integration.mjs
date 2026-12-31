@@ -33,7 +33,8 @@ async function until(what, check) { for (let index = 0; index < 150; index++) { 
 const computer = async () => (await json("/api/computers")).computers[0];
 
 // A stand-in for the desktop's VNC server: greets, then echoes.
-const desktop = net.createServer(socket => { socket.write("RFB 003.008\n"); socket.on("data", chunk => socket.write(chunk)); socket.on("error", () => undefined); });
+let desktopVisits = 0;
+const desktop = net.createServer(socket => { desktopVisits++; socket.write("RFB 003.008\n"); socket.on("data", chunk => socket.write(chunk)); socket.on("error", () => undefined); });
 desktop.listen(0, "127.0.0.1"); await once(desktop, "listening");
 const env = { ...process.env, NNUI_VM_KEY: "integration-test-key-0123456789", NNUI_VM_PORT: String(vmPort), NNUI_VM_HOME: path.join(work, "vm"), NNUI_VM_ACCOUNTS: "0", NNUI_VM_LINK_FILE: path.join(work, "link.json"), NNUI_VM_VNC_PORT: String(desktop.address().port) };
 const vm = "vm-agent/neuralnetui_vm.py", config = path.join(work, "vm.json");
@@ -59,9 +60,15 @@ try {
   // -- NeuralNetUI's own use of it
   const tools = (await json(`/api/mcp-connections/${connected.connectionId}/tools`)).tools;
   assert.ok(tools.some(tool => tool.name === "shell_run"));
-  assert.equal((await json("/api/vm/info")).info.server_version, "1.4.0");
+  assert.equal((await json("/api/vm/info")).info.server_version, "1.5.0");
+  const { usage, outdated } = await json("/api/vm/usage");
+  assert.equal(outdated, false);
+  assert.ok(usage.cpu.percent >= 0 && usage.cpu.percent <= 100 && usage.memory.used > 0 && usage.memory.total > usage.memory.used && usage.disk.total > usage.disk.used, JSON.stringify(usage));
+  assert.deepEqual((await json("/api/schedules/pulse")).computer, { online: true });
 
   // -- the desktop: only for the owner, only from our own page
+  // Looking whether there is a desktop must not connect to it: TigerVNC locks an address out after a few such visits.
+  if (process.platform === "linux") assert.equal(desktopVisits, 0);
   const viewer = (headers) => new WebSocket(`ws://127.0.0.1:${port}/api/computers/${connected.id}/desktop`, { headers });
   const refused = async headers => { const socket = viewer(headers); const [error] = await once(socket, "error"); return error.message; };
   assert.match(await refused({ origin: root }), /403/, "no sign-in");
@@ -105,6 +112,8 @@ try {
   assert.match((await app.callTool({ name: "shell_run", arguments: { command: "id" } })).content[0].text, /blocked/);
   const overview = await computer();
   assert.equal(overview.apps[0].name, "QA app"); assert.equal(overview.calls[0].tool, "shell_run");
+  const log = (await json("/api/vm/usage")).calls;
+  assert.deepEqual(log.slice(0, 2).map(call => [call.source, call.tool, call.ok]), [["QA app", "shell_run", true], ["QA app", "shell_run", true]]);
 
   // -- restarts on either side heal by themselves
   await stop(server); await delay(500); await startServer();
@@ -120,6 +129,7 @@ try {
   await json(`/api/computers/${connected.id}`, "DELETE");
   await until("the computer learns it was removed", () => /disconnected in NeuralNetUI; connect it again/.test(logs));
   assert.equal((await json("/api/computers")).computers.length, 0);
+  assert.equal((await json("/api/schedules/pulse")).computer, null);
   console.log("Computer integration passed: code, link, tools, desktop, OAuth, MCP, blocking, reconnecting, revoking.");
 } catch (error) { console.error(logs.slice(-3000)); throw error; }
 finally { await stop(computerProcess); await stop(server); desktop.close(); await rm(work, { recursive: true, force: true }); }

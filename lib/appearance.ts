@@ -22,6 +22,7 @@ export const DEFAULT_APPEARANCE: AppearancePreferences = {
   thinkingShowsPromptTime: true,
   chatBackgroundGlow: true,
   lmfShowAllWindows: false,
+  wrapToolLines: false,
   reasoningNotes: {},
   greetings: {},
 };
@@ -149,6 +150,7 @@ export function normalizeAppearance(input: Partial<AppearancePreferences> | unde
     thinkingShowsPromptTime: input?.thinkingShowsPromptTime !== false,
     chatBackgroundGlow: input?.chatBackgroundGlow !== false,
     lmfShowAllWindows: input?.lmfShowAllWindows === true,
+    wrapToolLines: input?.wrapToolLines === true,
     reasoningNotes: normalizeReasoningNotes(input?.reasoningNotes),
     greetings: normalizeGreetings(input?.greetings),
   };

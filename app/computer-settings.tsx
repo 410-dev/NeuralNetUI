@@ -25,7 +25,7 @@ const send = async <T,>(ko: boolean, url: string, method: string, body?: unknown
 const messageOf = (error: unknown) => error instanceof Error ? error.message : String(error);
 
 /** Copies text, also on plain-HTTP addresses where browsers hide the clipboard API. */
-async function copyText(text: string) {
+export async function copyText(text: string) {
   try { await navigator.clipboard.writeText(text); return; } catch { /* below */ }
   const area = document.createElement("textarea");
   area.value = text; area.style.cssText = "position:fixed;opacity:0"; document.body.append(area); area.select(); document.execCommand("copy"); area.remove();
@@ -39,7 +39,7 @@ function CopyButton({ ko, text, label, primary }: { ko: boolean; text: string | 
 }
 
 const kindName = (kind: ComputerKind, ko: boolean) => kind === "full" ? "Full Computer" : kind === "light" ? (ko ? "가벼운 모드" : "Light") : (ko ? "기존 컴퓨터" : "Existing computer");
-function whenText(ko: boolean, value?: string) {
+export function whenText(ko: boolean, value?: string) {
   if (!value) return ko ? "아직 없음" : "never";
   const minutes = Math.floor((Date.now() - Date.parse(value)) / 60_000);
   if (minutes < 1) return ko ? "방금 전" : "just now";
@@ -129,7 +129,7 @@ function VmCookiesDialog({ ko, onClose }: { ko: boolean; onClose: () => void }) 
   </div>, document.body);
 }
 
-function describe(info: ComputerInfo | undefined, ko: boolean) {
+export function describe(info: ComputerInfo | undefined, ko: boolean) {
   if (!info) return [];
   const browser = info.browser?.engine === "chrome" ? `Google Chrome${info.browser.online ? "" : ko ? " (연결 안 됨)" : " (not connected)"}` : info.browser?.version ? "Obscura" : "";
   return [info.distribution || info.os, info.gui?.available ? (info.gui.control ? (ko ? "화면·마우스·키보드" : "screen, mouse, keyboard") : (ko ? "화면 보기만" : "screen only")) : (ko ? "화면 없음" : "no screen"), browser].filter(Boolean) as string[];

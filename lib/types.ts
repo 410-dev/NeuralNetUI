@@ -34,6 +34,8 @@ export interface AppearancePreferences {
   chatBackgroundGlow: boolean;
   /** Usage popover: list every window of each LMF routing target instead of only the one closest to its limit. */
   lmfShowAllWindows: boolean;
+  /** Tool records in a chat wrap long lines instead of scrolling sideways; each record can still be switched on its own. */
+  wrapToolLines: boolean;
   /** Per-effort description overrides. An absent key falls back to the built-in wording. */
   reasoningNotes: Record<string, string>;
   greetings: GreetingOverrides;

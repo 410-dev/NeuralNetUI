@@ -20,7 +20,18 @@ export type ComputerKind = "full" | "light" | "host";
 export const COMPUTER_KINDS: ComputerKind[] = ["full", "light", "host"];
 export type ComputerRow = { id: string; user_id: string | null; created_by: string | null; connection_id: string | null; name: string; kind: ComputerKind; secret_hash: string; invite_hash: string | null; invite_expires_at: string | null; info: string | null; shared: number; created_at: string; last_seen_at: string | null };
 export type ComputerInfo = { server_version?: string; os?: string; distribution?: string; architecture?: string; hostname?: string; environment?: string; gui?: { available: boolean; control: boolean; reason?: string | null }; browser?: { engine?: string; version?: string | null; stealth?: boolean; online?: boolean }; desktop?: boolean };
-export type Computer = { id: string; name: string; kind: ComputerKind; online: boolean; info?: ComputerInfo; shared: boolean; createdAt: string; lastSeenAt?: string; connectionId?: string; enabled: boolean; toolDefinitions: string };
+export type Computer = { id: string; name: string; kind: ComputerKind; online: boolean; info?: ComputerInfo; shared: boolean; createdAt: string; lastSeenAt?: string; connectionId?: string; enabled: boolean; toolDefinitions: string; outdated: boolean };
+/** What a computer's own server reports about its load (GET /usage). */
+export type ComputerUsage = { server_version: string; cpu: { percent: number | null; cores: number }; memory: { used: number; total: number }; disk: { used: number; total: number }; tabs: number | null; tab_kind: "tabs" | "sessions" };
+
+/** The version of vm-agent/neuralnetui_vm.py that this NeuralNetUI hands out; a computer with an older one needs an update. */
+export const VM_SERVER_VERSION = "1.5.0";
+export function outdatedComputer(version: string | undefined) {
+  if (!version) return false; // it has not told us yet
+  const [have, want] = [version, VM_SERVER_VERSION].map(value => value.split(".").map(part => Number.parseInt(part, 10) || 0));
+  for (let index = 0; index < 3; index++) if ((have[index] || 0) !== (want[index] || 0)) return (have[index] || 0) < (want[index] || 0);
+  return false;
+}
 
 export const LINK_SCHEME = "nnui-link:";
 const SETUP_MINUTES = 60, INSTALL_MINUTES = 180, INVITE_DAYS = 7, MAX_SETUPS = 20, MAX_UNCLAIMED = 20;
@@ -165,8 +176,14 @@ export function listComputers(userId: string): Computer[] {
   return ownedComputers(userId).map(row => {
     const connectionId = ensureConnection(row.id);
     const connection = db.prepare("SELECT enabled, tool_definitions FROM mcp_connections WHERE id = ?").get(connectionId) as { enabled: number; tool_definitions: string };
-    return { id: row.id, name: row.name, kind: row.kind, online: computerOnline(row.id), info: parseInfo(row.info), shared: row.shared === 1, createdAt: row.created_at, ...(row.last_seen_at ? { lastSeenAt: row.last_seen_at } : {}), connectionId, enabled: connection.enabled === 1, toolDefinitions: connection.tool_definitions };
+    const info = parseInfo(row.info);
+    return { id: row.id, name: row.name, kind: row.kind, online: computerOnline(row.id), info, outdated: outdatedComputer(info?.server_version), shared: row.shared === 1, createdAt: row.created_at, ...(row.last_seen_at ? { lastSeenAt: row.last_seen_at } : {}), connectionId, enabled: connection.enabled === 1, toolDefinitions: connection.tool_definitions };
   });
+}
+/** Whether the account has a computer, and whether it is connected (unknown for one registered by address and key). */
+export function computerPresence(userId: string): { online?: boolean } | undefined {
+  const row = db.prepare("SELECT url FROM mcp_connections WHERE user_id = ? AND kind = 'vm'").get(userId) as { url: string } | undefined;
+  return row && (row.url.startsWith(LINK_SCHEME) ? { online: computerOnline(new URL(row.url).hostname) } : {});
 }
 /** Computers this account installed for someone who has not opened the link yet. */
 export const listUnclaimed = (userId: string) => (db.prepare("SELECT * FROM computers WHERE created_by = ? AND user_id IS NULL ORDER BY created_at").all(userId) as ComputerRow[]).map(row => ({ id: row.id, name: row.name, kind: row.kind, online: computerOnline(row.id), createdAt: row.created_at, inviteExpiresAt: row.invite_expires_at || undefined }));

@@ -1,3 +1,4 @@
+import { recordedCall } from "./computer-calls";
 import { isLinked, vmCallerId, vmDefaultPolicy, vmFetch } from "./vm";
 import { ComputerError, removeComputer } from "./computers";
 import { isVmFileTool, runVmFileTool, VM_FILE_TOOLS } from "./vm-files";
@@ -305,6 +306,11 @@ export async function executeMcpTool(userId: string, binding: McpToolBinding, ar
   const row = ownedRow(userId, binding.connectionId);
   if (row.kind !== "vm") assertEntitled(userId);
   if (!row.enabled) throw new AuthError("이 MCP 연결은 비활성화되어 있습니다.", 403);
+  if (row.kind === "vm") return recordedCall(row.id, binding.toolName, () => runMcpTool(row, userId, binding, args, signal, onProgress, elicit), output => (output.result as { isError?: unknown } | undefined)?.isError === true);
+  return runMcpTool(row, userId, binding, args, signal, onProgress, elicit);
+}
+
+async function runMcpTool(row: McpRow, userId: string, binding: McpToolBinding, args: unknown, signal?: AbortSignal, onProgress?: (update: McpToolProgress) => void, elicit?: (request: ElicitationRequest) => Promise<ElicitationAnswer>): Promise<{ result: unknown; content?: ModelContentPart[] }> {
   if (row.kind === "vm" && isVmFileTool(binding.toolName)) return runVmFileTool(userId, binding.toolName, (args && typeof args === "object" ? args : {}) as Record<string, unknown>, signal ?? AbortSignal.timeout(row.tool_timeout_seconds * 1000), message => onProgress?.({ stage: "storage", progress: 0, message }));
   const timeoutMs = (row.tool_timeout_seconds || DEFAULT_MCP_TOOL_TIMEOUT_SECONDS) * 1000;
   const response = await talkToServer(row.url, signal, async () => {

@@ -92,3 +92,10 @@ test("disconnecting removes the tools, the permissions and every app", () => {
   assert.equal(computers.listComputers("u1").length, 0);
   assert.equal((db.prepare("SELECT COUNT(*) AS count FROM computer_grants").get() as { count: number }).count, 0);
 });
+
+test("the version NeuralNetUI expects is the one it hands out, and older computers are told apart", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { outdatedComputer, VM_SERVER_VERSION } = await import("./computers.ts");
+  assert.equal(/^VERSION = "([^"]+)"$/m.exec(readFileSync(new URL("../vm-agent/neuralnetui_vm.py", import.meta.url), "utf8"))?.[1], VM_SERVER_VERSION);
+  assert.deepEqual(["1.4.0", "1.4.12", VM_SERVER_VERSION, "2.0.0", undefined].map(outdatedComputer), [true, true, false, false, false]);
+});

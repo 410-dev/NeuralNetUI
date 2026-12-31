@@ -70,7 +70,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"]
 MAX_OUTPUT = 100_000
 SYSTEM = platform.system()  # "Linux" or "Darwin"
@@ -105,6 +105,8 @@ class Config:
         self.nohead_url = (os.environ.get("NNUI_VM_NOHEAD_URL") or data.get("noheadUrl") or "http://127.0.0.1:7333").rstrip("/")
         self.nohead_key_file = os.environ.get("NNUI_VM_NOHEAD_KEY_FILE") or data.get("noheadKeyFile") or None
         self.link_file = os.environ.get("NNUI_VM_LINK_FILE") or data.get("linkFile") or os.path.join(os.path.dirname(os.path.abspath(path)) if path else self.home, "link.json")
+        # What the machine really has, when a container inside it cannot see that (written by the installer).
+        self.memory_mb = int(os.environ.get("NNUI_VM_MEMORY_MB") or data.get("memoryMb") or 0)
         self.vnc_port = int(os.environ.get("NNUI_VM_VNC_PORT") or data.get("vncPort") or 0)
         self.agent_desktop = os.environ.get("NNUI_VM_AGENT_DESKTOP") or data.get("agentDesktop") or None
         self._nohead_key = os.environ.get("NNUI_VM_NOHEAD_KEY") or data.get("noheadKey") or ""
@@ -1132,6 +1134,91 @@ def browser_download(ws, session, url, out):
 
 # ------------------------------------------------------------------------------------------------ HTTP
 
+# ------------------------------------------------------------------------------------------------ usage (the dashboard)
+
+def _number(path):
+    """A cgroup or proc file holding one number; None when it is missing or says "max"."""
+    try:
+        with open(path, encoding="utf-8") as handle: return int(handle.read().strip())
+    except (OSError, ValueError): return None
+
+
+def _fields(path):
+    try:
+        with open(path, encoding="utf-8") as handle: return {parts[0].rstrip(":"): int(parts[1]) for parts in (line.split() for line in handle) if len(parts) > 1 and parts[1].isdigit()}
+    except OSError: return {}
+
+
+def cores():
+    try: return len(os.sched_getaffinity(0)) or 1
+    except AttributeError: return os.cpu_count() or 1
+
+
+def in_container():
+    """Docker shows the whole host in /proc, so a container's own use is read from its cgroup instead."""
+    return os.path.exists("/.dockerenv") and os.path.exists("/sys/fs/cgroup/cpu.stat")
+
+
+def cpu_clock():
+    """(busy, total) seconds so far; two readings give the share in use. None where only the load is known."""
+    if in_container():
+        return _fields("/sys/fs/cgroup/cpu.stat").get("usage_usec", 0) / 1e6, time.monotonic() * cores()
+    try:
+        with open("/proc/stat", encoding="utf-8") as handle: ticks = [int(value) for value in handle.readline().split()[1:9]]
+    except (OSError, ValueError): return None
+    return sum(ticks) - ticks[3] - ticks[4], sum(ticks)
+
+
+_cpu_lock, _cpu_last = threading.Lock(), None
+
+
+def cpu_percent():
+    """The share of all cores in use since the previous question, or over a moment when that was long ago."""
+    global _cpu_last
+    with _cpu_lock:
+        now, clock = time.monotonic(), cpu_clock()
+        if clock is None:
+            try: return min(100.0, os.getloadavg()[0] / cores() * 100)
+            except OSError: return None
+        if not _cpu_last or not 1 <= now - _cpu_last[0] <= 30:
+            _cpu_last = (now, clock); time.sleep(0.4); now, clock = time.monotonic(), cpu_clock()
+        busy, total = clock[0] - _cpu_last[1][0], clock[1] - _cpu_last[1][1]
+        _cpu_last = (now, clock)
+        return max(0.0, min(100.0, busy / total * 100)) if total > 0 else 0.0
+
+
+def memory_usage():
+    if SYSTEM == "Darwin":
+        total = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, timeout=5).stdout or 0)
+        pages = subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=5).stdout
+        size = int((re.search(r"page size of (\d+)", pages) or [0, 4096])[1])
+        count = lambda name: int((re.search(rf"{name}:\s+(\d+)", pages) or [0, 0])[1])
+        return {"used": (count("Pages active") + count("Pages wired down") + count("Pages occupied by compressor")) * size, "total": total}
+    info = _fields("/proc/meminfo")
+    total = info.get("MemTotal", 0) * 1024
+    if CONFIG.memory_mb: total = min(total, CONFIG.memory_mb << 20)
+    current = _number("/sys/fs/cgroup/memory.current") if in_container() else None
+    if current is None: return {"used": max(0, (info.get("MemTotal", 0) - info.get("MemAvailable", 0)) * 1024), "total": total}
+    limit = _number("/sys/fs/cgroup/memory.max")
+    # Cached files are given back when memory is needed, so they do not count as used.
+    return {"used": max(0, current - _fields("/sys/fs/cgroup/memory.stat").get("inactive_file", 0)), "total": min(total, limit) if limit else total}
+
+
+def tab_count():
+    """Open browser tabs; None when the browser cannot tell."""
+    if not NOHEAD: return sum(1 for item in list(BROWSERS.items.values()) if item.alive())
+    try: return NOHEAD.rpc("nnui-dashboard", "tabs.list", {}, timeout=5).get("total")
+    except Exception: return None
+
+
+def usage(ws):
+    disk = shutil.disk_usage(ws.home if os.path.isdir(ws.home) else "/")
+    percent, memory = cpu_percent(), memory_usage()
+    # used + free leaves out what the file system keeps for root, as df does.
+    return {"server_version": VERSION, "cpu": {"percent": None if percent is None else round(percent, 1), "cores": cores()}, "memory": memory,
+            "disk": {"used": disk.used, "total": disk.used + disk.free}, "tabs": tab_count(), "tab_kind": "tabs" if NOHEAD else "sessions"}
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = f"NeuralNetUI-VM/{VERSION}"
     protocol_version = "HTTP/1.1"
@@ -1176,6 +1263,7 @@ class Handler(BaseHTTPRequestHandler):
         ws = self.workspace()
         if not ws: return
         query = parse_qs(url.query)
+        if url.path == "/usage": return self.reply(200, usage(ws))
         if url.path == "/files":
             try:
                 target = ws.resolve(query.get("path", [""])[0])
@@ -1336,7 +1424,7 @@ LINK_WINDOW = 1024 * 1024
 LINK_CHUNK = 64 * 1024
 OPEN, HEAD, DATA, END, RESET, WINDOW, INFO = 1, 2, 3, 4, 5, 6, 7
 # What NeuralNetUI may ask this computer's own server for.
-LINK_PATHS = re.compile(r"^/(mcp|files|browser/[^/]+|browser-download|browser-cookies)$")
+LINK_PATHS = re.compile(r"^/(mcp|files|usage|browser/[^/]+|browser-download|browser-cookies)$")
 
 
 def private_host(host):
@@ -1563,7 +1651,15 @@ class Link:
 
     @staticmethod
     def has_desktop():
+        """Whether a VNC server listens. On Linux this only looks: a connection that leaves without signing in counts as a
+        failed attempt for TigerVNC, which after a few of them refuses this address, NeuralNetUI's viewer included."""
         if not CONFIG.vnc_port: return False
+        listening = []
+        for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+            try:
+                with open(path, encoding="ascii") as handle: listening += [line.split() for line in handle.readlines()[1:]]
+            except OSError: pass
+        if listening: return any(row[3] == "0A" and int(row[1].rsplit(":", 1)[1], 16) == CONFIG.vnc_port for row in listening)
         try: socket.create_connection(("127.0.0.1", CONFIG.vnc_port), timeout=2).close(); return True
         except OSError: return False
 

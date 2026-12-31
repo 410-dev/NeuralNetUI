@@ -992,6 +992,22 @@ function openDatabase() {
     if (!(connection.prepare("PRAGMA table_info(messages)").all() as Array<{ name: string }>).some(column => column.name === "scheduled_task")) connection.exec("ALTER TABLE messages ADD COLUMN scheduled_task TEXT");
     connection.prepare("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)").run(48, new Date().toISOString());
   })();
+  // Requests a computer received, for its dashboard. A new table only, as above.
+  const computerCallsVersion = connection.prepare("SELECT COALESCE(MAX(version), 0) AS version FROM schema_migrations").get() as { version: number };
+  if (computerCallsVersion.version < 49) connection.transaction(() => {
+    connection.exec(`
+      CREATE TABLE IF NOT EXISTS computer_calls (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        connection_id TEXT NOT NULL REFERENCES mcp_connections(id) ON DELETE CASCADE,
+        source TEXT NOT NULL DEFAULT '',
+        tool TEXT NOT NULL,
+        ok INTEGER NOT NULL,
+        duration_ms INTEGER NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS computer_calls_connection_idx ON computer_calls(connection_id, id);`);
+    connection.prepare("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)").run(49, new Date().toISOString());
+  })();
   return connection;
 }
 

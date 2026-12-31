@@ -12,6 +12,7 @@
 #   --gui                on a computer you already use: also screen, mouse and keyboard
 # Options
 #   --code CODE          one-time code from NeuralNetUI
+# Running it again without --code updates the computer; its connection, files and programs stay.
 #   --name NAME          name shown in NeuralNetUI (default: the host name)
 #   --docker / --native  with --full: force one of the two ways to install
 # Connecting by address and key instead (no --code)
@@ -28,7 +29,7 @@ set -euo pipefail
 NNUI_ORIGIN="__NNUI_ORIGIN__"
 KEY="" PORT=8765 BIND=127.0.0.1 TUNNEL="" GUI=0 BROWSER=1 SERVICE=1 FULL=0 CODE="" NAME="" HOW=""
 # The Full Computer version this NeuralNetUI was made with.
-FC_REPO=https://github.com/410-dev/FullComputer FC_REF=5b1a25c435b052abc8b105428400e0e2a80f4509
+FC_REPO=https://github.com/410-dev/FullComputer FC_REF=0d987f82089e5ff3cfc3aa5d1d28f989e6183fe4
 ARGS=("$@")
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -100,6 +101,8 @@ if [ "$FULL" = 1 ]; then
   if [ "$HOW" = docker ]; then
     say "Building and starting Full Computer in Docker (this takes 5 to 15 minutes)"
     [ -f "$DIR/.env" ] || printf 'TZ=%s\n' "$(cat /etc/timezone 2>/dev/null || echo UTC)" > "$DIR/.env"
+    # Docker shows the host's memory even where this machine (an LXC, say) has less.
+    sed -i -e '/^FC_MEMORY_MB=/d' -e '$a\' "$DIR/.env"; printf 'FC_MEMORY_MB=%s\n' "$(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo)" >> "$DIR/.env"
     (cd "$DIR" && docker compose up -d --build) || fail "Full Computer could not be started. The messages above say why."
     for _ in $(seq 60); do docker exec full-computer test -s /var/lib/full-computer/vm-key 2>/dev/null && break; sleep 2; done
     [ -z "$CODE" ] || docker exec -e NNUI_VM_LINK_FILE=/var/lib/full-computer/link.json full-computer python3 /usr/local/lib/full-computer/neuralnetui_vm.py "${joining[@]}" --name "${NAME:-$(hostname)}" --kind full

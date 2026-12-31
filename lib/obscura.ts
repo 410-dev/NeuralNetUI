@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import { Client } from "@modelcontextprotocol/client";
 import { getDefaultEnvironment, StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
+import { recordedCall } from "./computer-calls.ts";
 import { vmBaseUrl, vmConnection, vmFetch, vmHeaders, type VmConnection } from "./vm.ts";
 import { dataDir } from "./database.ts";
 import { executableName, fileExists, readExecutableTarget, runExecutable, targetMatchesHost, toolsDir, describeTarget, hostTarget } from "./managed-binaries.ts";
@@ -230,7 +231,11 @@ export async function obscuraTools(userId: string, conversationId: string): Prom
   return tools;
 }
 
-export async function callObscuraTool(userId: string, conversationId: string, name: string, args: Record<string, unknown>, signal: AbortSignal, timeoutMs = 90_000): Promise<CallResult> {
+export async function callObscuraTool(userId: string, conversationId: string, name: string, args: Record<string, unknown>, signal: AbortSignal, timeoutMs = 90_000, source = ""): Promise<CallResult> {
+  const vm = vmConnection(userId), run = () => callBrowser(userId, conversationId, name, args, signal, timeoutMs);
+  return vm ? recordedCall(vm.id, name, run, result => (result as { isError?: unknown }).isError === true, source) : run();
+}
+function callBrowser(userId: string, conversationId: string, name: string, args: Record<string, unknown>, signal: AbortSignal, timeoutMs: number): Promise<CallResult> {
   return withSession(userId, conversationId, async session => {
     try {
       return await session.client.callTool({ name, arguments: args }, { signal, timeout: timeoutMs }) as CallResult;
@@ -264,7 +269,7 @@ export async function downloadWithObscura(input: { userId: string; conversationI
   const limit = remainingStorageBytes(input.userId);
   if (limit <= 0) throw new Error("Private storage is full, so nothing can be downloaded.");
   const vm = vmConnection(input.userId);
-  if (vm) return downloadThroughVm(vm, input, url, limit);
+  if (vm) return recordedCall(vm.id, "browser_download_file", () => downloadThroughVm(vm, input, url, limit), () => false);
   const work = path.join(dataDir, "tmp", `obscura-${randomUUID()}`);
   const profile = path.join(work, "profile");
   const output = path.join(work, "download.bin");
