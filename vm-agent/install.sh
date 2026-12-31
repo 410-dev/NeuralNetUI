@@ -29,7 +29,7 @@ set -euo pipefail
 NNUI_ORIGIN="__NNUI_ORIGIN__"
 KEY="" PORT=8765 BIND=127.0.0.1 TUNNEL="" GUI=0 BROWSER=1 SERVICE=1 FULL=0 CODE="" NAME="" HOW=""
 # The Full Computer version this NeuralNetUI was made with.
-FC_REPO=https://github.com/410-dev/FullComputer FC_REF=0d987f82089e5ff3cfc3aa5d1d28f989e6183fe4
+FC_REPO=https://github.com/410-dev/FullComputer FC_REF=b6ac62fa93d11de880c2385557277634e6862a4f
 ARGS=("$@")
 while [ $# -gt 0 ]; do
   case "$1" in
