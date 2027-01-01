@@ -13,13 +13,18 @@ import { once } from 'node:events';
 import Database from 'better-sqlite3';
 
 const part = process.env.PART || 'all', delay = ms => new Promise(resolve => setTimeout(resolve, ms));
-const calls = [], summaries = []; let tools = [];
+const calls = [], summaries = []; let tools = [], refuse = [];
+// A local server whose requests share one context: what the last summary left in it is still there when the chat goes on.
+let sharedContext = 0, held = 0; const size = body => body.messages.reduce((sum, item) => sum + String(item.content ?? '').length, 0);
 const mock = http.createServer(async (req, res) => {
   let raw = ''; for await (const chunk of req) raw += chunk; const body = raw ? JSON.parse(raw) : {};
   res.setHeader('Content-Type', 'application/json');
   if (req.url === '/v1/models') return res.end(JSON.stringify({ data: [{ id: 'base' }, { id: 'other' }] }));
-  if (!body.stream) { summaries.push(body); return res.end(JSON.stringify({ choices: [{ message: { content: 'SUMMARY' }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 5 } })); }
-  calls.push(body); res.setHeader('Content-Type', 'text/event-stream');
+  if (!body.stream) { summaries.push(body); held = size(body); return res.end(JSON.stringify({ choices: [{ message: { content: 'SUMMARY' }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 5 } })); }
+  calls.push(body);
+  const full = sharedContext && held + size(body) > sharedContext ? 'Context size has been exceeded.' : refuse.shift(); held = 0;
+  if (full) { res.statusCode = 400; return res.end(JSON.stringify({ error: { message: full } })); }
+  res.setHeader('Content-Type', 'text/event-stream');
   const send = chunk => res.end(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`), call = body.messages.at(-1).role !== 'tool' ? tools.shift() : undefined;
   if (call) return send({ choices: [{ delta: { tool_calls: [{ index: 0, id: `call-${calls.length}`, type: 'function', function: { name: call[0], arguments: JSON.stringify(call[1]) } }] }, finish_reason: 'tool_calls' }] });
   return send({ choices: [{ delta: { content: 'Done' }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 5 } });
@@ -110,6 +115,17 @@ async function apiPart() {
   // A chat far longer than the context is read in parts.
   await settings({ summaryModelId: '' }); await newChat('long', Array.from({ length: 60 }, (_, index) => message(`l${index}`, index % 2 ? 'assistant' : 'user', `${index} ${'긴 이야기를 나눕니다. '.repeat(120)}`)));
   { const at = summaries.length; result = await read({ chat_id: 'long' }); assert.equal(result.event.result.summary, 'SUMMARY'); assert.ok(summaries.length - at > 1 && summaries.length - at <= 8); assert.match(summaries.at(-1).messages[1].content, /summary_so_far/); }
+  // On a 100K model that shares its context with the summary, the chat can go on after reading a long chat.
+  await changeModel('base', { contextWindowTokens: 102400 }); sharedContext = 102400; await newChat('roomy', [message('r1', 'user', '가'.repeat(45000)), message('r2', 'assistant', '네')]);
+  const talk = async (id, messages) => { const at = calls.length, assistantMessageId = `a-${++turn}`; await json('/api/chat', 'POST', { conversationId: id, branchId: `b-${id}`, assistantMessageId, modelId: 'base', messages, tools: { version: 2, providers: {} } }); const text = await (await api(`/api/chat/${id}`)).text(); return { sent: calls.slice(at), text, error: text.split('\n').flatMap(line => { try { return [JSON.parse(line.replace(/^data: /, '')).error]; } catch { return []; } }).filter(Boolean).at(-1) }; };
+  const history = [{ id: 'r1', role: 'user', content: '가'.repeat(45000) }, { id: 'r2', role: 'assistant', content: '네' }, { id: 'r3', role: 'user', content: '지난 채팅을 봐줘' }];
+  { const at = summaries.length; tools = [['read_past_chat', { chat_id: 'long' }]]; const { sent, text, error } = await talk('roomy', history); assert.equal(error, undefined); assert.match(text, /Done/); assert.equal(sent.length, 2, 'no request was refused'); assert.ok(summaries.slice(at).every(body => size(body) < 30000), 'each summary leaves most of the context free'); } sharedContext = 0;
+  // Refused without numbers: once more as it is, then with the oldest turns left out, then an error that says what happened.
+  refuse = ['Context size has been exceeded.']; { const { sent, error } = await talk('roomy', history); assert.equal(error, undefined); assert.deepEqual(sent.map(size).map((value, _, all) => value === all[0]), [true, true]); }
+  refuse = Array(2).fill('Context size has been exceeded.'); { const { sent, error } = await talk('roomy', history); assert.equal(error, undefined); assert.equal(sent.length, 3); assert.ok(size(sent[2]) < size(sent[0]) / 2); assert.match(JSON.stringify(sent[2].messages.at(-1)), /지난 채팅을 봐줘/); }
+  refuse = Array(9).fill('Context size has been exceeded.'); { const { sent, error } = await talk('roomy', history); assert.ok(sent.length >= 2 && sent.length <= 4); assert.match(error, /서버 응답: .*Context size has been exceeded/); assert.ok(!error.includes('페이지를 나누어')); }
+  refuse = ['context deadline exceeded']; { const { sent, error } = await talk('roomy', history); assert.equal(sent.length, 1); assert.match(error, /context deadline exceeded/); assert.ok(!error.includes('컨텍스트를 초과')); } refuse = [];
+  await changeModel('base', { contextWindowTokens: 32000 });
   await settings({ summaryModelId: 'missing' }); result = await read({ chat_id: 'trip' }); assert.match(JSON.stringify(result.event), /no longer available/); await settings({ summaryModelId: '', referenceScope: 'off', summaryPrompt: '', nameScope: 'off', instructionsScope: 'off', memoryScope: 'off' });
 
   // ---- a chat keeps the prompt it was given

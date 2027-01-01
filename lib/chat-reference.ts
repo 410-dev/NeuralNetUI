@@ -64,6 +64,11 @@ export function transcriptParts(turns: readonly string[], budget: number) {
 }
 
 const MAX_PARTS = 8;
+/**
+ * The most one summarizing request reads. Local servers can share one context between requests, and the chat waiting for
+ * the summary usually runs on the same model: a request that fills the window leaves no room for the chat to go on.
+ */
+const MAX_PART_TOKENS = 20_000;
 
 /** The model that summarizes: the one the person set, else the one answering this chat. */
 function summaryModel(ctx: ToolCallContext, settings: PersonalizationSettings): ModelConfig {
@@ -89,8 +94,8 @@ export async function readPastChat(ctx: ToolCallContext, settings: Personalizati
   const model = summaryModel(ctx, settings), served = model.isAlias ? config.models.find(item => !item.isAlias && (item.id === model.sourceModel || item.sourceModel === model.sourceModel)) || model : model;
   assertPlanAccess(userId, served.id, served.sourceModel);
   const prompt = settings.summaryPrompt.trim() || defaultSummaryPrompt(locale);
-  const window = effectiveContextWindowTokens(model, config.models) || 32_000, output = Math.max(512, Math.min(4096, Math.floor(window * .2)));
-  const budget = Math.max(1000, Math.min(100_000, Math.floor(window * .85) - output * 2 - estimateTokens(prompt)));
+  const window = effectiveContextWindowTokens(model, config.models) || 32_000, output = Math.max(512, Math.min(4096, Math.floor(window * .1)));
+  const budget = Math.max(1000, Math.min(MAX_PART_TOKENS, Math.floor(window * .4) - output - estimateTokens(prompt)));
   let parts = transcriptParts(turns, budget), skipped = 0;
   // A very long chat: its beginning and its latest part say most.
   if (parts.length > MAX_PARTS) { skipped = parts.length - MAX_PARTS; parts = [parts[0], ...parts.slice(1 - MAX_PARTS)]; }

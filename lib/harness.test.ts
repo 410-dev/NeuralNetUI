@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { contextOverflowDetails, contextThresholdReached, measuredContextInput, projectedInputTokens, DEFAULT_HARNESS_SETTINGS, estimateTokens, rollingMessages } from "./harness.ts";
+import { blindOverflowStep, contextOverflowDetails, contextThresholdReached, measuredContextInput, projectedInputTokens, DEFAULT_HARNESS_SETTINGS, estimateTokens, rollingMessages } from "./harness.ts";
 
 test("resume substitution is literal and non-recursive; threshold includes equality", async () => {
   const { resumePrompt, contextThresholdReached } = await import("./harness.ts");
@@ -45,6 +45,18 @@ test("image estimates honor internal vision budgets and context overflow errors 
   assert.equal(estimateTokens({ type: "image_url", image_url: { url: "data:image/jpeg;base64,x" }, _neural_context_tokens: 24000 }), 24000);
   assert.deepEqual(contextOverflowDetails(new Error('Engine protocol predict request returned 400: {"error":{"type":"exceed_context_size_error","n_prompt_tokens":186236,"n_ctx":128000}}')), { promptTokens: 186236, contextWindow: 128000 });
   assert.equal(contextOverflowDetails(new Error("connection refused")), undefined);
+  for (const text of ["Your input exceeds the context window of this model.", "Context size has been exceeded."]) assert.deepEqual(contextOverflowDetails(new Error(text)), {});
+  for (const text of ["context deadline exceeded", "You exceeded your current quota. Context: billing", "Rate limit exceeded for this context"]) assert.equal(contextOverflowDetails(new Error(text)), undefined, text);
+  assert.deepEqual(contextOverflowDetails(new Error("This model's maximum context length is 128000 tokens. However, your messages resulted in 130000 tokens.")), { promptTokens: 130000, contextWindow: 128000 });
+  assert.deepEqual(contextOverflowDetails(new Error("prompt is too long: 215000 tokens > 200000 maximum")), { promptTokens: 215000, contextWindow: 200000 });
+});
+
+test("an overflow without numbers is retried as it is when it should fit, then made smaller, then given up", () => {
+  assert.deepEqual(blindOverflowStep(1, 20_000, 102_400), { retry: "same" });
+  assert.deepEqual(blindOverflowStep(2, 20_000, 102_400), { retry: "smaller", target: 14_000 });
+  assert.deepEqual(blindOverflowStep(1, 80_000, 102_400), { retry: "smaller", target: 56_000 });
+  assert.deepEqual(blindOverflowStep(1, 90_000), { retry: "same" });
+  assert.equal(blindOverflowStep(4, 20_000, 102_400), undefined);
 });
 
 test("Drop Details keeps the conversation text and removes tool content and reasoning", async () => {

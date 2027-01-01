@@ -4,7 +4,7 @@ import { progressEvent } from "./inference-progress";
 import { HIDDEN_MODEL_ERROR, modelHiddenFor } from "./hidden-models";
 import { readRoleTurns, wrapUserTurn, type RoleTurns } from "./role-turns";
 import { nativeChatResponse, observeLmStudioPrefill } from "./lm-studio-progress";
-import { CONTINUE_AFTER_DROP_PROMPT, contextOverflowDetails, DEFAULT_HARNESS_SETTINGS, estimateTokens, measuredContextInput, projectedInputTokens, rollingMessages, contextThresholdReached, usesCompactionThreshold, VISUAL_TOOL_CONTENT_PREFIX } from "./harness";
+import { blindOverflowStep, CONTINUE_AFTER_DROP_PROMPT, contextOverflowDetails, DEFAULT_HARNESS_SETTINGS, estimateTokens, measuredContextInput, projectedInputTokens, rollingMessages, contextThresholdReached, usesCompactionThreshold, VISUAL_TOOL_CONTENT_PREFIX } from "./harness";
 import { contextUsage } from "./context-usage";
 import { harnessCompletion, prepareContext, compactForResume, compactToolContext, dropContextDetails, rollContext, HISTORICAL_SUMMARY_PREFIX, type CompactionRecord, type CompactionUpdate } from "./harness-runtime";
 import { applyContextState, messageBeforeKeptTurns, type ContextState } from "./context-state";
@@ -909,9 +909,19 @@ async function run(job: ChatJob) {
     const compactionError = () => new Error(config.preferences.language === "ko"
       ? "출력 중 컨텍스트 압축 재개 횟수를 초과했습니다. 압축 임계값이 너무 낮거나 모델의 컨텍스트 길이가 너무 짧습니다. 하네스 설정에서 임계값·재개 횟수 또는 모델 컨텍스트 길이를 늘려 주세요."
       : "Context compaction resume limit exceeded. The compaction threshold is too low or the model context window is too short. Increase the threshold, resume limit, or context window.");
-    const overflowError = (details?: ReturnType<typeof contextOverflowDetails>) => new Error(config.preferences.language === "ko"
-      ? `모델 입력 컨텍스트${details?.promptTokens ? ` ${details.promptTokens.toLocaleString()}토큰이` : "가"} 사용 가능한 범위${details?.contextWindow ? ` ${details.contextWindow.toLocaleString()}토큰을` : "를"} 초과했습니다. 자동 압축과 브라우저 결과 제한으로도 안전하게 줄일 수 없습니다. 전체 페이지 대신 현재 화면을 캡처하거나 페이지를 나누어 탐색해 주세요.`
-      : `The model input${details?.promptTokens ? ` (${details.promptTokens.toLocaleString()} tokens)` : ""} exceeds the available context${details?.contextWindow ? ` (${details.contextWindow.toLocaleString()} tokens)` : ""} and could not be reduced safely by automatic compaction and browser-result limits. Capture the current viewport or browse the page in smaller sections.`);
+    /** `said` is the model server's own text, given when it named no numbers to show instead. */
+    const overflowError = (details?: ReturnType<typeof contextOverflowDetails>, said?: string) => {
+      const ko = config.preferences.language === "ko", browsing = messages.some(message => Array.isArray(message.tool_calls) && JSON.stringify(message.tool_calls).includes("browser_"));
+      const estimate = estimateTokens(messages) + estimateTokens(tools), limit = effectiveContextWindowTokens(model, config.models), blind = said && !details?.promptTokens;
+      const tip = browsing ? (ko ? " 전체 페이지 대신 현재 화면을 캡처하거나 페이지를 나누어 탐색해 주세요." : " Capture the current viewport or browse the page in smaller sections.") : (ko ? " 새 채팅에서 이어 가거나 모델의 컨텍스트 길이를 늘려 주세요." : " Continue in a new chat or give the model a longer context.");
+      if (blind) return new Error(ko
+        ? `모델 서버가 컨텍스트를 초과했다고 응답했습니다. 이 요청은 약 ${estimate.toLocaleString()}토큰${limit ? `, 모델의 한도는 ${limit.toLocaleString()}토큰` : ""}입니다. 한도보다 훨씬 작은데도 나오면 서버가 동시 요청과 컨텍스트를 나눠 쓰고 있을 수 있습니다.${tip} 서버 응답: ${said.slice(0, 300)}`
+        : `The model server reports that its context is exceeded. This request is about ${estimate.toLocaleString()} tokens${limit ? `; the model's limit is ${limit.toLocaleString()}` : ""}. If that is far below the limit, the server may be sharing its context between requests.${tip} The server said: ${said.slice(0, 300)}`);
+      return new Error(ko
+        ? `모델 입력 컨텍스트${details?.promptTokens ? ` ${details.promptTokens.toLocaleString()}토큰이` : "가"} 사용 가능한 범위${details?.contextWindow ? ` ${details.contextWindow.toLocaleString()}토큰을` : "를"} 초과했고, 안전하게 줄일 수 없습니다.${tip}`
+        : `The model input${details?.promptTokens ? ` (${details.promptTokens.toLocaleString()} tokens)` : ""} exceeds the available context${details?.contextWindow ? ` (${details.contextWindow.toLocaleString()} tokens)` : ""} and could not be reduced safely.${tip}`);
+    };
+    let blindOverflows = 0;
     let detectedContextWindow: number | undefined;
     let skipToolCompactionOnce = false;
     for (let turn = 0; turn < config.toolSettings.maxToolRounds; turn += 1) {
@@ -967,15 +977,23 @@ async function run(job: ChatJob) {
       } catch (error) {
         const overflow = contextOverflowDetails(error);
         if (!overflow) throw error;
-        if ((error as Error & { neuralPartialOutput?: boolean }).neuralPartialOutput) throw overflowError(overflow);
+        const said = error instanceof Error ? error.message : String(error);
+        if ((error as Error & { neuralPartialOutput?: boolean }).neuralPartialOutput) throw overflowError(overflow, said);
         const serverWindow = Math.min(contextWindow || Infinity, overflow.contextWindow || Infinity);
         const failedEstimate = estimateTokens(messages) + estimateTokens(tools);
         if (Number.isFinite(serverWindow)) detectedContextWindow = serverWindow;
         releaseModel?.(); releaseModel = undefined;
+        const blind = !overflow.promptTokens && !overflow.contextWindow, step = blind ? blindOverflowStep(++blindOverflows, failedEstimate, contextWindow) : undefined;
+        if (blind && !step) throw overflowError(overflow, said);
+        if (step?.retry === "same") { console.warn("The model server reported a full context for a request that should fit; sending it once more."); skipToolCompactionOnce = turn > 0; turn -= 1; continue; }
+        if (step?.retry === "smaller" && !(harness.contextMode === "compacting" && contextWindow)) {
+          try { messages = rollingMessages(messages, step.target - estimateTokens(tools)); } catch { throw overflowError(overflow, said); }
+          measuredInput = 0; measuredEstimate = undefined; skipToolCompactionOnce = turn > 0; turn -= 1; continue;
+        }
         if (usesCompactionThreshold(harness) && Number.isFinite(serverWindow) && ++compactionResumes <= harness.maxCompactionResumes) {
           try {
             // The server's own count can exceed the estimate; aim below its window in estimate units.
-            const target = Math.floor(serverWindow * .9 * Math.min(1, failedEstimate / Math.max(1, overflow.promptTokens || failedEstimate))) - estimateTokens(tools);
+            const target = step?.retry === "smaller" ? step.target - estimateTokens(tools) : Math.floor(serverWindow * .9 * Math.min(1, failedEstimate / Math.max(1, overflow.promptTokens || failedEstimate))) - estimateTokens(tools);
             if (harness.dropDetailsFirst) messages = dropContextDetails(messages, turn > 0 ? undefined : messages.findLastIndex(message => message.role === "user"), recordCompaction);
             if (estimateTokens(messages) > target) {
               if (harness.contextMode === "rolling") messages = rollContext(messages, target, target, recordCompaction);
@@ -983,14 +1001,14 @@ async function run(job: ChatJob) {
                 if (turn > 0) beginToolCompaction(job);
                 messages = turn > 0
                   ? await compactToolContext(harnessContext, messages, recordCompaction, record => updateCompaction(job, record))
-                  : await prepareContext(harnessContext, messages, { overhead: estimateTokens(tools), measured: overflow.promptTokens, onCompaction: recordCompaction, onUpdate: record => updateCompaction(job, record) });
+                  : await prepareContext(harnessContext, messages, { overhead: estimateTokens(tools), measured: step ? contextWindow : overflow.promptTokens, onCompaction: recordCompaction, onUpdate: record => updateCompaction(job, record) });
               }
             }
-          } catch (compactionFailure) { job.controller.signal.throwIfAborted(); throw overflowError(overflow); }
+          } catch (compactionFailure) { job.controller.signal.throwIfAborted(); throw overflowError(overflow, said); }
           const compactedEstimate = estimateTokens(messages) + estimateTokens(tools);
           const correction = overflow.promptTokens ? Math.max(1, overflow.promptTokens / Math.max(1, failedEstimate)) : 1;
           measuredInput = Math.ceil(compactedEstimate * correction); measuredEstimate = compactedEstimate;
-          if (projectedInputTokens(compactedEstimate, measuredInput, measuredEstimate) > serverWindow * .95) throw overflowError(overflow);
+          if (projectedInputTokens(compactedEstimate, measuredInput, measuredEstimate) > serverWindow * .95) throw overflowError(overflow, said);
           releaseModel = await acquireModel(); skipToolCompactionOnce = turn > 0; turn -= 1; continue;
         }
         if (harness.contextMode === "rolling" && Number.isFinite(serverWindow) && overflow.promptTokens && overflow.promptTokens > serverWindow) {
@@ -998,12 +1016,12 @@ async function run(job: ChatJob) {
             const estimated = estimateTokens(messages) + estimateTokens(tools);
             const scaledBudget = Math.floor(Math.min(serverWindow * .9, estimated * serverWindow * .85 / overflow.promptTokens)) - estimateTokens(tools);
             messages = rollingMessages(messages, scaledBudget);
-          } catch { throw overflowError(overflow); }
+          } catch { throw overflowError(overflow, said); }
           const rolledEstimate = estimateTokens(messages) + estimateTokens(tools);
           const correction = Math.max(1, overflow.promptTokens / Math.max(1, failedEstimate));
           measuredInput = Math.ceil(rolledEstimate * correction); measuredEstimate = rolledEstimate; turn -= 1; continue;
         }
-        throw overflowError(overflow);
+        throw overflowError(overflow, said);
       }
       reasoningSeconds += result.reasoningDurationSeconds;
       recordTokenUsage(job.userId,chargeModelId,result.chargedUsage.inputTokens,result.chargedUsage.outputTokens);

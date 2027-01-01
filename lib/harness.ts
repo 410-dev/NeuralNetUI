@@ -155,9 +155,21 @@ export type ContextOverflowDetails = { promptTokens?: number; contextWindow?: nu
 /** Normalize native-SDK and OpenAI-compatible context overflow errors without relying on one server's JSON envelope. */
 export function contextOverflowDetails(error: unknown): ContextOverflowDetails | undefined {
   const message = error instanceof Error ? error.message : String(error ?? "");
+  // "context deadline exceeded" is a timeout, and quotas and rate limits are "exceeded" too: a shorter chat helps none of them.
+  if (/deadline|timed? ?out|quota|rate.?limit|too many requests/i.test(message)) return;
   if (!/(exceed(?:s|ed)?|overflow|too (?:large|long)).{0,80}context|context.{0,80}(?:exceed(?:s|ed)?|overflow|too (?:large|long))/i.test(message) &&
-      !/exceed_context_size_error/i.test(message)) return;
-  const prompt = /request\s*\((\d+)\s*tokens?\)/i.exec(message)?.[1] || /"n_prompt_tokens"\s*:\s*(\d+)/i.exec(message)?.[1];
-  const window = /context size\s*\((\d+)\s*tokens?\)/i.exec(message)?.[1] || /"n_ctx"\s*:\s*(\d+)/i.exec(message)?.[1];
+      !/exceed_context_size_error|maximum context length|prompt is too long/i.test(message)) return;
+  const prompt = /request\s*\((\d+)\s*tokens?\)/i.exec(message)?.[1] || /"n_prompt_tokens"\s*:\s*(\d+)/i.exec(message)?.[1] || /resulted in (\d+) tokens/i.exec(message)?.[1] || /(\d+) tokens > \d+/i.exec(message)?.[1];
+  const window = /context size\s*\((\d+)\s*tokens?\)/i.exec(message)?.[1] || /"n_ctx"\s*:\s*(\d+)/i.exec(message)?.[1] || /maximum context length is (\d+)/i.exec(message)?.[1] || /tokens > (\d+)/i.exec(message)?.[1];
   return { ...(prompt ? { promptTokens: Number(prompt) } : {}), ...(window ? { contextWindow: Number(window) } : {}) };
+}
+
+/**
+ * What to do when a server reports an overflow without saying how large the request or its window is. Such an error also
+ * comes from a local server whose requests share one cache, when another request just filled it: the same request then
+ * fits once that is freed. So a request that should fit is sent once more as it is; after that it is made smaller.
+ */
+export function blindOverflowStep(failures: number, estimate: number, window?: number): { retry: "same" } | { retry: "smaller"; target: number } | undefined {
+  if (failures === 1 && estimate <= (window ?? Infinity) * .75) return { retry: "same" };
+  return failures <= 3 ? { retry: "smaller", target: Math.floor(Math.min(estimate * .7, (window ?? Infinity) * .9)) } : undefined;
 }
