@@ -10,6 +10,7 @@ import { vmBaseUrl, vmConnection, vmFetch, vmHeaders, type VmConnection } from "
 import { dataDir } from "./database.ts";
 import { executableName, fileExists, readExecutableTarget, runExecutable, targetMatchesHost, toolsDir, describeTarget, hostTarget } from "./managed-binaries.ts";
 import { remainingStorageBytes, saveHostFile } from "./uploads.ts";
+import type { FolderTarget } from "./drive-tree.ts";
 
 /**
  * Obscura (https://github.com/h4ckf0r0day/obscura) as NeuralNetUI's headless browser.
@@ -262,7 +263,7 @@ export type ObscuraDownload = { id: string; name: string; size: number; mimeType
  * profile, so the browser's cookies apply. The bytes go to a temporary file and the transfer is stopped as soon as it
  * passes what is left of the account's private storage; nothing is kept then. A finished file goes into storage.
  */
-export async function downloadWithObscura(input: { userId: string; conversationId: string; url: string; name?: string; signal: AbortSignal; settings: ObscuraSettings; timeoutSeconds?: number; onProgress?: (bytes: number, limit: number) => void }): Promise<ObscuraDownload> {
+export async function downloadWithObscura(input: { userId: string; conversationId: string; url: string; name?: string; signal: AbortSignal; settings: ObscuraSettings; folder?: FolderTarget; timeoutSeconds?: number; onProgress?: (bytes: number, limit: number) => void }): Promise<ObscuraDownload> {
   const url = new URL(input.url);
   if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("Only HTTP(S) URLs can be downloaded.");
   if (url.username || url.password) throw new Error("URLs with credentials are not allowed.");
@@ -304,7 +305,7 @@ export async function downloadWithObscura(input: { userId: string; conversationI
     });
     const name = (input.name || "").replace(/[\\/\0]/g, "").trim().slice(0, 200) || filenameFromUrl(url) || `download-${new Date().toISOString().replace(/[:.]/g, "-")}`;
     await assertNotChallengePage(output, url, name);
-    const stored = await saveHostFile(output, input.userId, name);
+    const stored = await saveHostFile(output, input.userId, name, input.folder);
     return { id: stored.metadata.id, name: stored.metadata.name, size, mimeType: stored.metadata.mimeType, url: stored.metadata.url, markdown: stored.markdown };
   } finally {
     await fs.rm(work, { recursive: true, force: true }).catch(() => undefined);
@@ -312,7 +313,7 @@ export async function downloadWithObscura(input: { userId: string; conversationI
 }
 
 /** The same download, fetched by Obscura on the virtual computer with the conversation's cookies there. */
-async function downloadThroughVm(vm: VmConnection, input: { userId: string; conversationId: string; name?: string; signal: AbortSignal; onProgress?: (bytes: number, limit: number) => void }, url: URL, limit: number): Promise<ObscuraDownload> {
+async function downloadThroughVm(vm: VmConnection, input: { userId: string; conversationId: string; name?: string; signal: AbortSignal; folder?: FolderTarget; onProgress?: (bytes: number, limit: number) => void }, url: URL, limit: number): Promise<ObscuraDownload> {
   const work = path.join(dataDir, "tmp", `obscura-${randomUUID()}`);
   const output = path.join(work, "download.bin");
   await fs.mkdir(work, { recursive: true, mode: 0o700 });
@@ -334,7 +335,7 @@ async function downloadThroughVm(vm: VmConnection, input: { userId: string; conv
     if (!received) throw new Error("The server returned an empty response.");
     const name = (input.name || "").replace(/[\\/\0]/g, "").trim().slice(0, 200) || filenameFromUrl(url) || `download-${new Date().toISOString().replace(/[:.]/g, "-")}`;
     await assertNotChallengePage(output, url, name);
-    const stored = await saveHostFile(output, input.userId, name);
+    const stored = await saveHostFile(output, input.userId, name, input.folder);
     return { id: stored.metadata.id, name: stored.metadata.name, size: received, mimeType: stored.metadata.mimeType, url: stored.metadata.url, markdown: stored.markdown };
   } finally { await fs.rm(work, { recursive: true, force: true }).catch(() => undefined); }
 }
@@ -362,14 +363,14 @@ async function assertNotChallengePage(file: string, url: URL, name: string) {
 }
 
 /** Saves bytes a browser tool returned (a PDF export) into private storage. */
-export async function saveObscuraBytes(userId: string, bytes: Buffer, name: string): Promise<ObscuraDownload> {
+export async function saveObscuraBytes(userId: string, bytes: Buffer, name: string, folder?: FolderTarget): Promise<ObscuraDownload> {
   if (bytes.length > remainingStorageBytes(userId)) throw new Error("Private storage does not have room for this file.");
   const work = path.join(dataDir, "tmp", `obscura-${randomUUID()}`);
   await fs.mkdir(work, { recursive: true, mode: 0o700 });
   try {
     const file = path.join(work, "file.bin");
     await fs.writeFile(file, bytes, { mode: 0o600 });
-    const stored = await saveHostFile(file, userId, name);
+    const stored = await saveHostFile(file, userId, name, folder);
     return { id: stored.metadata.id, name: stored.metadata.name, size: bytes.length, mimeType: stored.metadata.mimeType, url: stored.metadata.url, markdown: stored.markdown };
   } finally { await fs.rm(work, { recursive: true, force: true }).catch(() => undefined); }
 }

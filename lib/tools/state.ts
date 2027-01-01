@@ -12,7 +12,12 @@ export interface ToolProviderState {
   options?: ToolOptions;
   /** Per-chat allow-list of the provider's own function names. Missing means every function it offers. */
   functions?: string[];
+  /** Storage only: the folder this session works in. Missing means the whole storage. */
+  folder?: StorageFolder;
 }
+
+/** A folder of the private storage and what the session may do there. */
+export interface StorageFolder { id: string; access: "read" | "write" }
 
 export interface ToolState { version: 2; providers: Record<string, ToolProviderState> }
 
@@ -46,13 +51,23 @@ export function normalizeToolOptions(manifest: Pick<ToolProviderManifest, "optio
   }));
 }
 
+/** An unreadable folder stays a folder that does not exist (no access): dropping it would open the whole storage. */
+export function normalizeStorageFolder(value: unknown): StorageFolder | undefined {
+  if (value === undefined || value === null) return undefined;
+  const source = record(value) || {};
+  return { id: typeof source.id === "string" && /^[A-Za-z0-9_-]{1,100}$/.test(source.id) ? source.id : "invalid", access: source.access === "write" ? "write" : "read" };
+}
+
 function normalizeProvider(id: string, value: unknown): ToolProviderState | undefined {
   const source = record(value);
+  // A folder without a switch must not be dropped, which would open the whole storage: it stays, switched off.
+  if (source && typeof source.enabled !== "boolean" && id === "storage" && source.folder) return { enabled: false, folder: normalizeStorageFolder(source.folder) };
   if (!source || typeof source.enabled !== "boolean") return undefined;
   const manifest = builtinToolProvider(id);
   const options = source.options === undefined && !manifest?.options ? undefined : normalizeToolOptions(manifest, source.options);
   const functions = normalizeFunctions(source.functions);
-  return { enabled: source.enabled, ...(options && Object.keys(options).length ? { options } : {}), ...(functions ? { functions } : {}) };
+  const folder = id === "storage" ? normalizeStorageFolder(source.folder) : undefined;
+  return { enabled: source.enabled, ...(options && Object.keys(options).length ? { options } : {}), ...(functions ? { functions } : {}), ...(folder ? { folder } : {}) };
 }
 
 /** The account preference and chat request format before tool providers existed. */
@@ -116,8 +131,10 @@ export function mergeToolState(base: ToolState, patch: unknown): ToolState {
   for (const [id, value] of Object.entries(incoming.providers)) {
     const raw = record(rawProviders[id]) || {};
     const previous = providers[id];
+    // `folder: null` clears the folder; leaving it out keeps it.
+    const { folder, ...kept } = previous || {};
     providers[id] = {
-      ...previous, ...value,
+      ...kept, ...value, ...(raw.folder === undefined && folder ? { folder } : {}),
       ...(raw.options === undefined && previous?.options ? { options: previous.options } : {}),
       ...(raw.functions === undefined && previous?.functions ? { functions: previous.functions } : {}),
     };
@@ -125,18 +142,19 @@ export function mergeToolState(base: ToolState, patch: unknown): ToolState {
   return normalizeToolState({ version: 2, providers });
 }
 
-/** Account preferences keep switches and options; function selections belong to one chat and are not saved. */
+/** Account preferences keep switches and options; function selections and the folder belong to one chat and are not saved. */
 export function persistableToolState(state: ToolState): ToolState {
-  return { version: 2, providers: Object.fromEntries(Object.entries(state.providers).map(([id, { functions: _functions, ...rest }]) => [id, rest])) };
+  return { version: 2, providers: Object.fromEntries(Object.entries(state.providers).map(([id, { functions: _functions, folder: _folder, ...rest }]) => [id, rest])) };
 }
 
 /** A provider's effective switch and options for this state. */
-export function resolveProviderState(state: ToolState, manifest: Pick<ToolProviderManifest, "id" | "defaultEnabled" | "options">) {
+export function resolveProviderState(state: ToolState, manifest: Pick<ToolProviderManifest, "id" | "defaultEnabled" | "options">): { enabled: boolean; options: ToolOptions; functions: string[] | undefined; folder?: StorageFolder } {
   const entry = state.providers[manifest.id];
   return {
     enabled: entry?.enabled ?? manifest.defaultEnabled,
     options: normalizeToolOptions(manifest, entry?.options),
     functions: entry?.functions,
+    ...(entry?.folder ? { folder: entry.folder } : {}),
   };
 }
 
@@ -156,14 +174,20 @@ export function setProviderFunctions(state: ToolState, id: string, functions: st
   return { version: 2, providers: { ...state.providers, [id]: functions ? { ...rest, functions: normalizeFunctions(functions) } : rest } };
 }
 
+/** Gives the session a storage folder, or the whole storage again (undefined). */
+export function setStorageFolder(state: ToolState, folder: StorageFolder | undefined): ToolState {
+  const { folder: _old, ...rest } = state.providers.storage || { enabled: builtinToolProvider("storage")!.defaultEnabled };
+  return { version: 2, providers: { ...state.providers, storage: folder ? { ...rest, folder } : rest } };
+}
+
 /** Count of switched-on providers among those offered, for the composer badge. */
 export function enabledProviderCount(state: ToolState, manifests: readonly Pick<ToolProviderManifest, "id" | "defaultEnabled" | "options">[]) {
   return manifests.filter(manifest => resolveProviderState(state, manifest).enabled).length;
 }
 
-/** Drops every per-chat function selection, as when another chat is opened. */
+/** Drops everything that belongs to one chat (function selections, the storage folder), as when another chat is opened. */
 export function clearFunctionSelections(state: ToolState): ToolState {
-  if (!Object.values(state.providers).some(entry => entry.functions)) return state;
+  if (!Object.values(state.providers).some(entry => entry.functions || entry.folder)) return state;
   return persistableToolState(state);
 }
 

@@ -34,7 +34,7 @@ export function storageAccessToolDefinition(permissions: StorageToolPermissions 
   };
 }
 
-function summary(file: { id:string;name:string;mimeType:string;size:number;createdAt?:string }) {
+export function summary(file: { id:string;name:string;mimeType:string;size:number;createdAt?:string }) {
   return { id:file.id, name:file.name, mimeType:file.mimeType, size:file.size, ...(file.createdAt?{createdAt:file.createdAt}:{}) };
 }
 
@@ -83,6 +83,11 @@ export async function executeStorageAccessTool(raw: Record<string, unknown>, use
     if (!candidate) return { result:{ error:"The filename is ambiguous or was not found.", query, total:matches.total, files:matches.files.map(summary) } };
     fileId = candidate.id;
   }
+  return loadStoredFile(fileId, userId, settings, model, signal);
+}
+
+/** A stored file as model content: images and PDFs as such, text decoded and capped. */
+export async function loadStoredFile(fileId: string, userId: string, settings: ToolSettings, model?: Pick<ModelConfig, "visionImageMode" | "visionMaxEdgePixels">, signal?: AbortSignal): Promise<{result:unknown;content?:ModelContentPart[]}> {
   const { metadata, paths } = await readUpload(fileId, userId);
   const kind = classifyDocument(metadata.mimeType, metadata.name);
   if (kind === "image" || kind === "pdf") {

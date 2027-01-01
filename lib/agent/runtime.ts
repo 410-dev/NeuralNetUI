@@ -23,6 +23,7 @@ import {
 } from "./store";
 import { keepsSeriesSession, reusesSeriesSession } from "./series";
 import { scheduleToolState } from "./overrides";
+import { setStorageFolder } from "../tools/state";
 import { accountLevels, missingTools } from "../toolbox";
 import { effectiveRules, type ToolLevels } from "../tools/levels";
 import { listMcpConnections } from "../mcp";
@@ -420,7 +421,8 @@ async function startRunJob(started: AgentRun, profile: AgentProfile, conversatio
     taskLevels[id] = browser?.read === "ask" ? "ask" : browser?.write === "allow" ? "allow" : "ask_writes";
   }
   // A scheduled run can always skip, finish or leave a note for the next run, whatever the tool switches say.
-  const toolState: ToolState | undefined = schedule ? { version: 2, providers: { ...(baseToolState?.providers ?? {}), [SCHEDULED_TASKS_PROVIDER_ID]: { enabled: true } } } : baseToolState;
+  const limited = schedule?.storageFolder ? setStorageFolder(baseToolState ?? { version: 2, providers: {} }, schedule.storageFolder) : baseToolState;
+  const toolState: ToolState | undefined = schedule ? { version: 2, providers: { ...(limited?.providers ?? {}), [SCHEDULED_TASKS_PROVIDER_ID]: { enabled: true } } } : baseToolState;
   const reasoningPresetId = schedule?.reasoningPresetId && model.reasoningPresets?.some(preset => preset.id === schedule.reasoningPresetId) ? schedule.reasoningPresetId : undefined;
   const options: AgentJobOptions = {
     mode: "sub", runId: run.id, autonomous: true, ...(schedule ? { scheduledRun: { scheduleId: schedule.id, runId: run.id } } : {}), systemPrompt: subPrompt(settings, run), compactPercent: settings.compactPercent, toolState, sources: [toolSource], toolTimeoutMs: toolTimeout(settings),

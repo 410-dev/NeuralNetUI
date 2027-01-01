@@ -1,6 +1,6 @@
 import type { ToolProvider, ToolProviderSource, ToolRequestContext, ToolSpec } from "../tools/types.ts";
 import type { ToolProviderManifest } from "../tools/catalog.ts";
-import { addAgentItem, addAgentSchedule, getAgentSchedule, listAgentItems, listAgentRuns, listAgentSchedules, removeAgentItem, removeAgentSchedule, updateAgentItem, updateAgentSchedule, type AgentItemKind } from "./store.ts";
+import { addAgentItem, addAgentSchedule, checkTaskFolder, getAgentSchedule, listAgentItems, listAgentRuns, listAgentSchedules, removeAgentItem, removeAgentSchedule, updateAgentItem, updateAgentSchedule, type AgentItemKind } from "./store.ts";
 import { AGENT_PROVIDER_ID } from "./policy.ts";
 
 /** What the agent tools need from the agent runtime, passed in so this module does not import it. */
@@ -82,10 +82,11 @@ export function agentToolSource(handlers: AgentToolHandlers): ToolProviderSource
           if (name === "workboard_add") return { result: addAgentItem(userId, { kind: str(args.kind) as AgentItemKind, title: str(args.title), body: str(args.body), status: str(args.status), startsAt: str(args.starts_at), endsAt: str(args.ends_at) }) };
           if (name === "workboard_update") return { result: updateAgentItem(userId, String(args.id || ""), { title: str(args.title), body: str(args.body), status: str(args.status), startsAt: timeArg(args.starts_at), endsAt: timeArg(args.ends_at) }) };
           if (name === "workboard_remove") return { result: { removed: removeAgentItem(userId, String(args.id || "")) } };
-          if (name === "notify_wakeup") return { result: addAgentSchedule(userId, { title: str(args.title), instructions: str(args.instructions), at: str(args.at), inMinutes: typeof args.in_minutes === "number" ? args.in_minutes : undefined, everyMinutes: typeof args.every_minutes === "number" ? args.every_minutes : undefined, timeZone: request.clientContext?.timeZone }, handlers.minIntervalMinutes(userId)) };
+          if (name === "notify_wakeup") return { result: addAgentSchedule(userId, { ...(request.storageFolder ? { storageFolder: request.storageFolder } : {}), title: str(args.title), instructions: str(args.instructions), at: str(args.at), inMinutes: typeof args.in_minutes === "number" ? args.in_minutes : undefined, everyMinutes: typeof args.every_minutes === "number" ? args.every_minutes : undefined, timeZone: request.clientContext?.timeZone }, handlers.minIntervalMinutes(userId)) };
           if (name === "update_wakeup") {
             const id = String(args.id || "");
             if (getAgentSchedule(userId, id)?.target !== "agent") throw new Error("Schedule not found.");
+            checkTaskFolder(request.storageFolder, getAgentSchedule(userId, id)!, request.conversationId);
             const updated = updateAgentSchedule(userId, id, { title: str(args.title), instructions: str(args.instructions), at: str(args.at), everyMinutes: typeof args.every_minutes === "number" ? args.every_minutes : undefined, enabled: typeof args.enabled === "boolean" ? args.enabled : undefined }, handlers.minIntervalMinutes(userId));
             handlers.releaseSchedule?.(userId, id);
             return { result: updated };

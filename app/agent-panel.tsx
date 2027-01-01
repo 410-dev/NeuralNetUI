@@ -5,7 +5,8 @@ import { createPortal } from "react-dom";
 import { AlarmClock, Bell, BellOff, Braces, Brain, Cable, CalendarClock, Check, ChevronLeft, ChevronRight, Clock, Clock3, Code2, Cog, Globe2, HardDrive, History, Layers, Link2, ListChecks, ListTodo, LoaderCircle, MapPin, Monitor, Plus, Repeat, Settings, Square, Timer, Trash2, Video, Wrench, X , LayoutTemplate } from "lucide-react";
 import type { ToolIcon } from "@/lib/tools/catalog";
 import { defaultAgentInstructions, defaultAgentMainPrompt, defaultSubagentTemplate, SUBAGENT_TASK_PLACEHOLDER } from "@/lib/agent/defaults";
-import type { ToolState } from "@/lib/tools/state";
+import { setStorageFolder, type ToolState } from "@/lib/tools/state";
+import { FolderScopePicker } from "./folder-scope";
 import { useModalTransition } from "@/lib/use-modal-focus";
 import { useSlidingThumb } from "./motion";
 import { SelectMenu } from "./select-menu";
@@ -329,6 +330,7 @@ export function AgentSettingsDialog({ ko, state, models, onClose, onSaved }: { k
         <div className="agent-rule-head"><strong><Icon size={15} />{provider.name}</strong>
           <LevelSelect ko={ko} label={ko ? `${provider.name} 권한` : `${provider.name} permission`} value={levelOf(provider.id)} inherited={defaultLevel(provider.id)} inheritedLabel={ko ? "도구함 기본값" : "Toolbox default"} onChange={level => setLevel(provider.id, level)} /></div>
         {provider.id === "browser" && hasComputer && <small className="agent-rule-note">{ko ? "컴퓨터가 연결되어 있으면 브라우저 도구는 컴퓨터 도구로 제공됩니다. 컴퓨터를 켜 주세요." : "With a computer connected, the browser tools come with it: switch the computer on."}</small>}
+        {provider.id === "storage" && <FolderScopePicker ko={ko} value={value.toolState?.providers?.storage?.folder} onChange={folder => setValue(current => ({ ...current, toolState: setStorageFolder(current.toolState ?? { version: 2, providers: {} }, folder) }))} />}
         {exceptions.length > 0 && <ul className="agent-rule-exceptions">{exceptions.map(([name, decision]) => <li key={name}><code>{name}</code>{decisionSelect(decision, "ask", next => setRule(provider.id, { tools: { ...current.tools, [name]: next } }), "")}<button type="button" className="agent-panel-icon" aria-label={ko ? "예외 삭제" : "Remove exception"} onClick={() => { const tools = { ...current.tools }; delete tools[name]; setRule(provider.id, { tools }); }}><X size={12} /></button></li>)}</ul>}
         <ExceptionAdder ko={ko} onAdd={name => setRule(provider.id, { tools: { ...current.tools, [name]: "allow" } })} />
       </div>; })}

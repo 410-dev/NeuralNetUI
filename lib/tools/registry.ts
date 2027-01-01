@@ -45,7 +45,9 @@ function declared(provider: ToolProvider, spec: ToolSpec) {
  * whole reply. A name the model invents, or one belonging to a switched-off provider, is not in the map and
  * therefore cannot run. Function name collisions keep the first provider and drop the later one.
  */
-export async function resolveTools(request: ToolRequestContext, state: ToolState, sources: ToolProviderSource[]): Promise<ResolvedTools> {
+export async function resolveTools(input: ToolRequestContext, state: ToolState, sources: ToolProviderSource[]): Promise<ResolvedTools> {
+  const { storageFolder: _previous, ...rest } = input, storageFolder = state.providers.storage?.folder;
+  const request: ToolRequestContext = { ...rest, ...(storageFolder ? { storageFolder } : {}) };
   const providers = (await Promise.all(sources.map(source => source.providers(request, state)))).flat();
   const environment = environmentOf(request);
   const offered = await Promise.all(providers.map(async provider => {

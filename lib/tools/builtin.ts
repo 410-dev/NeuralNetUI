@@ -1,6 +1,8 @@
 import { DEFAULT_HARNESS_SETTINGS } from "../harness";
 import { currentTime, executeWebTool, reverseGeocode, toolDefinitions } from "../web-tools";
 import { executeStorageAccessTool, storageAccessToolDefinition } from "../storage-tool";
+import { executeFolderStorageTool, folderStorageToolDefinition } from "../storage-folder-tool";
+import { getFolder, saveTarget } from "../drive-tree";
 import { saveArtifactFile } from "../uploads";
 import { callObscuraTool, configureObscura, disposeObscuraConversation, downloadWithObscura, formatBytes, obscuraTools, saveObscuraBytes, type ObscuraSettings } from "../obscura";
 import { downloadYoutubeVideo, youtubeLanguages, youtubeSubtitles, type YoutubeSettings } from "../youtube";
@@ -66,13 +68,17 @@ function storagePermissions(ctx: ToolContext) {
   return { read: ctx.options.read === true, write: ctx.options.write === true, maxWrites: Number(ctx.options.maxFiles) || 5, writesUsed: storageWriteCount(ctx.history()) };
 }
 
+const folderLimits = (ctx: ToolContext) => ({ maxWrites: Number(ctx.options.maxFiles) || 5, writesUsed: storageWriteCount(ctx.history()), changesUsed: storageWriteCount(ctx.history(), FOLDER_CHANGES) });
+/** Actions on what is already there; they have a limit of their own, so editing one file again does not use up new files. */
+const FOLDER_CHANGES = ["edit", "rename", "move", "create_folder", "delete"];
+
 /** Files this conversation's storage tool already wrote, so the per-chat limit spans every reply. */
-export function storageWriteCount(events: ToolEvent[]) {
+export function storageWriteCount(events: ToolEvent[], actions = ["write", "save_url"]) {
   const seen = new Set<string>(); let count = 0;
   for (const event of events) {
     if (seen.has(event.id) || event.name !== "storage_access" || event.status !== "completed") continue; seen.add(event.id);
     const args = event.arguments && typeof event.arguments === "object" ? event.arguments as Record<string, unknown> : {};
-    if (["write", "save_url"].includes(String(args.action || "").toLowerCase())) count++;
+    if (actions.includes(String(args.action || "").toLowerCase())) count++;
   }
   return count;
 }
@@ -80,10 +86,12 @@ export function storageWriteCount(events: ToolEvent[]) {
 const storage: ToolProvider = {
   manifest: manifest("storage"),
   tools: ctx => {
+    // With a folder, the folder's own access decides; the read and write switches are for the whole storage.
+    if (ctx.storageFolder) return [specFromModelTool(folderStorageToolDefinition(ctx.storageFolder, getFolder(ctx.userId, ctx.storageFolder.id)?.name, folderLimits(ctx).maxWrites))];
     const permissions = storagePermissions(ctx);
     return permissions.read || permissions.write ? [specFromModelTool(storageAccessToolDefinition(permissions))] : [];
   },
-  execute: (_name, args, ctx) => executeStorageAccessTool(args, ctx.userId, ctx.config.toolSettings, storagePermissions(ctx), ctx.model, ctx.signal),
+  execute: (_name, args, ctx) => ctx.storageFolder ? executeFolderStorageTool(args, ctx.userId, ctx.config.toolSettings, ctx.storageFolder, folderLimits(ctx), ctx.model, ctx.signal) : executeStorageAccessTool(args, ctx.userId, ctx.config.toolSettings, storagePermissions(ctx), ctx.model, ctx.signal),
 };
 
 function codeSpecs(timeoutSeconds: number): ToolSpec[] {
@@ -142,7 +150,7 @@ const artifact: ToolProvider = {
     const autoSave = (ctx.config.harnessSettings || DEFAULT_HARNESS_SETTINGS).artifactAutoSaveToStorage;
     if (!autoSave || !created) return { ...execution, result: { ...result, storage: { saved: false, autoSave: false } } };
     try {
-      const stored = await saveArtifactFile(String(created.title || "Artifact"), String(created.kind || "") as ArtifactKind, String(created.content ?? ""), ctx.userId, ctx.conversationId);
+      const stored = await saveArtifactFile(String(created.title || "Artifact"), String(created.kind || "") as ArtifactKind, String(created.content ?? ""), ctx.userId, ctx.conversationId, saveTarget(ctx.userId, ctx.storageFolder));
       const message = stored.action === "created" && stored.nameChanged
         ? `Artifact saved to storage as ${stored.fileName}. The requested name was already in use by another conversation.`
         : `Artifact ${stored.action === "updated" ? "updated in" : "saved to"} storage as ${stored.fileName}.`;
@@ -196,7 +204,7 @@ export const browserProvider: ToolProvider = {
       const url = String(args.url || "").trim();
       if (!url) throw new Error("A URL is required.");
       const ko = ctx.locale === "ko";
-      const saved = await downloadWithObscura({ userId: ctx.userId, conversationId: ctx.conversationId, url, name: typeof args.filename === "string" ? args.filename : undefined, signal: ctx.signal, settings,
+      const saved = await downloadWithObscura({ userId: ctx.userId, conversationId: ctx.conversationId, url, name: typeof args.filename === "string" ? args.filename : undefined, signal: ctx.signal, settings, folder: saveTarget(ctx.userId, ctx.storageFolder),
         onProgress: bytes => ctx.updateEvent({ result: { inProgress: true, message: ko ? `내려받는 중 ${formatBytes(bytes)}` : `Downloading ${formatBytes(bytes)}` } }) });
       const text = `Saved "${saved.name}" (${formatBytes(saved.size)}) to the user's private storage. Link for the user: ${saved.markdown}`;
       return { result: { type: "saved_to_storage", ...saved }, content: [{ type: "text", text }] };
@@ -216,7 +224,7 @@ export const browserProvider: ToolProvider = {
           // Files the browser hands back (PDF export) go straight into private storage, like downloads.
           const extension = resource.mimeType === "application/pdf" ? ".pdf" : "";
           try {
-            const saved = await saveObscuraBytes(ctx.userId, Buffer.from(resource.blob, "base64"), `page-${new Date().toISOString().replace(/[:.]/g, "-")}${extension}`);
+            const saved = await saveObscuraBytes(ctx.userId, Buffer.from(resource.blob, "base64"), `page-${new Date().toISOString().replace(/[:.]/g, "-")}${extension}`, saveTarget(ctx.userId, ctx.storageFolder));
             const text = `Saved "${saved.name}" (${formatBytes(saved.size)}) to the user's private storage. Link for the user: ${saved.markdown}`;
             content.push({ type: "text", text }); summaries.push({ type: "saved_to_storage", ...saved });
           } catch (error) {
@@ -265,7 +273,7 @@ const youtube: ToolProvider = {
     if (text !== undefined) return { result: { tool: name, text: text.slice(0, 4000) }, content: [{ type: "text", text }] };
     if (name !== "download_youtube_video") throw new Error(`Unknown YouTube function ${name}.`);
     const maxHeight = Number(args.max_height);
-    const downloaded = await downloadYoutubeVideo({ userId: ctx.userId, url, settings, signal: ctx.signal, ...(Number.isFinite(maxHeight) && maxHeight > 0 ? { maxHeight: Math.floor(maxHeight) } : {}),
+    const downloaded = await downloadYoutubeVideo({ userId: ctx.userId, url, settings, signal: ctx.signal, folder: saveTarget(ctx.userId, ctx.storageFolder), ...(Number.isFinite(maxHeight) && maxHeight > 0 ? { maxHeight: Math.floor(maxHeight) } : {}),
       onProgress: (message, progress, total) => ctx.updateEvent({ result: { inProgress: true, message, ...(total ? { progress, total } : {}) } }) });
     return { result: { type: "saved_to_storage", ...downloaded.saved }, content: [{ type: "text", text: downloaded.text }] };
   },

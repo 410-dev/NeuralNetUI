@@ -3,7 +3,7 @@ import { builtinToolProvider } from "../tools/catalog.ts";
 import { db } from "../database.ts";
 import { planAgentAccess } from "../plans.ts";
 import { agentClock } from "../agent/defaults.ts";
-import { addAgentSchedule, getAgentSchedule, listAgentSchedules, removeAgentSchedule, updateAgentSchedule, type AgentSchedule, type AgentScheduleInput } from "../agent/store.ts";
+import { addAgentSchedule, checkTaskFolder, getAgentSchedule, listAgentSchedules, removeAgentSchedule, updateAgentSchedule, type AgentSchedule, type AgentScheduleInput } from "../agent/store.ts";
 import { describeRule, upcomingOccurrences, validTimeZone, type ScheduleRule } from "./rules.ts";
 import { setScheduleControl } from "./control.ts";
 
@@ -170,11 +170,14 @@ export const scheduledTasksProvider: ToolProvider = {
         ...input, target: target === "agent" ? "agent" : "chat", conversationId: target === "this_chat" ? ctx.conversationId : null, sourceConversationId: ctx.conversationId,
         // The chat's tool switches go with the task, so its runs can use what this reply could.
         ...(target !== "agent" && ctx.toolState ? { toolState: ctx.toolState } : {}),
+        // An agent task has the agent's own access; a chat limited to a folder passes its limit on.
+        ...(target === "agent" && ctx.storageFolder ? { storageFolder: ctx.storageFolder } : {}),
       }, minimum);
       return { result: { scheduled: true, task: forModel(created), ...(target === "agent" ? { note: "The personal agent runs it at its times; its results arrive in the agent chat." } : {}) } };
     }
     if (name === "update_scheduled_task") {
       const task = ownTask(ctx, String(args.id || ""));
+      checkTaskFolder(ctx.storageFolder, task, ctx.conversationId);
       const input = inputFromArgs(args, ctx, false);
       return { result: { updated: true, task: forModel(updateAgentSchedule(ctx.userId, task.id, input, minimum)) } };
     }

@@ -9,6 +9,7 @@ import { resolvedVisionSettings } from "./vision-settings.ts";
 import { isEditableStorageFile } from "./storage-file-view.ts";
 import { isTextAttachmentType, textAttachmentMimeType } from "./text-attachments.ts";
 import { countedChatBytes, usedStorageBytes } from "./storage-usage.ts";
+import { fileInside, placeFile, type FolderTarget } from "./drive-tree.ts";
 
 const uploadsDir = path.join(dataDir, "uploads");
 const legacyMigrationName = "legacy-uploads-v1";
@@ -50,7 +51,7 @@ const modelImagePath = (id: string, maxEdgePixels: number) => {
   return path.join(uploadsDir, `${id}.model-v3-${maxEdgePixels}.jpg`);
 };
 
-type UploadRow = {
+export type UploadRow = {
   id: string;
   name: string;
   mime_type: string;
@@ -63,7 +64,7 @@ type UploadRow = {
   deleted_at?: string | null;
 };
 
-function toAttachment(row: UploadRow): StoredAttachment {
+export function toAttachment(row: UploadRow): StoredAttachment {
   return {
     id: row.id,
     name: row.name,
@@ -106,7 +107,7 @@ export async function ensureLegacyUploadsMigrated() {
   await legacyMigration;
 }
 
-function insertWithinQuota(row: { id:string; name:string; mimeType:string; size:number; width?:number; height?:number; userId:string; retained:boolean; reservationId?:string }) {
+function insertWithinQuota(row: { id:string; name:string; mimeType:string; size:number; width?:number; height?:number; userId:string; retained:boolean; reservationId?:string; folder?:FolderTarget }) {
   db.transaction(() => {
     const quota = db.prepare("SELECT storage_quota_bytes AS quota FROM users WHERE id = ?").get(row.userId) as { quota: number } | undefined;
     if (!quota) throw new Error("Storage owner not found.");
@@ -116,6 +117,7 @@ function insertWithinQuota(row: { id:string; name:string; mimeType:string; size:
     if (used + pending + row.size > quota.quota) throw new Error(`Storage quota exceeded (${used + pending + row.size} / ${quota.quota} bytes).`);
     db.prepare(`INSERT INTO uploads(id, name, mime_type, size, width, height, created_at, user_id, retained) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(row.id, row.name, row.mimeType, row.size, row.width ?? null, row.height ?? null, new Date().toISOString(), row.userId, Number(row.retained));
+    if(row.folder)placeFile(row.userId,row.id,row.folder);
     if(row.reservationId)db.prepare("UPDATE storage_upload_sessions SET completed_upload_id=? WHERE id=? AND user_id=? AND completed_upload_id IS NULL").run(row.id,row.reservationId,row.userId);
   })();
 }
@@ -179,7 +181,7 @@ async function createStoredThumbnail(source:string,destination:string){
 }
 
 /** Copy a regular host file into private retained storage without loading it into memory. */
-export async function saveHostFile(sourcePath:string,userId:string,nameInput?:string){
+export async function saveHostFile(sourcePath:string,userId:string,nameInput?:string,folder?:FolderTarget){
   await ensureLegacyUploadsMigrated();
   const source=path.resolve(sourcePath);const sourceStats=await fs.stat(source);
   if(!sourceStats.isFile())throw new Error("Only regular files can be stored.");
@@ -195,14 +197,14 @@ export async function saveHostFile(sourcePath:string,userId:string,nameInput?:st
     const name=nameInput===undefined?path.basename(source).slice(0,240)||"file":safeStoredName(nameInput);let mimeType=storedFileMimeType(header,name);const dimensions=mimeType.startsWith("image/")?await createStoredThumbnail(temporary,paths.thumbnail):undefined;
     if(mimeType.startsWith("image/")&&!dimensions)mimeType="application/octet-stream";
     const metadata:StoredAttachment={id,name,mimeType,size:copied.size,width:dimensions?.width,height:dimensions?.height,url:`/api/uploads/${id}`,...(mimeType.startsWith("image/")?{thumbnailUrl:`/api/uploads/${id}?variant=thumbnail`}:{})};
-    await fs.rename(temporary,paths.original);insertWithinQuota({...metadata,userId,retained:true});
+    await fs.rename(temporary,paths.original);insertWithinQuota({...metadata,userId,retained:true,folder});
     const escapedName=name.replace(/([\\\]])/g,"\\$1");
     return{metadata,path:paths.original,markdown:mimeType.startsWith("image/")?`![${escapedName}](${metadata.url})`:`[${escapedName}](${metadata.url}?download=1)`};
   }catch(error){await Promise.all([temporary,paths.original,paths.thumbnail].map(target=>fs.unlink(target).catch(()=>undefined)));throw error;}
 }
 
 /** Move an already assembled upload into retained owner-only storage without buffering it in memory. */
-export async function saveStagedUpload(sourcePath:string,nameInput:string,userId:string,reservationId:string){
+export async function saveStagedUpload(sourcePath:string,nameInput:string,userId:string,reservationId:string,folder?:FolderTarget){
   await ensureLegacyUploadsMigrated();
   const source=path.resolve(sourcePath);const sourceStats=await fs.stat(source);
   if(!sourceStats.isFile())throw new Error("Only regular files can be stored.");
@@ -216,16 +218,16 @@ export async function saveStagedUpload(sourcePath:string,nameInput:string,userId
   await fs.mkdir(uploadsDir,{recursive:true});
   try{
     await fs.rename(source,paths.original);await fs.chmod(paths.original,0o600).catch(()=>undefined);
-    insertWithinQuota({...metadata,userId,retained:true,reservationId});return metadata;
+    insertWithinQuota({...metadata,userId,retained:true,reservationId,folder});return metadata;
   }catch(error){await Promise.all([paths.original,paths.thumbnail].map(target=>fs.unlink(target).catch(()=>undefined)));throw error;}
 }
 
-export async function saveTextFile(nameInput:string,kind:"markdown"|"text",content:string,userId:string){
+export async function saveTextFile(nameInput:string,kind:"markdown"|"text",content:string,userId:string,folder?:FolderTarget){
   const extension=kind==="markdown"?".md":"";let name=safeStoredName(nameInput);if(extension&&!name.toLowerCase().endsWith(extension))name=`${name.replace(/\.(?:md|txt)$/i,"")}${extension}`;
   const mimeType=kind==="markdown"?"text/markdown":FILE_MIME_TYPES[path.extname(name).toLowerCase()]||"text/plain";
   const data=Buffer.from(content,"utf8");assertQuotaPreflight(userId,data.length);const id=randomUUID();const paths=pathsFor(id);const temporary=`${paths.original}.${randomUUID()}.tmp`;
   const metadata:StoredAttachment={id,name,mimeType,size:data.length,url:`/api/uploads/${id}`};await fs.mkdir(uploadsDir,{recursive:true});
-  try{await fs.writeFile(temporary,data,{mode:0o600,flag:"wx"});await fs.rename(temporary,paths.original);insertWithinQuota({...metadata,userId,retained:true});return metadata;}
+  try{await fs.writeFile(temporary,data,{mode:0o600,flag:"wx"});await fs.rename(temporary,paths.original);insertWithinQuota({...metadata,userId,retained:true,folder});return metadata;}
   catch(error){await Promise.all([temporary,paths.original].map(target=>fs.unlink(target).catch(()=>undefined)));throw error;}
 }
 
@@ -236,7 +238,7 @@ export type ArtifactStorageResult={attachment:StoredAttachment;requestedName:str
  * transaction chooses collision suffixes and swaps the UTF-8 body while holding the same lock,
  * so concurrent artifact calls cannot claim the same active filename.
  */
-export async function saveArtifactFile(title:string,kind:ArtifactKind,content:string,userId:string,conversationId:string):Promise<ArtifactStorageResult>{
+export async function saveArtifactFile(title:string,kind:ArtifactKind,content:string,userId:string,conversationId:string,folder?:FolderTarget):Promise<ArtifactStorageResult>{
   await ensureLegacyUploadsMigrated();
   if(!conversationId||conversationId.length>200)throw new Error("A valid artifact conversation is required.");
   const requestedName=artifactStoredName(title,kind),artifactKey=requestedName.normalize("NFC").toLowerCase();
@@ -253,8 +255,9 @@ export async function saveArtifactFile(title:string,kind:ArtifactKind,content:st
       const used=usedStorageBytes(userId);
       const pending=(db.prepare("SELECT COALESCE(SUM(size),0) AS bytes FROM storage_upload_sessions WHERE user_id=? AND completed_upload_id IS NULL").get(userId) as {bytes:number}).bytes;
       const linked=db.prepare(`SELECT u.id,u.name,u.mime_type,u.size,u.width,u.height FROM artifact_storage_links l JOIN uploads u ON u.id=l.upload_id WHERE l.user_id=? AND l.conversation_id=? AND l.artifact_key=? AND u.user_id=? AND u.deleted_at IS NULL`).get(userId,conversationId,artifactKey,userId) as UploadRow|undefined;
+      // With a folder, only a copy inside that folder is rewritten; otherwise a new one is made there.
       const stamp=new Date().toISOString();
-      if(linked){
+      if(linked&&(!folder?.within||fileInside(userId,linked.id,folder.within))){
         if(used-linked.size+pending+data.length>account.quota)throw new Error("Storage quota exceeded by the updated artifact.");
         const paths=pathsFor(linked.id);targetOriginal=paths.original;backup=`${paths.original}.${randomUUID()}.bak`;
         renameSync(paths.original,backup);renameSync(temporary,paths.original);replacementInstalled=true;
@@ -270,6 +273,7 @@ export async function saveArtifactFile(title:string,kind:ArtifactKind,content:st
       targetOriginal=paths.original;renameSync(temporary,paths.original);replacementInstalled=true;
       db.prepare("INSERT INTO uploads(id,name,mime_type,size,width,height,created_at,user_id,retained) VALUES(?,?,?,?,NULL,NULL,?,?,1)").run(id,name,mimeType,data.length,stamp,userId);
       db.prepare(`INSERT INTO artifact_storage_links(user_id,conversation_id,artifact_key,upload_id,created_at,updated_at) VALUES(?,?,?,?,?,?) ON CONFLICT(user_id,conversation_id,artifact_key) DO UPDATE SET upload_id=excluded.upload_id,updated_at=excluded.updated_at`).run(userId,conversationId,artifactKey,id,stamp,stamp);
+      if(folder)placeFile(userId,id,folder);
       const attachment:StoredAttachment={id,name,mimeType,size:data.length,url:`/api/uploads/${id}`};
       return{attachment,requestedName,fileName:name,action:"created" as const,nameChanged:name!==requestedName};
     })();
@@ -337,7 +341,7 @@ export async function saveUpload(file: File, thumbnail: File | undefined, userId
 }
 
 /** Save tool-generated imagery as an owned retained file; native LM Studio can read this path directly. */
-export async function saveGeneratedImage(buffer: Buffer, userId: string, name = `host-screenshot-${new Date().toISOString().replace(/[:.]/g, "-")}.png`, dimensions?: { width?: number; height?: number }, mimeType = "image/png") {
+export async function saveGeneratedImage(buffer: Buffer, userId: string, name = `host-screenshot-${new Date().toISOString().replace(/[:.]/g, "-")}.png`, dimensions?: { width?: number; height?: number }, mimeType = "image/png", folder?: FolderTarget) {
   assertUploadSignature(buffer, mimeType);
   const id = randomUUID(); const paths = pathsFor(id);
   await fs.mkdir(uploadsDir, { recursive: true });
@@ -347,7 +351,7 @@ export async function saveGeneratedImage(buffer: Buffer, userId: string, name = 
     await fs.rename(temporary, paths.original);
     const measured = await createStoredThumbnail(paths.original,paths.thumbnail);
     const metadata: StoredAttachment = { id, name: name.slice(0, 240), mimeType, size: buffer.length, width: measured?.width ?? dimensions?.width, height: measured?.height ?? dimensions?.height, url: `/api/uploads/${id}`, thumbnailUrl: `/api/uploads/${id}?variant=thumbnail` };
-    insertWithinQuota({ ...metadata, userId, retained: true });
+    insertWithinQuota({ ...metadata, userId, retained: true, folder });
     return { metadata, path: paths.original };
   } catch (error) {
     await Promise.all([temporary, paths.original, paths.thumbnail].map(target=>fs.unlink(target).catch(()=>undefined)));
@@ -518,9 +522,15 @@ export async function moveUploadsToTrash(ids: string[], userId: string) {
   await ensureLegacyUploadsMigrated();
   const unique = [...new Set(ids.map(String))];
   if (!unique.length || unique.length > 100) throw new Error("Select 1 to 100 files.");
-  unique.forEach(assertId); const placeholders = unique.map(() => "?").join(",");
+  return trashFiles(unique, userId);
+}
+
+/** The trash itself, for any number of files (a deleted folder can hold many), all or none. */
+export function trashFiles(unique: string[], userId: string) {
+  unique.forEach(assertId);
   return db.transaction(() => {
-    const rows = db.prepare(`SELECT u.id,(SELECT COUNT(DISTINCT m.conversation_id) FROM message_attachments ma JOIN messages m ON m.id=ma.message_id JOIN conversations c ON c.id=m.conversation_id WHERE ma.upload_id=u.id AND c.deleted_at IS NULL) AS reference_count FROM uploads u WHERE u.user_id=? AND u.deleted_at IS NULL AND u.id IN (${placeholders})`).all(userId, ...unique) as Array<{id:string;reference_count:number}>;
+    const ids = JSON.stringify(unique);
+    const rows = db.prepare(`SELECT u.id,(SELECT COUNT(DISTINCT m.conversation_id) FROM message_attachments ma JOIN messages m ON m.id=ma.message_id JOIN conversations c ON c.id=m.conversation_id WHERE ma.upload_id=u.id AND c.deleted_at IS NULL) AS reference_count FROM uploads u WHERE u.user_id=? AND u.deleted_at IS NULL AND u.id IN (SELECT value FROM json_each(?))`).all(userId, ids) as Array<{id:string;reference_count:number}>;
     if (rows.length !== unique.length) throw Object.assign(new Error("One or more selected files were not found."), { code: "ENOENT" });
     if (rows.some(row => row.reference_count > 0)) throw new Error("Files attached to saved conversations cannot be deleted.");
     const stamp = new Date().toISOString();

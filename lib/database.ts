@@ -1025,8 +1025,38 @@ function openDatabase() {
       );`);
     const add = (table: string, name: string, type: string) => { if (!(connection.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).some(column => column.name === name)) connection.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type};`); };
     add("agent_schedules", "tool_levels", "TEXT");
+    add("agent_schedules", "storage_folder", "TEXT");
     add("computer_setups", "replacement", "TEXT");
     connection.prepare("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)").run(50, new Date().toISOString());
+  })();
+  // Folders of the private storage. New tables only, so an earlier version still opens this database. The check is for
+  // this very migration: 50 and 51 come from separate work and may arrive in either order.
+  if (!connection.prepare("SELECT 1 FROM schema_migrations WHERE version = 51").get()) connection.transaction(() => {
+    connection.exec(`
+      CREATE TABLE IF NOT EXISTS drive_folders (
+        id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        parent_id TEXT REFERENCES drive_folders(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        name_key TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS drive_folders_name_idx ON drive_folders(user_id, COALESCE(parent_id, ''), name_key);
+      CREATE INDEX IF NOT EXISTS drive_folders_parent_idx ON drive_folders(parent_id);
+      CREATE TABLE IF NOT EXISTS drive_files (
+        upload_id TEXT PRIMARY KEY REFERENCES uploads(id) ON DELETE CASCADE,
+        folder_id TEXT NOT NULL REFERENCES drive_folders(id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS drive_files_folder_idx ON drive_files(folder_id);
+      -- No references on purpose, as losing a row means full access: a chat whose folder was deleted must keep having
+      -- none, and saving a chat deletes and inserts its row, which would cascade. setChatFolder clears up after chats.
+      CREATE TABLE IF NOT EXISTS conversation_folders (
+        conversation_id TEXT PRIMARY KEY,
+        folder_id TEXT NOT NULL,
+        access TEXT NOT NULL CHECK (access IN ('read', 'write'))
+      );`);
+    connection.prepare("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)").run(51, new Date().toISOString());
   })();
   return connection;
 }

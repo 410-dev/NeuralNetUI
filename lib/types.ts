@@ -494,6 +494,11 @@ export interface StoredAttachment {
   fromStorage?: boolean;
 }
 
+/** A stored file with the drive folder it lies in (null: the root). `location` names the folders above it in search results. */
+export type DriveFile = StorageFile & { folderId: string | null; location?: string[] };
+export type DriveFolderItem = { id: string; parentId: string | null; name: string; createdAt: string; updatedAt: string; items: number; location?: string[] };
+export type DriveListing = { path: Array<{ id: string; name: string }>; folders: DriveFolderItem[]; files: DriveFile[]; total: number; quotaBytes: number; usedBytes: number };
+
 export interface StorageFile extends StoredAttachment {
   createdAt: string;
   referenceCount: number;

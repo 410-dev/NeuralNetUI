@@ -21,6 +21,7 @@ import { aliasBaseModel, aliasWithBaseModel } from "./alias-base-model";
 import { readConversation, writeConversation, renameConversation } from "./conversations";
 import { DEFAULT_REPETITION_SETTINGS, detectTextRepetition, detectToolCallRepetition, normalizeRepetitionSettings, toolArgumentText, type RepetitionFinding, type RepetitionSettings } from "./repetition.ts";
 import { readUpload, readUploadModelContent, saveGeneratedImage } from "./uploads";
+import { chatFolder, getFolder, setChatFolder, type FolderTarget } from "./drive-tree";
 import { chatEndpoint, chatHeaders, connectionForModel, connectionRoot, envApiKey, hasModelResidency, hasNativeModelControl } from "./connection-drivers";
 import { chatFetcher, providerRequestBody, templateEffortFallback } from "./provider-requests.ts";
 import type { ConnectionConfig, ConnectionDriver } from "./types";
@@ -37,7 +38,7 @@ import { progressFetch, SERVER_RESPONSE_TIMEOUT_MS, withSlowProgress } from "./c
 import { resolveTools, toolSources } from "./tools";
 import { managedToolsInstalled } from "./managed-tools";
 import { BUILTIN_TOOL_PROVIDERS, isSkillProvider, streamingPhaseFor } from "./tools/catalog";
-import { requestToolState, type ToolState } from "./tools/state";
+import { requestToolState, setStorageFolder, type ToolState } from "./tools/state";
 import type { ToolExecution, ToolRequestContext } from "./tools/types";
 import type { ChatWaitPhase, Conversation, MessageStep, ModelConfig, StoredMessage, ToolEvent, ToolSettings, UserRole } from "./types";
 import type { ModelContentPart } from "./document-processing";
@@ -223,6 +224,22 @@ function agentToolState(state: ToolState, autonomous: boolean, mode: "main" | "s
   // only in its main chat, since nobody sees a subagent's transcript.
   const skills = Object.fromEntries(BUILTIN_TOOL_PROVIDERS.filter(isSkillProvider).map(({ id }) => [id, { ...state.providers[id], enabled: mode === "main" && id === AGENT_UI_SKILL && state.providers[id]?.enabled !== false }]));
   return { version: 2, providers: { ...state.providers, ...off, ...skills } };
+}
+
+/**
+ * The storage folder of an ordinary chat is kept on the server: whatever a browser (or a scheduled message) sends, a chat
+ * that was given a folder stays in it until the person clears it. The agent's sessions carry theirs in their own settings.
+ */
+function withChatFolder(state: ToolState, job: Pick<ChatJob, "agent" | "input">): ToolState {
+  if (job.agent) return state;
+  const folder = chatFolder(job.input.conversationId);
+  return folder ? setStorageFolder(state, folder) : state;
+}
+
+/** A generated picture is the reply itself, so it is always kept: in the chat's folder when it may write there, else in the root. */
+function generatedImageFolder(job: ChatJob): FolderTarget | undefined {
+  const scope = withChatFolder(job.agent?.toolState ?? requestToolState(job.input.tools), job).providers.storage?.folder;
+  return scope?.access === "write" && getFolder(job.userId, scope.id) ? { folderId: scope.id } : undefined;
 }
 
 /** Keeps the session id LMFuseFramework named for this chat, for the next turn and the next request. */
@@ -743,7 +760,7 @@ async function run(job: ChatJob) {
       }), () => setWaitPhase(job, "waiting-server"), SERVER_RESPONSE_TIMEOUT_MS);
       job.controller.signal.throwIfAborted();
       const stored = await saveGeneratedImage(generated.image, job.userId,
-        `generated-image-${new Date().toISOString().replace(/[:.]/g, "-")}.${generated.extension}`, undefined, generated.mimeType);
+        `generated-image-${new Date().toISOString().replace(/[:.]/g, "-")}.${generated.extension}`, undefined, generated.mimeType, generatedImageFolder(job));
       const elapsedSeconds = Math.max(.001, (performance.now() - requestStartedAt) / 1000);
       job.message = {
         ...job.message, attachments: [stored.metadata],
@@ -793,7 +810,7 @@ async function run(job: ChatJob) {
     // Every provider the request switched on and the server allows, fixed for the whole reply. A scheduled run has no
     // browser to answer questions, report a location or run code in.
     const levels = accountLevels(job.userId);
-    const requestedState = job.agent ? agentToolState(withAccountSwitches(job.agent.toolState ?? requestToolState(job.input.tools), levels), job.agent.autonomous, job.agent.mode) : job.scheduled ? scheduledToolState(withAccountSwitches(requestToolState(job.input.tools), levels)) : withAccountSwitches(requestToolState(job.input.tools), levels);
+    const requestedState = withChatFolder(job.agent ? agentToolState(withAccountSwitches(job.agent.toolState ?? requestToolState(job.input.tools), levels), job.agent.autonomous, job.agent.mode) : job.scheduled ? scheduledToolState(withAccountSwitches(requestToolState(job.input.tools), levels)) : withAccountSwitches(requestToolState(job.input.tools), levels), job);
     toolRequest.toolState = requestedState;
     const resolvedTools = await resolveTools(toolRequest, requestedState, job.agent ? [...toolSources(), ...job.agent.sources] : toolSources());
     for (const dropped of resolvedTools.rejected) console.warn(`Tool ${dropped.name} from ${dropped.provider} was not offered: ${dropped.reason}.`);
@@ -1132,6 +1149,13 @@ export async function startChatJob(input: StartChatJobInput, userId: string, use
   const config=await readConfig();const {base}=runtimeModel(config,input,userId);
   // Agent sessions run beside the person's own chats, so they do not take the one-reply-at-a-time slot; limits still apply.
   if (options.agent || options.scheduled) assertPlanAccess(userId, base.id, base.sourceModel); else acquirePlanAdmission(userId,base.id,base.sourceModel);
+  // The folder chosen before a chat's first message arrives with that message; from then on the stored one counts. A
+  // scheduled task hands its folder to the chat it opens, but does not give one to a chat that is already going.
+  const opening = !conversation.branches.some(branch => branch.messages.some(message => message.role === "assistant"));
+  if (!options.agent && (opening || !options.scheduled) && !chatFolder(input.conversationId)) {
+    const folder = requestToolState(input.tools).providers.storage?.folder;
+    if (folder) setChatFolder(userId, input.conversationId, folder);
+  }
   const job: ChatJob = {
     agent: options.agent, scheduled: options.scheduled, userId, userRole, input, conversation: input.systemPromptOverrides ? { ...conversation, systemPromptOverrides: readSystemPromptOverrides(input.systemPromptOverrides) } : conversation, status: "running", waitPhase: "preparing-response", controller: new AbortController(), subscribers: new Set(), waiting: new Map(),
     repetitionRules: agentRepetitionRules(normalizeRepetitionSettings(config.harnessSettings?.repetitionDetection), Boolean(options.agent)), repetitionCheck: { size: 0, at: 0 },
@@ -1192,7 +1216,9 @@ export async function estimateRequestOverhead(userId: string, userRole: UserRole
   const config = await readConfig();
   const { model } = runtimeModel(config, { modelId: input.modelId, aliasBaseModelId: input.aliasBaseModelId }, userId);
   const levels = accountLevels(userId);
-  const state = input.agent ? agentToolState(withAccountSwitches(input.agent.toolState ?? requestToolState(input.tools), levels), false) : withAccountSwitches(requestToolState(input.tools), levels);
+  const plain = input.agent ? agentToolState(withAccountSwitches(input.agent.toolState ?? requestToolState(input.tools), levels), false) : withAccountSwitches(requestToolState(input.tools), levels);
+  const folder = !input.agent && input.conversationId ? chatFolder(input.conversationId) : undefined;
+  const state = folder ? setStorageFolder(plain, folder) : plain;
   const conversation = input.conversationId ? await readConversation(input.conversationId, userId).catch(() => undefined) : undefined;
   const history = (conversation?.branches || []).flatMap(branch => branch.messages).flatMap(message => message.toolEvents || []);
   // The chat's tool calls are in the key: definitions read on demand join the list.

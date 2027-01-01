@@ -151,7 +151,7 @@ function connectionProvider(connection: McpConnection, order: number): ToolProvi
         ctx.updateEvent({ arguments: args });
         return answer && ["accept", "decline", "cancel"].includes(answer.action) ? answer : { action: "cancel" };
       };
-      const output = executeMcpTool(ctx.userId, binding, args, ctx.signal, show, elicit);
+      const output = executeMcpTool(ctx.userId, binding, args, ctx.signal, show, elicit, { folder: ctx.storageFolder, conversationId: ctx.conversationId });
       return connection.kind === "vm" ? output.then(value => maskSecureInput(ctx.conversationId, value)) : output;
     },
   };

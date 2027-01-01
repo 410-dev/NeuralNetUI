@@ -36,7 +36,7 @@ function StorageCreateDialog({ko,onClose,onCreated}:{ko:boolean;onClose:()=>void
   </form></div>,document.body);
 }
 
-function FileReferencesDialog({ko,file,onClose,onOpenConversation,onConversationsChanged,onFileDeleted}:{ko:boolean;file:StorageFile;onClose:()=>void;onOpenConversation?:(id:string)=>void;onConversationsChanged:()=>void;onFileDeleted:()=>void}){
+export function FileReferencesDialog({ko,file,onClose,onOpenConversation,onConversationsChanged,onFileDeleted}:{ko:boolean;file:StorageFile;onClose:()=>void;onOpenConversation?:(id:string)=>void;onConversationsChanged:()=>void;onFileDeleted:()=>void}){
   const ref=useModalFocus(onClose);const[items,setItems]=useState<ConversationSummary[]>([]);const[selected,setSelected]=useState<Record<string,boolean>>({});const[loading,setLoading]=useState(true);const[busy,setBusy]=useState(false);const[notice,setNotice]=useState("");
   const{dialog:messageDialog,confirm:askConfirm}=useMessageDialog(ko);
   async function load(){setLoading(true);try{const body=await jsonResponse(await fetch(`/api/storage/${encodeURIComponent(file.id)}/references`,{cache:"no-store"}));setItems(body.conversations||[]);setSelected(current=>Object.fromEntries(Object.entries(current).filter(([id])=>(body.conversations||[]).some((item:ConversationSummary)=>item.id===id))));}catch(error){setNotice(error instanceof Error?error.message:"Unable to load conversations.");}finally{setLoading(false);}}

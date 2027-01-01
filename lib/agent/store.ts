@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { db } from "../database.ts";
-import type { ToolState } from "../tools/state.ts";
+import { normalizeToolState, type StorageFolder, type ToolState } from "../tools/state.ts";
 import { normalizeLevels, type ToolLevels } from "../tools/levels.ts";
 import type { AgentToolRules } from "./policy.ts";
 import { nextOccurrence, normalizeRule, shortestGapMinutes, upcomingOccurrences, validTimeZone, type ScheduleRule } from "../schedules/rules.ts";
@@ -53,7 +53,9 @@ export type ScheduleEndReason = "done" | "max_runs" | "ends_at" | "condition" | 
  */
 export type AgentSchedule = { id: string; kind: "once" | "recurring"; title: string; instructions: string; nextRunAt?: string; intervalMinutes?: number; enabled: boolean; lastRunAt?: string; modelId?: string; reasoningPresetId?: string; tools?: string[];
   /** What single tools may do in this task's runs, where that differs from the agent's settings. Set by the person only. */
-  toolLevels?: ToolLevels; createdAt: string; updatedAt: string;
+  toolLevels?: ToolLevels;
+  /** The only folder of the private storage this agent task may use; without one, what the agent may use. */
+  storageFolder?: StorageFolder; createdAt: string; updatedAt: string;
   target?: ScheduleTarget; conversationId?: string; sourceConversationId?: string; mode?: "prompt" | "wake"; rule?: ScheduleRule; timeZone?: string;
   /** Run only when this holds (checked by the model at each run); otherwise the run leaves no trace. */
   runCondition?: string;
@@ -193,7 +195,7 @@ export function removeAgentItem(userId: string, id: string) {
 }
 
 // ---------------------------------------------------------------- schedules (notify-wakeup and scheduled tasks)
-type ScheduleRow = { id: string; kind: "once" | "recurring"; title: string; instructions: string; next_run_at: string | null; interval_minutes: number | null; enabled: number; last_run_at: string | null; model_id?: string | null; reasoning_preset_id?: string | null; tools?: string | null; tool_levels?: string | null; created_at: string; updated_at: string;
+type ScheduleRow = { id: string; kind: "once" | "recurring"; title: string; instructions: string; next_run_at: string | null; interval_minutes: number | null; enabled: number; last_run_at: string | null; model_id?: string | null; reasoning_preset_id?: string | null; tools?: string | null; tool_levels?: string | null; storage_folder?: string | null; created_at: string; updated_at: string;
   target?: string | null; conversation_id?: string | null; source_conversation_id?: string | null; mode?: string | null; rule?: string | null; time_zone?: string | null; run_condition?: string | null; stop_condition?: string | null; ends_at?: string | null; max_runs?: number | null; run_count?: number | null;
   notify?: number | null; tool_state?: string | null; memo?: string | null; last_status?: string | null; last_error?: string | null; end_reason?: string | null; defer_count?: number | null };
 const toolList = (value: string | null | undefined): string[] | undefined => { if (!value) return undefined; try { const list = JSON.parse(value); return Array.isArray(list) ? list.filter((item): item is string => typeof item === "string") : undefined; } catch { return undefined; } };
@@ -202,11 +204,26 @@ const ruleOf = (row: Pick<ScheduleRow, "rule" | "interval_minutes" | "kind">): S
   return row.kind === "recurring" && row.interval_minutes ? { type: "interval", minutes: row.interval_minutes } : undefined;
 };
 const schedule = (row: ScheduleRow): AgentSchedule => ({ id: row.id, kind: row.kind, title: row.title, instructions: row.instructions, nextRunAt: optional(row.next_run_at), intervalMinutes: optional(row.interval_minutes), enabled: row.enabled === 1, lastRunAt: optional(row.last_run_at),
-  modelId: optional(row.model_id), reasoningPresetId: optional(row.reasoning_preset_id), tools: toolList(row.tools), ...(row.tool_levels ? { toolLevels: parsedLevels(row.tool_levels) } : {}), createdAt: row.created_at, updatedAt: row.updated_at,
+  modelId: optional(row.model_id), reasoningPresetId: optional(row.reasoning_preset_id), tools: toolList(row.tools), ...(row.tool_levels ? { toolLevels: parsedLevels(row.tool_levels) } : {}), ...(row.storage_folder ? { storageFolder: parsedFolder(row.storage_folder) } : {}), createdAt: row.created_at, updatedAt: row.updated_at,
   target: row.target === "chat" ? "chat" : "agent", conversationId: optional(row.conversation_id), sourceConversationId: optional(row.source_conversation_id), mode: row.mode === "wake" ? "wake" : "prompt",
   rule: ruleOf(row), timeZone: optional(row.time_zone), runCondition: optional(row.run_condition), stopCondition: optional(row.stop_condition), endsAt: optional(row.ends_at), maxRuns: optional(row.max_runs), runCount: row.run_count ?? 0,
   notify: row.notify !== 0, toolState: parsedToolState(row.tool_state), memo: optional(row.memo), lastStatus: optional(row.last_status) as AgentSchedule["lastStatus"], lastError: optional(row.last_error), endReason: optional(row.end_reason) as AgentSchedule["endReason"], deferCount: row.defer_count ?? 0 });
 const parsedLevels = (value: string) => { try { return normalizeLevels(JSON.parse(value)); } catch { return {}; } };
+/** An unreadable value stays a limit (a folder that does not exist, so no access), never the whole storage. */
+const cleanFolder = (value: unknown) => normalizeToolState({ version: 2, providers: { storage: { enabled: true, folder: value } } }).providers.storage!.folder;
+const parsedFolder = (value: string) => { let parsed: unknown = {}; try { parsed = JSON.parse(value); } catch { /* an unreadable limit */ } return cleanFolder(parsed); };
+function saveFolder(userId: string, id: string, folder: StorageFolder | null | undefined) {
+  if (folder !== undefined) db.prepare("UPDATE agent_schedules SET storage_folder = ? WHERE id = ? AND user_id = ?").run(folder === null ? null : JSON.stringify(cleanFolder(folder)), id, userId);
+}
+/**
+ * A session limited to a folder must not reach further through a task: what it schedules keeps the limit (the callers
+ * pass it on), and it may only change tasks that have the same limit or write into its own chat.
+ */
+export function checkTaskFolder(limit: StorageFolder | undefined, task: AgentSchedule, conversationId: string) {
+  if (!limit || (task.target === "chat" && task.conversationId === conversationId)) return;
+  const own = task.target === "chat" ? task.toolState?.providers.storage?.folder : task.storageFolder;
+  if (own?.id !== limit.id || (limit.access === "read" && own.access !== "read")) throw fail("This chat may use only one storage folder, and that task is not limited to it. The person can change the task in Scheduled tasks.", 403);
+}
 /** Saved apart from the other fields, so no model-facing path can set it by accident. */
 function saveLevels(userId: string, id: string, levels: ToolLevels | null | undefined) {
   if (levels === undefined) return;
@@ -235,7 +252,7 @@ export function getAgentSchedule(userId: string, id: string) {
  * kind switches between one-time and recurring; null clears an override (model, reasoning, tools) back to the defaults.
  * A recurring schedule repeats by `rule`; the older `everyMinutes` is an interval rule.
  */
-export type AgentScheduleInput = { title?: string; instructions?: string; at?: string | null; inMinutes?: number; everyMinutes?: number; enabled?: boolean; kind?: "once" | "recurring"; modelId?: string | null; reasoningPresetId?: string | null; tools?: string[] | null; toolLevels?: ToolLevels | null;
+export type AgentScheduleInput = { title?: string; instructions?: string; at?: string | null; inMinutes?: number; everyMinutes?: number; enabled?: boolean; kind?: "once" | "recurring"; modelId?: string | null; reasoningPresetId?: string | null; tools?: string[] | null; toolLevels?: ToolLevels | null; storageFolder?: StorageFolder | null;
   target?: ScheduleTarget; conversationId?: string | null; sourceConversationId?: string | null; mode?: "prompt" | "wake"; rule?: unknown; timeZone?: string | null; runCondition?: string | null; stopCondition?: string | null; endsAt?: string | null; maxRuns?: number | null;
   notify?: boolean; toolState?: ToolState | null; memo?: string | null };
 const overrideText = (value: string | null | undefined, current: string | undefined, max = 500) => value === undefined ? current ?? null : value === null ? null : value.trim().slice(0, max) || null;
@@ -278,7 +295,7 @@ export function addAgentSchedule(userId: string, input: AgentScheduleInput, minI
       target, target === "chat" ? input.conversationId || null : null, input.sourceConversationId || null, input.mode === "wake" ? "wake" : "prompt", rule ? JSON.stringify(rule) : null, timeZone,
       overrideText(input.runCondition, undefined, 4000), overrideText(input.stopCondition, undefined, 4000), endsAt !== undefined ? new Date(endsAt).toISOString() : null, maxRunsOf(input.maxRuns), input.notify === false ? 0 : 1,
       input.toolState ? JSON.stringify(input.toolState) : null, overrideText(input.memo, undefined, 4000));
-  saveLevels(userId, id, input.toolLevels);
+  saveLevels(userId, id, input.toolLevels); saveFolder(userId, id, input.storageFolder);
   return getAgentSchedule(userId, id)!;
 }
 
@@ -314,7 +331,7 @@ export function updateAgentSchedule(userId: string, id: string, input: AgentSche
       rule ? JSON.stringify(rule) : null, timeZone, overrideText(input.runCondition, current.runCondition, 4000), overrideText(input.stopCondition, current.stopCondition, 4000), endsAt ?? null, maxRuns, runCount,
       Number(input.notify === undefined ? current.notify !== false : input.notify), input.toolState === undefined ? (current.toolState ? JSON.stringify(current.toolState) : null) : input.toolState ? JSON.stringify(input.toolState) : null,
       overrideText(input.memo, current.memo, 4000), Number(reviving), Number(reviving), id, userId);
-  saveLevels(userId, id, input.toolLevels);
+  saveLevels(userId, id, input.toolLevels); saveFolder(userId, id, input.storageFolder);
   return getAgentSchedule(userId, id)!;
 }
 
