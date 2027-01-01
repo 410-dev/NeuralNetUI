@@ -7,7 +7,7 @@ import { TextDialog } from "./text-dialog";
 import { useMessageDialog } from "./message-dialog";
 import { HistorySearch } from "./history-search";
 import { StorageManager } from "./storage-manager";
-import { DriveExplorer } from "./drive";
+import { DriveView } from "./drive";
 import { ChatFolderChip, FolderScopeDialog, FolderScopeRow } from "./folder-scope";
 import { ChatManager } from "./chat-manager";
 import { AdminConversationsDialog, AdminFilesDialog } from "./admin-user-audit";
@@ -149,6 +149,11 @@ const emptyConfig: PublicConfig = {
 };
 const uid = createClientId;
 const now = () => new Date().toISOString();
+/** The drive folder in the page's address: null for the top of the drive, undefined when the address is not the drive's. */
+function driveFolder(): string | null | undefined {
+  const value = window.location.pathname === "/" ? new URLSearchParams(window.location.search).get("drive") : null;
+  return value === null ? undefined : /^[A-Za-z0-9_-]{8,100}$/.test(value) ? value : null;
+}
 const titleFrom = (text: string) => text.trim().split(/\s+/).slice(0, 7).join(" ").slice(0, 58) || "New chat";
 /** The composer's tool menu: every provider offered to this account and this chat's switches for them. */
 type ToolMenu = { state: ToolState; providers: ToolProviderManifest[]; setEnabled: (manifest: ToolProviderManifest, value: boolean) => void; setOption: (manifest: ToolProviderManifest, key: string, value: boolean | number) => void; setFunctions: (manifest: ToolProviderManifest, names: string[]) => void; pickFolder: () => void; setFolder: (folder: StorageFolder | undefined) => void };
@@ -668,7 +673,20 @@ export default function Home() {
     setFunctions: (manifest, names) => setToolState(current => setProviderFunctions(current, manifest.id, names, manifest.defaultEnabled)),
     pickFolder: () => setFolderPickerOpen(true), setFolder: folder => void changeChatFolder(folder),
   };
-  const [driveOpen, setDriveOpen] = useState(false), [folderPickerOpen, setFolderPickerOpen] = useState(false);
+  const [folderPickerOpen, setFolderPickerOpen] = useState(false);
+  /**
+   * The drive covers the chat or the agent, which stay as they are underneath (a running reply, an unsent draft). Its
+   * address is /?drive=1, or /?drive=<folder>; `under` is the address of what it covers.
+   */
+  const [drive, setDrive] = useState<{ folder: string | null } | null>(null);
+  const driveRef = useRef(drive), underRef = useRef({ entry: "/", now: "/" });
+  driveRef.current = drive;
+  useEffect(() => { if (!driveRef.current && driveFolder() === undefined) { const address = window.location.pathname + window.location.search; underRef.current = { entry: address, now: address }; } });
+  function showDrive(folder: string | null, history: "push" | "replace" | "none" = "push") {
+    driveRef.current = { folder }; setDrive({ folder }); setMobileOpen(false);
+    if (history !== "none") window.history[history === "push" ? "pushState" : "replaceState"]({}, "", `/?drive=${folder ? encodeURIComponent(folder) : 1}`);
+  }
+  function leaveDrive() { driveRef.current = null; setDrive(null); }
   const storageFolder = toolState.providers.storage?.folder;
   /** The storage folder belongs to the open chat. The server keeps it; before the first message it goes along with that. */
   async function changeChatFolder(folder: StorageFolder | undefined, chatId = conversation?.id) {
@@ -751,13 +769,17 @@ export default function Home() {
         const routeId = decodeURIComponent(window.location.pathname).match(/^\/chat\/([a-zA-Z0-9_-]+)\/?$/)?.[1];
         if (routeId) await loadConversation(routeId, false, true);
         else if (new URLSearchParams(window.location.search).get("agent") === "1") openAgent(true);
-        else newChat(true);
+        else { const folder = driveFolder(); newChat(true); if (folder !== undefined) showDrive(folder, "replace"); }
       }).catch(() => setError("설정 또는 대화 기록을 불러오지 못했습니다."));
   }, [auth?.authenticated]);
 
   useEffect(() => {
     if (!auth?.authenticated) return;
     const navigateHistory = () => {
+      const folder = driveFolder(), under = underRef.current;
+      if (folder !== undefined) { showDrive(folder, "none"); return; }
+      // Back to what the drive covers: it is still there, so nothing is loaded again.
+      if (driveRef.current && under.entry === window.location.pathname + window.location.search) { leaveDrive(); if (under.now !== under.entry) window.history.replaceState({}, "", under.now); return; }
       const routeId = decodeURIComponent(window.location.pathname).match(/^\/chat\/([a-zA-Z0-9_-]+)\/?$/)?.[1];
       if (routeId) void loadConversation(routeId, false, true);
       else if (new URLSearchParams(window.location.search).get("agent") === "1") openAgent(true);
@@ -1375,10 +1397,13 @@ export default function Home() {
 
   function navigateToChat(id: string, replace = false) {
     const method = replace ? "replaceState" : "pushState";
+    // A new chat is saved while the drive covers it: the address on screen stays the drive's.
+    if (replace && driveRef.current) { underRef.current.now = `/chat/${encodeURIComponent(id)}`; return; }
     window.history[method]({}, "", `/chat/${encodeURIComponent(id)}`);
   }
 
   function newChat(replaceUrl = false, temporary = false) {
+    leaveDrive();
     agentOpenRef.current = false; setAgentOpen(false); setAgentDialog(null);
     setMainVisit(value => value + 1);
     abandonRef.current = true; abortRef.current?.abort();
@@ -1462,6 +1487,7 @@ export default function Home() {
     const abandoned = temporaryIdRef.current;
     // Opening a chat from the new-chat screen glides the composer down like a first send; URL loads dock at once.
     if (navigate && !messages.length) captureComposer();
+    leaveDrive();
     setAgentOpen(false);
     try {
       abandonRef.current = true; abortRef.current?.abort(); clearQueuedPrompts();
@@ -2137,9 +2163,9 @@ export default function Home() {
           </div>
           <SidebarNav ko={locale === "ko"} pinned={appearance.sidebarPinned} newChat={{ label: c.newChat, onOpen: () => newChat() }} entries={{
             search: { onOpen: () => setSearching(true) },
-            agent: { active: agentOpen, attention: agentAttention > 0, onOpen: () => { openAgent(); setMobileOpen(false); } },
+            agent: { active: agentOpen && !drive, attention: agentAttention > 0, onOpen: () => { openAgent(); setMobileOpen(false); } },
             schedules: { active: Boolean(schedulesOpen), badge: schedulePulse.activeTotal, onOpen: () => { setSchedulesOpen({}); setMobileOpen(false); } },
-            drive: { active: driveOpen, onOpen: () => { setDriveOpen(true); setMobileOpen(false); } },
+            drive: { active: Boolean(drive), onOpen: () => { if (drive?.folder === null) setMobileOpen(false); else showDrive(null); } },
             computer: computer ? { active: computerOpen, online: computer.online, onOpen: () => { setComputerOpen(true); setMobileOpen(false); } } : undefined,
             storage: { active: storageOpen, onOpen: () => { setStorageOpen(true); setMobileOpen(false); } },
           }} />
@@ -2154,7 +2180,7 @@ export default function Home() {
       </aside>
       {mobileOpen && <button className="mobile-scrim" aria-label={c.closeMenu} onClick={() => setMobileOpen(false)} />}
 
-      <section className={`chat-surface ${agentOpen && agentState?.access.enabled ? `agent-mode ${agentDocked ? "agent-docked" : ""}` : ""}`} data-view-motion={agentOpen ? agentViewMotion || undefined : undefined}>
+      <section className={`chat-surface ${agentOpen && agentState?.access.enabled ? `agent-mode ${agentDocked ? "agent-docked" : ""}` : ""} ${drive ? "drive-open" : ""}`} data-view-motion={agentOpen ? agentViewMotion || undefined : undefined}>
         <div className="ambient-glow" />
         <div className="model-switcher">
           <button className="model-trigger" onClick={() => { if (!modelMenuOpen) setModelControlNotice(null); setModelMenuOpen((value) => !value); }}><span>{serversOffline ? c.serverOffline : selectedModel?.name || c.selectModel}</span><ChevronDown size={16} className={modelMenuOpen ? "rotate" : ""} /></button>
@@ -2197,6 +2223,10 @@ export default function Home() {
             <Composer hideTools={agentOpen} c={c} organizationNotice={config.organizationMode === true && !temporaryActive} appearance={appearance} draft={draft} setDraft={setDraft} sendMessage={sendMessage} keyDown={handleComposerKeyDown} isGenerating={isGenerating} repetition={visibleRepetition} onRepetitionStop={() => void stopRepeatingResponse(false)} onRepetitionRetry={() => void stopRepeatingResponse(true)} onRepetitionIgnore={ignoreRepetition} queuedPrompts={queuedPrompts} onRemoveQueuedPrompt={removeQueuedPrompt} selectedModel={selectedModel} models={config.models} selectedPreset={selectedPreset} contextBreakdown={contextBreakdown} lmfCache={lmfCache && lmfCache.modelId === selectedModel?.id && lmfCache.conversationId === conversation?.id ? lmfCache : undefined} onContextOpen={() => { if (!isGenerating) void refreshRouting(selectedModel?.id, selectedAliasBase?.id, conversation?.id, "next"); }} harnessSettings={config.harnessSettings} presetOpen={presetMenuOpen} setPresetOpen={setPresetMenuOpen} setPreset={setSelectedPresetId} defaultReasoningPresetId={config.preferences.defaultReasoningPresetId} setDefaultReasoning={() => void setDefaultSelection("reasoning")} rememberReasoning={rememberReasoning} onEditSystemPrompt={canEditSystemPrompt ? () => { setPresetMenuOpen(false); setSystemPromptOpen(true); } : undefined} roleTurns={roleTurnsAvailable && selectedModel ? readRoleTurns(sessionPrompts, selectedModel.id).enabled : undefined} onToggleRoleTurns={() => void toggleRoleTurns()} error={error} clearError={() => setError("")} notice={notice} clearNotice={() => setNotice("")} attachments={draftAttachments} maxAttachments={config.toolSettings.maxAttachmentsPerMessage} uploadingImages={uploadingImages} onFiles={uploadImages} onOpenStorage={()=>setStoragePickerOpen(true)} onRemoveAttachment={removeDraftAttachment} pendingChoice={pendingChoice} pendingApproval={pendingApproval} onChoiceSubmit={submitToolInput} sendHeld={sendHeld} switchNotice={presetMenuOpen ? "" : switchNotice} />
           </>}
         </div></>}
+        {drive && <DriveView ko={locale === "ko"} folderId={drive.folder} onFolder={(folder, replace) => showDrive(folder, replace ? "replace" : "push")} refreshKey={`${storageOpen}:${isGenerating}`} onOpenConversation={id => void loadConversation(id)} onConversationsChanged={() => void managedChatsChanged()} onUseInChat={folder => {
+          if (agentOpen) newChat(); else { leaveDrive(); window.history.pushState({}, "", underRef.current.now); }
+          void changeChatFolder({ id: folder.id, access: "write" }, agentOpen ? "" : conversation?.id);
+        }} />}
       </section>
 
 
@@ -2208,7 +2238,6 @@ export default function Home() {
       {schedulesOpen && <ScheduledTasksManager ko={locale === "ko"} onClose={() => setSchedulesOpen(null)} chats={histories} models={configuredVisibleModels} currentConversationId={conversation && !conversation.temporary && !agentOpen ? conversation.id : undefined} currentModelId={selectedModel?.id} focusId={schedulesOpen.focusId} focusConversationId={schedulesOpen.focusConversationId} onOpenConversation={id => void loadConversation(id)} onCountChange={active => setSchedulePulse(current => ({ ...current, activeTotal: active }))} />}
       {computerOpen && <ComputerDashboard ko={locale === "ko"} onClose={() => setComputerOpen(false)} onSettings={() => { setComputerOpen(false); setSettingsTab("computer"); setSettingsOpen(true); }} />}
       {storageOpen && <StorageManager ko={locale === "ko"} onClose={() => setStorageOpen(false)} onOpenConversation={id=>void loadConversation(id)} onConversationsChanged={()=>void managedChatsChanged()} />}
-      {driveOpen && <DriveExplorer ko={locale === "ko"} onClose={() => setDriveOpen(false)} onOpenConversation={id=>void loadConversation(id)} onConversationsChanged={()=>void managedChatsChanged()} onUseInChat={folder => { setDriveOpen(false); if (agentOpen) newChat(); void changeChatFolder({ id: folder.id, access: "write" }, agentOpen ? "" : conversation?.id); }} />}
       {folderPickerOpen && <FolderScopeDialog ko={locale === "ko"} value={storageFolder} onChange={folder => void changeChatFolder(folder)} onClose={() => setFolderPickerOpen(false)} />}
       {storagePickerOpen && <StorageManager ko={locale === "ko"} selectMode maxSelectable={Math.max(0,config.toolSettings.maxAttachmentsPerMessage-draftAttachments.length)} onSelect={attachStoredFiles} onClose={() => setStoragePickerOpen(false)} />}
       {chatManagerOpen&&<ChatManager
