@@ -3,6 +3,7 @@ import { DEFAULT_APPEARANCE, DEFAULT_LOGIN_APPEARANCE, normalizeAppearance, norm
 import { readHiddenModelIds } from "./hidden-models";
 import { DEFAULT_HARNESS_SETTINGS } from "./harness";
 import { promises as fs } from "node:fs";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { z } from "zod";
 import type { AppConfig, CompactedEditMode, ConnectionConfig, MessageEditMode, ConnectionDriver, ModelConfig, PublicConfig, ReasoningPreset, ToolSettings } from "./types";
@@ -18,6 +19,7 @@ import { normalizeToolState, persistableToolState } from "./tools/state.ts";
 import { dataDir, db } from "./database";
 import { inferApiContextWindowTokens } from "./model-context";
 import { mergeModelPresets } from "./model-edits";
+import { salvageConfig } from "./config-recovery";
 import { canPersonalizeSystemPrompt, MAX_SYSTEM_PROMPT_OVERRIDE_LENGTH, readModelSystemPrompts } from "./system-prompt";
 import { inferReasoning, normalizeReasoning, offeredPresets, presetVisibleTo } from "./reasoning-capabilities";
 import { connectionRoot, envApiKey, resolveConnectionModels, scopedModelId } from "./connection-drivers";
@@ -52,7 +54,8 @@ const appearanceSchema = z.object({
   lmfShowAllWindows: z.boolean().default(false),
   wrapToolLines: z.boolean().default(false),
   // Ids this version does not know are dropped rather than refused, so a newer client's choice cannot block saving.
-  sidebarPinned: z.unknown().transform(normalizeSidebarPinned),
+  // Optional: settings stored before this field existed do not have it.
+  sidebarPinned: z.unknown().optional().transform(normalizeSidebarPinned),
   greetings: z.object({
     ko: z.partialRecord(z.enum(["earlyDawn", "morning", "midday", "afternoon", "evening", "night", "lateNight"]), z.array(z.string().max(200)).max(5)).optional(),
     en: z.partialRecord(z.enum(["earlyDawn", "morning", "midday", "afternoon", "evening", "night", "lateNight"]), z.array(z.string().max(200)).max(5)).optional(),
@@ -126,8 +129,33 @@ async function readLegacyConfig(filePath: string) { try { return migrateConfig(J
 
 export async function readConfig(): Promise<AppConfig> {
   const stored = db.prepare("SELECT value FROM app_config WHERE id = 1").get() as { value: string } | undefined;
-  if (stored) try { const raw = JSON.parse(stored.value); const claimed = claimLegacyCustomizations(migrateConfig(raw)); if (claimed.changed || !raw.connections) await writeConfig(claimed.config); return claimed.config; } catch (error) { console.error("Invalid SQLite config, recovering from configured defaults", error); }
-  return writeConfig(claimLegacyCustomizations((await readLegacyConfig(configPath)) || structuredClone(defaults)).config);
+  if (!stored) return writeConfig(claimLegacyCustomizations((await readLegacyConfig(configPath)) || structuredClone(defaults)).config);
+  let raw: unknown;
+  try { raw = JSON.parse(stored.value); } catch { raw = undefined; }
+  try {
+    const claimed = claimLegacyCustomizations(migrateConfig(raw));
+    if (claimed.changed || !(raw as { connections?: unknown }).connections) await writeConfig(claimed.config);
+    return claimed.config;
+  } catch (error) { return rescuedConfig(stored.value, raw, error); }
+}
+
+/** The last stored text that was refused, so its copy and its log line are made once and not at every request. */
+let refused: { text: string; config: AppConfig } | undefined;
+/**
+ * Stored settings this version refuses. They are never written over from here: a fault in the checks once replaced a
+ * server's connections and models with the defaults. The readable part is used, the database keeps what it has, and a
+ * copy is set aside because the next save from the settings screen stores the readable part only.
+ */
+async function rescuedConfig(text: string, raw: unknown, error: unknown): Promise<AppConfig> {
+  if (refused?.text === text) return structuredClone(refused.config);
+  const copy = path.join(dataDir, `config-refused-${createHash("sha256").update(text).digest("hex").slice(0, 12)}.json`);
+  await fs.writeFile(copy, text, { mode: 0o600, flag: "wx" }).catch(failure => { if ((failure as NodeJS.ErrnoException).code !== "EEXIST") throw failure; });
+  const rescued = salvageConfig(raw, defaults, value => { const result = configSchema.safeParse(value); return result.success ? { success: true, data: result.data } : { success: false, issues: result.error.issues.map(issue => ({ path: [...issue.path] })) }; });
+  if (!rescued) { console.error(`The stored settings cannot be read and were left as they are (copy: ${copy}).`, error); throw new Error("The stored settings cannot be read. They were not changed; see the server log."); }
+  console.error(`Stored settings had values this version refuses; using defaults for ${rescued.replaced.join(", ")}. The stored settings were not changed (copy: ${copy}).`);
+  const config = claimLegacyCustomizations(normalizeConfig(rescued.config as AppConfig)).config;
+  refused = { text, config };
+  return structuredClone(config);
 }
 
 export async function writeConfig(input: unknown): Promise<AppConfig> {

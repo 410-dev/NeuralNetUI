@@ -95,13 +95,6 @@ button:disabled { cursor: not-allowed; opacity: .55; }
 .history-item { flex: 1 1 auto; min-width: 0; background: transparent; text-align: left; padding: 6px 4px 6px 10px; border-radius: var(--radius-sm); color: inherit; font-size: 13.5px; display: flex; align-items: center; gap: 6px; }
 .history-item > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .history-item > b { display: flex; align-items: center; gap: 2px; color: var(--dim); font-size: 9px; }
-/* The actions float over the end of the title on a frosted plate, so a title uses the whole row until they are wanted. */
-.history-row-actions { position: absolute; top: 50%; right: 4px; display: flex; align-items: center; gap: 1px; padding: 2px 2px 2px 12px; border-radius: var(--radius-sm); background: rgba(22,22,26,.42); -webkit-backdrop-filter: blur(9px) saturate(1.3); backdrop-filter: blur(9px) saturate(1.3); -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 12px); mask-image: linear-gradient(90deg, transparent 0, #000 12px); opacity: 0; pointer-events: none; transform: translate(4px, -50%); transition: opacity .15s, transform .15s; }
-@media (hover: hover) { .history-row:hover .history-row-actions { opacity: 1; pointer-events: auto; transform: translate(0, -50%); } }
-.history-row.revealed .history-row-actions, .history-row-actions:focus-within { opacity: 1; pointer-events: auto; transform: translate(0, -50%); }
-.history-row-actions > button { width: 26px; height: 26px; display: grid; place-items: center; color: var(--dim); background: transparent; border-radius: var(--radius-xs); }
-.history-row-actions > button:hover { color: #ffffff; background: rgba(255,255,255,.08); }
-.history-row-actions > .history-delete:hover { color: var(--danger-text); background: var(--danger-soft); }
 .history-item > .history-pin-mark { flex: 0 0 auto; color: var(--dim); transform: rotate(35deg); }
 /* Highlighted rows (open, hovered) must not touch each other. */
 .history-row + .history-row { margin-top: 4px; }
@@ -663,10 +656,6 @@ a.subtle-action { text-decoration: none; }
 .history-item > span { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .history-item > b { flex: 0 0 auto; display: flex; align-items: center; gap: 3px; color: var(--muted); font-size: 9px; font-weight: 500; }
 .history-heading { display: flex; align-items: center; justify-content: space-between; min-height: 28px; margin: 6px 0 2px; padding-right: 5px; }
-.history-heading > div { display: flex; align-items: center; }
-.history-heading > div > button { width: 28px; height: 28px; display: grid; place-items: center; border-radius: var(--radius-xs); color: var(--dim); background: transparent; }
-.history-heading > div > button:hover { color: var(--text); background: rgba(255,255,255,.05); }
-.history-heading > div > button:last-child:hover { color: var(--danger-text); background: var(--danger-soft); }
 .history-empty { color: var(--dim); font-size: 11px; line-height: 1.5; text-align: center; margin: 28px 10px; }
 .chat-manager-launch { min-height:30px; display:flex; align-items:center; margin:6px 8px 3px 4px; padding:0 9px; border-radius:var(--radius-pill); color:var(--dim); background:transparent; font-size:10.5px; text-align:left; }
 .chat-manager-launch:hover { color:var(--text); background:#ffffff08; }
@@ -1696,11 +1685,9 @@ a.subtle-action { text-decoration: none; }
 /* An icon-only control is a drawn mark, so it answers the pointer with colour and a little
    weight rather than a plate appearing underneath it. These selectors repeat the ones above so
    the shared answer replaces each rule's own hover without touching its geometry. */
-.history-row-actions > button:hover,
 .message-action-button:hover,
 .revision-navigator button:hover:not(:disabled),
 .user-message-toolbar button:hover,
-.history-heading > div > button:hover,
 .settings-panel > header button:hover,
 .export-dialog header > button:hover,
 .choice-composer-card > header > button:hover:not(:disabled),
@@ -1717,8 +1704,6 @@ a.subtle-action { text-decoration: none; }
 }
 
 /* The same answer in the danger key, for the marks that remove something. */
-.history-row-actions > .history-delete:hover,
-.history-heading > div > button:last-child:hover,
 .user-message-toolbar button.delete:hover,
 .connection-card-head .connection-remove:hover:not(:disabled),
 .preset-editor-head > button:hover,
@@ -1730,11 +1715,9 @@ a.subtle-action { text-decoration: none; }
   transform: scale(1.09);
 }
 
-.history-row-actions > button,
 .message-action-button,
 .revision-navigator button,
 .user-message-toolbar button,
-.history-heading > div > button,
 .settings-panel > header button,
 .export-dialog header > button,
 .choice-composer-card > header > button,
@@ -1787,7 +1770,6 @@ select:focus-visible {
 .model-trigger > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* Coarse pointers reach these marks too, so nothing in the family lands under 28px. */
-.history-row-actions > button { width: 28px; height: 28px; }
 .revision-navigator button { width: 28px; height: 28px; }
 .user-message-toolbar button { width: 28px; height: 28px; }
 .preset-editor-head > button { width: 28px; height: 28px; }
@@ -2573,7 +2555,8 @@ select:focus-visible {
 /* The board fills the stage under the switch. */
 .agent-tasks-stage { justify-content: stretch; padding: 58px 16px 16px; }
 .task-board { flex: 1; min-height: 0; display: flex; gap: 12px; width: min(1180px, 100%); margin: 0 auto; }
-.task-board-list { display: flex; flex-direction: column; min-height: 0; }
+/* Long one-line texts must not widen the list: without the zero minimum it grew to the longest one and pushed the detail out. */
+.task-board-list { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .task-board.wide .task-board-list { flex: 0 0 min(380px, 40%); padding: 10px 8px; border-radius: var(--radius-xl); border: 1px solid var(--border); background: rgba(22,22,26,.94); }
 .task-board.narrow { flex-direction: column; }
 .task-board.narrow .task-board-list { flex: 1; }
@@ -2712,7 +2695,7 @@ select:focus-visible {
 .task-board.wide .task-detail.motion-forward { animation: view-rise .3s var(--ease-out) both; }
 .task-detail.motion-next { animation: view-from-right .3s var(--ease-out) both; }
 .task-detail.motion-prev { animation: view-from-left .3s var(--ease-out) both; }
-.task-board-list-shell { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.task-board-list-shell { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
 .task-board-list-shell.motion-back { animation: view-from-left .34s var(--ease-out) both; }
 .task-tab-pane.motion-next { animation: view-from-right .28s var(--ease-out) both; }
 .task-tab-pane.motion-prev { animation: view-from-left .28s var(--ease-out) both; }
@@ -2728,7 +2711,7 @@ select:focus-visible {
 .task-bubble, .task-approval, .task-working { animation: message-enter .3s var(--ease-out) both; }
 
 /* Heights: groups, earlier steps, tool lists, instructions and dismissed cards open and close smoothly. */
-.collapse { display: grid; grid-template-rows: 0fr; opacity: 0; transition: grid-template-rows .32s var(--ease-soft), opacity .22s var(--ease-soft); }
+.collapse { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: 0fr; opacity: 0; transition: grid-template-rows .32s var(--ease-soft), opacity .22s var(--ease-soft); }
 .collapse.open { grid-template-rows: 1fr; opacity: 1; }
 .collapse-inner { min-height: 0; overflow: hidden; }
 .task-steps-earlier ol { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }

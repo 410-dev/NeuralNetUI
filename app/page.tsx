@@ -51,6 +51,7 @@ import { parseCompactCommand, slashSuggestions, type CompactCommand } from "@/li
 import { ContextView } from "./context-view";
 import { clearFunctionSelections, DEFAULT_TOOL_STATE, enabledProviderCount, normalizeToolState, resolveProviderState, setProviderEnabled, setProviderFunctions, setProviderOption, setStorageFolder, type StorageFolder, type ToolState } from "@/lib/tools/state";
 import { SectionTitle } from "./section-title";
+import { FloatingMenu } from "./floating-menu";
 import { SelectMenu, usePopoverPresence } from "./select-menu";
 import { SidebarNav, SidebarPinnedCard } from "./sidebar-nav";
 import { NeuralMark } from "./neural-mark";
@@ -69,7 +70,7 @@ import { ScrollText, Globe, UserPlus,
   Search, Server, Settings2, SlidersHorizontal, Square, Trash2, UserRound, X, Globe2, Link2,
   Braces, Layers, LogOut, Users, ShieldCheck, Clock3, MapPin, ListChecks, MessageCircle, Wrench, LocateFixed, Power, Upload, HardDrive,
   Palette, PanelLeftClose, PanelLeftOpen, Pin, PinOff, Repeat2, Settings, Type, Zap, MessageSquareDashed, Save, Minimize2, Eye, EyeOff, Keyboard, DatabaseBackup, Gauge, Cable, Code2, Unlock,
-  RotateCcw, FolderOpen, Video, LockKeyhole, ShieldAlert, Bot, BellRing, Monitor , LayoutTemplate, Sparkles, MessagesSquare, AlarmClock, CalendarClock } from "lucide-react";
+  RotateCcw, FolderOpen, Video, LockKeyhole, ShieldAlert, Bot, BellRing, Monitor , LayoutTemplate, Sparkles, MessagesSquare, AlarmClock, CalendarClock, EllipsisVertical } from "lucide-react";
 import { Children, cloneElement, Fragment, createContext, CSSProperties, FormEvent, isValidElement, KeyboardEvent, MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent, ReactNode, WheelEvent as ReactWheelEvent, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import ReactMarkdown from "react-markdown";
@@ -163,7 +164,7 @@ const SettingsDetailContext = createContext<(open: boolean, title?: string) => v
 const translations = {
   en: {
     newChat: "New Chat", search: "Search", storageManager: "Storage manager", agent: "Agent", searchChats: "Search chats…", histories: "Chat histories", pinChat: "Pin chat", unpinChat: "Unpin chat", pinnedChat: "Pinned", exportChat: "Export chat", deleteChat: "Delete chat", deleteAllChats: "Delete all chats", confirmDeleteChat: "Delete this chat?", confirmDeleteAllChats: "Delete all chat histories?",
-    historyEmpty: "Your conversations will appear here.", settingsConnections: "Settings & connections", selectModel: "Select a model",
+    historyEmpty: "Your conversations will appear here.", selectModel: "Select a model",
     availableModels: "Available models", checkingModelServers: "Checking model servers", noOnlineModels: "No model server is online.", modelServerOffline: "The server serving this model is offline", modelServerError: "The server serving this model is answering with an error", serverOffline: "Server offline", modelWeightHint: "Uses tokens {weight}x faster", showModelWeights: "Show model weights", showModelWeightsDesc: "Show every account, including administrators, a weight badge on models whose plan weight is not 1. This is a workspace setting.", showModelConnectionNames:"Show model server names", showModelConnectionNamesDesc:"Show connection server names in the model picker for every account. This workspace setting is off by default.", unloadModel: "Unload loaded model", unloadingModel: "Unloading…", modelUnloaded: "The model was unloaded.", modelUnloadUnsupported: "This server does not support unloading models.", modelUnloadFailed: "Unable to unload the model.", welcome: "What would you like to explore?",
     messagePlaceholder: "Message to send", reasoningPreset: "Reasoning preset", native: "Native", template: "Template", default: "default",
     sendPriorReasoning: "Remember its train of thought", roleTurns: "Role turn markers", roleTurnsDesc: "Mark where your messages start and end (experimental)", sendPriorReasoningDesc: "Send the earlier reasoning back with the next request", rememberReasoningModelDesc: "Earlier responses' reasoning is sent back to this model with each request. Only administrators can change this.", aliasInheritsBase: "Follows the base model until set", systemPromptEditableModel: "Allow system prompt editing", systemPromptEditableModelDesc: "Every account may set its own system prompt for this model in Settings > Models and per chat from the reasoning menu. While off, standard accounts do not see the system prompt at all. Custom models always allow it.", editSystemPrompt: "Edit system prompt", editSystemPromptDesc: "View and rewrite the whole prompt for yourself", systemPromptSaveFailed: "Unable to save the system prompt.",
@@ -211,7 +212,7 @@ const translations = {
   },
   ko: {
     newChat: "새 채팅", search: "검색", agent: "에이전트", storageManager: "저장소 관리", searchChats: "채팅 검색…", histories: "채팅 기록", pinChat: "상단 고정", unpinChat: "고정 해제", pinnedChat: "고정됨", exportChat: "채팅 내보내기", deleteChat: "대화 삭제", deleteAllChats: "전체 대화 삭제", confirmDeleteChat: "이 대화를 삭제할까요?", confirmDeleteAllChats: "모든 대화 기록을 삭제할까요?",
-    historyEmpty: "대화를 시작하면 여기에 표시됩니다.", settingsConnections: "설정 및 연결", selectModel: "모델 선택",
+    historyEmpty: "대화를 시작하면 여기에 표시됩니다.", selectModel: "모델 선택",
     availableModels: "사용 가능한 모델", checkingModelServers: "모델 서버 확인 중", noOnlineModels: "온라인 상태인 모델 서버가 없습니다.", modelServerOffline: "모델을 서빙하는 서버가 오프라인입니다", modelServerError: "모델을 서빙하는 서버에서 오류가 발생했습니다", serverOffline: "서버 오프라인", modelWeightHint: "토큰을 {weight}배 더 빨리 소모합니다", showModelWeights: "모델 가중치 표시", showModelWeightsDesc: "플랜 가중치가 1이 아닌 모델에 가중치 딱지를 표시합니다. 전역 설정이며 관리자를 포함한 모든 사용자에게 적용됩니다.", showModelConnectionNames:"모델 서버 이름 표시", showModelConnectionNamesDesc:"모델 선택 드롭다운에 연결 서버 이름을 표시합니다. 기본값은 꺼짐이며 모든 사용자에게 적용되는 전역 설정입니다.", unloadModel: "로드된 모델 언로드", unloadingModel: "언로드 중…", modelUnloaded: "모델을 언로드했습니다.", modelUnloadUnsupported: "이 서버는 모델 언로드를 지원하지 않습니다.", modelUnloadFailed: "모델을 언로드하지 못했습니다.", welcome: "무엇을 함께 살펴볼까요?",
     messagePlaceholder: "보낼 메시지", reasoningPreset: "Reasoning 프리셋", native: "내장", template: "템플릿", default: "기본값",
     sendPriorReasoning: "생각 기록 기억하기", roleTurns: "역할 턴 구분", roleTurnsDesc: "사용자와 모델의 메시지를 구분합니다 (실험적)", sendPriorReasoningDesc: "다음 요청에 이전 생각 기록을 함께 보냅니다", rememberReasoningModelDesc: "요청마다 이전 응답의 생각 기록을 이 모델에 함께 보냅니다. 관리자만 변경할 수 있습니다.", aliasInheritsBase: "설정하기 전까지 기반 모델을 따릅니다", systemPromptEditableModel: "시스템 프롬프트 편집 허용", systemPromptEditableModelDesc: "모든 사용자가 설정 > 모델에서 이 모델의 내 시스템 프롬프트를, 추론 메뉴에서 채팅별 시스템 프롬프트를 정할 수 있습니다. 끄면 일반 사용자에게는 시스템 프롬프트가 보이지 않습니다. 커스텀 모델은 항상 허용됩니다.", editSystemPrompt: "시스템 프롬프트 편집하기", editSystemPromptDesc: "전체 프롬프트를 보고 나에게 맞게 고칩니다", systemPromptSaveFailed: "시스템 프롬프트를 저장하지 못했습니다.",
@@ -468,7 +469,9 @@ export default function Home() {
   const [unloadingModel, setUnloadingModel] = useState(false);
   const [modelControlNotice, setModelControlNotice] = useState<{ message: string; error: boolean } | null>(null);
   const [presetMenuOpen, setPresetMenuOpen] = useState(false);
-  const [exportOpen, setExportOpen] = useState(false);
+  // What the export dialog is about: one chat, or every chat ("all").
+  const [exportTarget, setExportTarget] = useState<Conversation | "all" | null>(null);
+  const [personalizationOpen, setPersonalizationOpen] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [isGenerating, setIsGenerating] = useState(false);
   const [pendingWait, setPendingWait] = useState<{ messageId: string; phase: ChatWaitPhase; progress?: number; startedAt?: number } | null>(null);
@@ -610,7 +613,6 @@ export default function Home() {
   const [dismissedRepetitions, setDismissedRepetitions] = useState<string[]>([]);
   const retryAfterStopRef = useRef("");
   // The history row whose actions a long-press revealed on a touch screen.
-  const [revealedHistoryId, setRevealedHistoryId] = useState("");
   const [duplicating, setDuplicating] = useState(false);
   const [temporaryMode, setTemporaryMode] = useState(false);
   const [hiddenActivityChats, setHiddenActivityChats] = useState<Record<string, boolean>>({});
@@ -1453,7 +1455,7 @@ export default function Home() {
     setConfig(structuredClone(emptyConfig)); selectedModelIdRef.current = ""; setSelectedModelId(""); setSelectedPresetId("");
     setConversation(null); setSessionPrompts({}); setMessages([]); setHistories([]); setDraft(""); setDraftAttachments([]); setIsGenerating(false); setPendingWait(null); setError("");
     // The settings preview holds the departing account's accent; drop it so the sign-in screen shows its own.
-    setSearching(false); setStorageOpen(false); setStoragePickerOpen(false); setChatManagerOpen(false); setExportOpen(false); setMobileOpen(false); setAccentPreview("");
+    setSearching(false); setStorageOpen(false); setStoragePickerOpen(false); setChatManagerOpen(false); setExportTarget(null); setPersonalizationOpen(false); setMobileOpen(false); setAccentPreview("");
   }
 
   async function loadConversation(id: string, navigate = true, allowNew = false, selectedBranchId?: string) {
@@ -1501,6 +1503,21 @@ export default function Home() {
       await notify({ tone: "success", title: c.duplicateChat, message: c.duplicatedChat, detail: copy.title });
     } catch (caught) { setError(caught instanceof Error ? caught.message : c.duplicateChatFailed); setRenameTarget(null); }
     finally { setDuplicating(false); }
+  }
+
+  async function signOut() {
+    resetWorkspaceForAuthChange();
+    setSsoResult("");
+    await fetch("/api/auth/logout", { method: "POST" }); setSettingsOpen(false); setAuth(await fetch("/api/auth/status").then((response) => response.json()).catch(() => ({ setupRequired: false, authenticated: false, user: null })));
+  }
+
+  /** The export dialog for one chat, whichever is open: a chat that is not loaded is fetched first. */
+  async function downloadHistory(id: string) {
+    if (id === conversation?.id) { setExportTarget(conversation); return; }
+    try {
+      const { scheduledSeq: _seq, ...saved } = await readApiResponse<Conversation & { scheduledSeq?: number }>(await fetch(`/api/conversations/${id}`, { cache: "no-store" }), locale);
+      setExportTarget(saved);
+    } catch (caught) { setError(caught instanceof Error ? caught.message : c.exportChat); }
   }
 
   async function deleteHistory(id: string) {
@@ -2122,14 +2139,14 @@ export default function Home() {
             computer: computer ? { active: computerOpen, online: computer.online, onOpen: () => { setComputerOpen(true); setMobileOpen(false); } } : undefined,
             storage: { active: storageOpen, onOpen: () => { setStorageOpen(true); setMobileOpen(false); } },
           }} />
-          <div className="history-heading"><p className="section-label">{c.histories}</p><div>{config.userPolicies?.allowChatExport !== false && (conversation || histories.length > 0) && <button onClick={() => setExportOpen(true)} title={conversation ? c.exportChat : c.exportAllChats} aria-label={conversation ? c.exportChat : c.exportAllChats}><Download size={15} /></button>}{histories.length > 0 && <button onClick={() => void deleteAllHistories()} title={c.deleteAllChats} aria-label={c.deleteAllChats}><Trash2 size={15} /></button>}</div></div>
+          <div className="history-heading"><p className="section-label">{c.histories}</p></div>
           <div className="history-list">
-            {visibleHistory.map((item, index) => <HistoryRow key={item.id} item={item} active={item.id === conversation?.id} afterPinned={!item.pinnedAt && index > 0 && Boolean(visibleHistory[index - 1].pinnedAt)} revealed={revealedHistoryId === item.id} onReveal={(value) => setRevealedHistoryId(value ? item.id : "")} c={c} locale={locale} onOpen={() => loadConversation(item.id)} onPin={() => void toggleHistoryPin(item)} onRename={() => setRenameTarget(item)} onDelete={() => void deleteHistory(item.id)} />)}
+            {visibleHistory.map((item, index) => <HistoryRow key={item.id} item={item} active={item.id === conversation?.id} afterPinned={!item.pinnedAt && index > 0 && Boolean(visibleHistory[index - 1].pinnedAt)} c={c} locale={locale} onOpen={() => loadConversation(item.id)} onPin={() => void toggleHistoryPin(item)} onRename={() => setRenameTarget(item)} onDelete={() => void deleteHistory(item.id)} onDownload={config.userPolicies?.allowChatExport !== false ? () => void downloadHistory(item.id) : undefined} />)}
             {!visibleHistory.length && <p className="history-empty">{c.historyEmpty}</p>}
             <button className="chat-manager-launch" onClick={()=>{setChatManagerOpen(true);setMobileOpen(false);}}><span>{locale==="ko"?"채팅 관리하기":"Manage chats"}</span></button>
           </div>
         </section>
-        <div className="profile-card"><button className="profile-card-main" title={c.settings} aria-label={c.settings} onClick={() => { setSettingsOpen(true); setMobileOpen(false); }}><span className="avatar"><UserRound size={19} /></span><span><strong>{config.profile.name}</strong><small>{c.settingsConnections}</small></span></button><UsageDonut ko={locale==="ko"} collapsed={collapsed} showAllQuotaWindows={appearance.lmfShowAllWindows===true}/><button className="profile-settings-button" title={c.settings} aria-label={c.settings} onClick={() => { setSettingsOpen(true); setMobileOpen(false); }}><Settings size={18}/></button></div>
+        <ProfileCard ko={locale === "ko"} name={config.profile.name} settingsLabel={c.settings} onSettings={() => { setSettingsOpen(true); setMobileOpen(false); }} onPersonalization={() => { setPersonalizationOpen(true); setMobileOpen(false); }} onSignOut={() => void signOut()}><UsageDonut ko={locale==="ko"} collapsed={collapsed} showAllQuotaWindows={appearance.lmfShowAllWindows===true}/></ProfileCard>
       </aside>
       {mobileOpen && <button className="mobile-scrim" aria-label={c.closeMenu} onClick={() => setMobileOpen(false)} />}
 
@@ -2198,8 +2215,9 @@ export default function Home() {
       />}
       {renameTarget && <TextDialog ko={locale === "ko"} title={locale === "ko" ? "채팅 제목 변경" : "Rename chat"} value={renameTarget.title} saveLabel={c.saveEdit} cancelLabel={c.cancel} secondary={{ label: c.duplicateChat, icon: <Copy size={15} />, busy: duplicating, onAction: (title) => { const target = renameTarget; void duplicateHistory(target.id, title); } }} onClose={() => setRenameTarget(null)} onSave={title => { const target = renameTarget; void (async () => { try { const response = await fetch(`/api/conversations/${target.id}`, {method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({title})}); if (!response.ok) throw new Error(locale === "ko" ? "제목 변경 실패" : "Rename failed"); setConversation(current => current?.id === target.id ? {...current,title} : current); await refreshHistories(); setRenameTarget(null); } catch (caught) { setError(caught instanceof Error ? caught.message : "Rename failed"); setRenameTarget(null); } })(); }} />}
       {systemPromptOpen && selectedModel && <SystemPromptDialog ko={locale === "ko"} model={selectedModel} personalPrompt={personalPrompt} initialPresetId={selectedPreset?.id} overrides={sessionPrompts} roleTurns={roleTurnsAvailable ? readRoleTurns(sessionPrompts, selectedModel.id) : undefined} onSave={saveSystemPrompts} onClose={() => setSystemPromptOpen(false)} />}
-      {settingsOpen && (!(computerInvite || ssoResult) || config.account) && <SettingsPanel key={computerInvite} initialTab={settingsTab} computerInvite={computerInvite} ssoResult={ssoResult} initial={config} serverStates={serverStates} onAccentPreview={setAccentPreview} onClose={() => { setSettingsOpen(false); setSettingsTab(undefined); setAccentPreview(""); setComputerInvite(""); setSsoResult(""); }} onLogout={async () => { resetWorkspaceForAuthChange(); setSsoResult(""); await fetch("/api/auth/logout", { method: "POST" }); setSettingsOpen(false); setAuth(await fetch("/api/auth/status").then((response) => response.json()).catch(() => ({ setupRequired: false, authenticated: false, user: null }))); }} onSaved={(next) => { setConfig(next); const visible = next.models.filter((item) => item.visible !== false); const model = visible.find((item) => item.id === selectedModelIdRef.current) || visible.find((item) => item.id === next.preferences.defaultModelId) || visible[0]; const preset = model?.reasoningPresets.find((item) => item.id === selectedPresetId) || model?.reasoningPresets.find((item) => item.id === next.preferences.defaultReasoningPresetId) || model?.reasoningPresets[0]; selectedModelIdRef.current = model?.id || ""; setSelectedModelId(model?.id || ""); setSelectedPresetId(preset?.id || ""); }} />}
-      {exportOpen && <ExportDialog c={c} conversation={conversation || undefined} initialIncludeReasoning={config.preferences.exportReasoning} onClose={() => setExportOpen(false)} onPreference={(value) => { const next = { ...config, preferences: { ...config.preferences, exportReasoning: value } }; setConfig(next); fetch("/api/config?scope=personal", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(next) }); }} />}
+      {settingsOpen && (!(computerInvite || ssoResult) || config.account) && <SettingsPanel key={computerInvite} chatData={<ChatDataSettings c={c} ko={locale === "ko"} count={histories.length} onDownload={config.userPolicies?.allowChatExport !== false ? () => setExportTarget("all") : undefined} onDelete={() => void deleteAllHistories()} />} initialTab={settingsTab} computerInvite={computerInvite} ssoResult={ssoResult} initial={config} serverStates={serverStates} onAccentPreview={setAccentPreview} onClose={() => { setSettingsOpen(false); setSettingsTab(undefined); setAccentPreview(""); setComputerInvite(""); setSsoResult(""); }} onLogout={signOut} onSaved={(next) => { setConfig(next); const visible = next.models.filter((item) => item.visible !== false); const model = visible.find((item) => item.id === selectedModelIdRef.current) || visible.find((item) => item.id === next.preferences.defaultModelId) || visible[0]; const preset = model?.reasoningPresets.find((item) => item.id === selectedPresetId) || model?.reasoningPresets.find((item) => item.id === next.preferences.defaultReasoningPresetId) || model?.reasoningPresets[0]; selectedModelIdRef.current = model?.id || ""; setSelectedModelId(model?.id || ""); setSelectedPresetId(preset?.id || ""); }} />}
+      {personalizationOpen && <PersonalizationDialog ko={locale === "ko"} onClose={() => setPersonalizationOpen(false)} />}
+      {exportTarget && <ExportDialog c={c} conversation={exportTarget === "all" ? undefined : exportTarget} initialIncludeReasoning={config.preferences.exportReasoning} onClose={() => setExportTarget(null)} onPreference={(value) => { const next = { ...config, preferences: { ...config.preferences, exportReasoning: value } }; setConfig(next); fetch("/api/config?scope=personal", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(next) }); }} />}
       {messageDialog}
     </main>
     </ToolWrapContext.Provider>
@@ -2524,26 +2542,54 @@ function ToolProviderEntry({ manifest, c, locale }: { manifest: ToolProviderMani
  * One chat in the history list. Its actions float over the right end of the title on a blurred plate, so the title
  * keeps the full row until a pointer hovers it or, on touch screens, a long-press reveals them.
  */
-function HistoryRow({ item, active, afterPinned, revealed, onReveal, c, locale, onOpen, onPin, onRename, onDelete }: { item: ConversationSummary; active: boolean; afterPinned: boolean; revealed: boolean; onReveal: (value: boolean) => void; c: CopySet; locale: Locale; onOpen: () => void; onPin: () => void; onRename: () => void; onDelete: () => void }) {
-  const rowRef = useRef<HTMLDivElement>(null);
+function HistoryRow({ item, active, afterPinned, c, locale, onOpen, onPin, onRename, onDelete, onDownload }: { item: ConversationSummary; active: boolean; afterPinned: boolean; c: CopySet; locale: Locale; onOpen: () => void; onPin: () => void; onRename: () => void; onDelete: () => void; onDownload?: () => void }) {
+  const moreRef = useRef<HTMLButtonElement>(null);
   const suppressClick = useRef(false);
-  const longPress = useLongPress(() => { suppressClick.current = true; onReveal(true); });
-  useEffect(() => {
-    if (!revealed) return;
-    const dismiss = (event: PointerEvent) => { if (!rowRef.current?.contains(event.target as Node)) onReveal(false); };
-    document.addEventListener("pointerdown", dismiss);
-    return () => document.removeEventListener("pointerdown", dismiss);
-  }, [revealed]);
-  const renameLabel = locale === "ko" ? "제목 변경" : "Rename chat";
-  const act = (action: () => void) => () => { onReveal(false); action(); };
-  return <div ref={rowRef} data-history-id={item.id} className={`history-row long-press-target ${active ? "active" : ""} ${item.pinnedAt ? "pinned" : ""} ${afterPinned ? "after-pinned" : ""} ${revealed ? "revealed" : ""}`} {...longPress}>
+  const [open, setOpen] = useState(false);
+  const menu = usePresence(open ? true : null, 140);
+  const longPress = useLongPress(() => { suppressClick.current = true; setOpen(true); });
+  const ko = locale === "ko", label = ko ? `${item.title} 메뉴` : `Menu for ${item.title}`;
+  const close = (returnFocus: boolean) => { setOpen(false); if (returnFocus) moreRef.current?.focus({ preventScroll: true }); };
+  return <div data-history-id={item.id} className={`history-row long-press-target ${active ? "active" : ""} ${item.pinnedAt ? "pinned" : ""} ${afterPinned ? "after-pinned" : ""} ${open ? "menu-open" : ""}`} {...longPress}>
     <button className="history-item" onClick={() => { if (suppressClick.current) { suppressClick.current = false; return; } onOpen(); }}>{item.pinnedAt && <Pin className="history-pin-mark" size={12} aria-label={c.pinnedChat} />}<span>{item.title}</span></button>
-    <div className="history-row-actions">
-      <button className="history-pin" onClick={act(onPin)} title={item.pinnedAt ? c.unpinChat : c.pinChat} aria-label={`${item.pinnedAt ? c.unpinChat : c.pinChat}: ${item.title}`} aria-pressed={Boolean(item.pinnedAt)}>{item.pinnedAt ? <PinOff size={13}/> : <Pin size={13}/>}</button>
-      <button className="history-rename" onClick={act(onRename)} title={renameLabel} aria-label={`${renameLabel}: ${item.title}`}><Pencil size={13}/></button>
-      <button className="history-delete" onClick={act(onDelete)} title={c.deleteChat} aria-label={`${c.deleteChat}: ${item.title}`}><Trash2 size={13} /></button>
-    </div>
+    <button ref={moreRef} type="button" className="history-more" title={ko ? "더보기" : "More"} aria-label={label} aria-haspopup="menu" aria-expanded={open} onClick={() => { suppressClick.current = false; setOpen(value => !value); }}><EllipsisVertical size={16} /></button>
+    {menu.value && moreRef.current && <FloatingMenu label={label} anchor={moreRef.current} placement="row" closing={menu.closing} onClose={close} items={[
+      { id: "rename", label: ko ? "이름 바꾸기" : "Rename", icon: <Pencil size={16} />, onSelect: onRename },
+      { id: "pin", label: item.pinnedAt ? (ko ? "고정 해제" : "Unpin") : (ko ? "고정하기" : "Pin"), icon: item.pinnedAt ? <PinOff size={16} /> : <Pin size={16} />, onSelect: onPin },
+      ...(onDownload ? [{ id: "download", label: ko ? "다운로드" : "Download", icon: <Download size={16} />, onSelect: onDownload }] : []),
+      { id: "delete", label: ko ? "삭제" : "Delete", icon: <Trash2 size={16} />, danger: true, onSelect: onDelete },
+    ]} />}
   </div>;
+}
+
+/** The account at the foot of the sidebar. The gear opens the settings; the name opens the account's own menu above it. */
+function ProfileCard({ ko, name, settingsLabel, onSettings, onPersonalization, onSignOut, children }: { ko: boolean; name: string; settingsLabel: string; onSettings: () => void; onPersonalization: () => void; onSignOut: () => void; children: React.ReactNode }) {
+  const cardRef = useRef<HTMLDivElement>(null), nameRef = useRef<HTMLButtonElement>(null);
+  const [open, setOpen] = useState(false);
+  const menu = usePresence(open ? true : null, 140), label = ko ? "계정 메뉴" : "Account menu";
+  const close = (returnFocus: boolean) => { setOpen(false); if (returnFocus) nameRef.current?.focus({ preventScroll: true }); };
+  return <div ref={cardRef} className={`profile-card ${open ? "menu-open" : ""}`}>
+    <button ref={nameRef} type="button" className="profile-card-main" title={name} aria-label={`${name} · ${label}`} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(value => !value)}><span className="avatar"><UserRound size={19} /></span><span><strong>{name}</strong></span></button>
+    {children}
+    <button type="button" className="profile-settings-button" title={settingsLabel} aria-label={settingsLabel} onClick={onSettings}><Settings size={18} /></button>
+    {menu.value && cardRef.current && <FloatingMenu label={label} anchor={cardRef.current} placement="over" closing={menu.closing} onClose={close} items={[
+      { id: "personalization", label: ko ? "개인화" : "Personalization", icon: <SlidersHorizontal size={16} />, onSelect: onPersonalization },
+      { id: "sign-out", label: ko ? "로그아웃" : "Sign out", icon: <LogOut size={16} />, onSelect: onSignOut },
+    ]} />}
+  </div>;
+}
+
+/** Empty for now: the place is there, its contents come later. */
+function PersonalizationDialog({ ko, onClose }: { ko: boolean; onClose: () => void }) {
+  const { ref, close, closing } = useModalTransition(onClose), title = ko ? "개인화" : "Personalization";
+  return createPortal(<div ref={ref} tabIndex={-1} className={`harness-modal-layer ${closing ? "modal-closing" : ""}`} role="dialog" aria-modal="true" aria-label={title}><button className="settings-backdrop" tabIndex={-1} onClick={() => close()} aria-label={ko ? "닫기" : "Close"} />
+    <section className="harness-dialog personalization-dialog"><header><h2>{title}</h2><button type="button" onClick={() => close()} aria-label={ko ? "닫기" : "Close"}><X size={20} /></button></header></section></div>, document.body);
+}
+
+/** Settings > Account: every chat at once, downloaded or deleted. */
+function ChatDataSettings({ c, ko, count, onDownload, onDelete }: { c: CopySet; ko: boolean; count: number; onDownload?: () => void; onDelete: () => void }) {
+  return <section className="settings-section chat-data-settings"><SectionTitle icon={<MessagesSquare size={19} />} title={ko ? "채팅 기록" : "Chat history"} description={ko ? `저장된 채팅 ${count}개를 한꺼번에 내려받거나 삭제합니다.` : `Download or delete all ${count} saved chats at once.`} />
+    <div className="chat-data-actions">{onDownload && <button type="button" className="secondary-button" disabled={!count} onClick={onDownload}><Download size={15} />{ko ? "전체 다운로드" : "Download all"}</button>}<button type="button" className="danger-action" disabled={!count} onClick={onDelete}><Trash2 size={15} />{ko ? "전체 삭제" : "Delete all"}</button></div></section>;
 }
 
 function useLongPress(onLongPress: () => void, disabled = false) {
@@ -3161,7 +3207,7 @@ function ExportDialog({ c, conversation, initialIncludeReasoning, onClose, onPre
     : <button disabled={busy} onClick={() => void downloadArchive()}>{busy ? <LoaderCircle className="spin" size={17} /> : <FileJson size={17} />} {busy ? c.exportingAllChats : c.exportAllChatsAction}</button>}</div></section></div>, document.body);
 }
 
-function SettingsPanel({ initialTab, computerInvite: initialInvite, ssoResult, initial, serverStates, onClose, onSaved, onLogout, onAccentPreview }: { initialTab?: SettingsTab; computerInvite: string; ssoResult: string; initial: PublicConfig; serverStates: Record<string, ServerState>; onClose: () => void; onSaved: (config: PublicConfig) => void; onLogout: () => Promise<void>; onAccentPreview: (hex: string) => void }) {
+function SettingsPanel({ chatData, initialTab, computerInvite: initialInvite, ssoResult, initial, serverStates, onClose, onSaved, onLogout, onAccentPreview }: { chatData?: React.ReactNode; initialTab?: SettingsTab; computerInvite: string; ssoResult: string; initial: PublicConfig; serverStates: Record<string, ServerState>; onClose: () => void; onSaved: (config: PublicConfig) => void; onLogout: () => Promise<void>; onAccentPreview: (hex: string) => void }) {
   const { ref: modalRef, close: closeSettings, closing } = useModalTransition(onClose);
   const administrator = initial.account?.role === "admin" || initial.account?.role === "superadmin";
   // Off: an administrator sees and changes their own settings, as anyone else does. On: the workspace's defaults and
@@ -3335,7 +3381,7 @@ ${c.detectFailedDetail}: ${failure.detail}` : ""}` });
           {tab==="tools"&&admin&&<><HarnessSettingsPanel draft={draft} setDraft={setDraft}/><div className="harness-settings"><BrowserHarnessSection draft={draft} setDraft={setDraft}/><YoutubeHarnessSection draft={draft} setDraft={setDraft}/></div><ToolsSettings c={c} draft={draft} setDraft={setDraft}/><StorageSettingsPanel draft={draft} setDraft={setDraft} superadmin={initial.account?.role==="superadmin"}/></>}
           {tab==="models"&&<ModelSettings c={c} draft={draft} availableModels={availableDraftModels} setDraft={setDraft} activeModelId={activeModelId} setActiveModelId={setActiveModelId} activeModel={activeModel} updateModel={updateModel} addAlias={addAlias} account={account} workspace={admin}/>}
           {tab==="reasoning"&&<ReasoningSettings c={c} draft={draft} availableModels={availableDraftModels} setDraft={setDraft} activeModelId={activeModelId} setActiveModelId={setActiveModelId} activeModel={activeModel} updateModel={updateModel} addPreset={addPreset} account={account}/>}
-          {tab==="users"&&admin&&<UsersSettings c={c}/>} {tab==="plans"&&admin&&<PlanSettings models={draft.models} ko={draft.preferences.language==="ko"}/>} {tab==="data"&&admin&&<DataManagementSettings ko={draft.preferences.language==="ko"} superadmin={initial.account?.role==="superadmin"}/>} {tab==="account"&&!admin&&<><AccountSettings c={c} account={initial.account} draft={draft} setDraft={setDraft} onLogout={onLogout} ssoResult={ssoResult}/><AccountBackupSettings ko={draft.preferences.language==="ko"}/></>}
+          {tab==="users"&&admin&&<UsersSettings c={c}/>} {tab==="plans"&&admin&&<PlanSettings models={draft.models} ko={draft.preferences.language==="ko"}/>} {tab==="data"&&admin&&<DataManagementSettings ko={draft.preferences.language==="ko"} superadmin={initial.account?.role==="superadmin"}/>} {tab==="account"&&!admin&&<><AccountSettings c={c} account={initial.account} draft={draft} setDraft={setDraft} onLogout={onLogout} ssoResult={ssoResult}/>{chatData}<AccountBackupSettings ko={draft.preferences.language==="ko"}/></>}
           {subpages.length > 0 && mobileSub === null && <div className="settings-subpage-menu" role="navigation" data-subpage-keep aria-label={currentSection?.label}>{subpages.map((page, index) => <button key={`${index}-${page.title}`} type="button" onClick={() => { setMobileSub(index); contentRef.current?.scrollTo({ top: 0 }); }}><span><strong>{page.title}</strong>{page.description && <small>{page.description}</small>}</span><ChevronRight size={17} /></button>)}</div>}
         </div>
       </div>

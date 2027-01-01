@@ -218,7 +218,7 @@ try {
     await page.keyboard.press("Escape"); await layer.waitFor({ state: "detached" });
     return colors;
   };
-  await dangerTone(async () => { await page.locator(".history-row").first().hover(); await page.locator(".history-delete").first().click(); }, "delete-chat.png");
+  await dangerTone(async () => { await page.locator(".history-row").first().hover(); await page.locator(".history-more").first().click(); await page.locator(".delete-item").first().click(); }, "delete-chat.png");
   await dangerTone(async () => { await page.locator(".user-message").first().hover(); await page.locator(".user-message-toolbar .delete").first().click(); }, "delete-message.png");
   assert.equal((await json("/api/conversations/beta18-chat", "GET", undefined, memberCookie)).id, "beta18-chat", "cancelled prompts delete nothing");
 

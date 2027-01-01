@@ -59,32 +59,32 @@ export function SelectMenu({ value, options, onChange, label, placeholder, disab
   }, [open]);
 
   // Roving focus keeps arrow keys and screen readers on the same option.
-  useEffect(() => { if (open) listRef.current?.querySelectorAll<HTMLButtonElement>("[role=\"option\"]")[highlight]?.focus(); }, [open, highlight]);
+  useEffect(() => { if (open) listRef.current?.querySelectorAll<HTMLButtonElement>("[role=\"option\"]")[highlight]?.focus(); }, [open, mounted, highlight]);
 
   useLayoutEffect(() => {
     const list = listRef.current;
     if (!open || !list) return;
     const limit = clippingBounds(triggerRef.current);
-    const box = list.getBoundingClientRect();
-    setAlign(box.right > limit.right && box.width < limit.right - limit.left ? "end" : "start");
-  }, [open, options.length]);
+    // The list exists one render after `open`, and it is scaled while it opens: its layout width is what counts.
+    const from = triggerRef.current!.getBoundingClientRect(), width = list.offsetWidth;
+    setAlign(from.left + width > limit.right && from.right - width >= limit.left ? "end" : "start");
+  }, [open, mounted, options.length]);
 
   // The popover is clipped by whichever ancestor scrolls or hides its overflow — the settings
   // pane, a dialog body — long before the viewport edge is reached. Deciding against the window
   // opened a list downwards into a boundary a few pixels below it, so the box that actually cuts
   // the popover off is the one the decision is made against.
   function clippingBounds(element: HTMLElement | null) {
-    for (let node = element?.parentElement; node; node = node.parentElement) {
+    // Every box that cuts is counted, without its scrollbar: an outer one can be narrower than the nearest.
+    const limit = { top: 0, bottom: window.innerHeight, left: 0, right: window.innerWidth };
+    for (let node = element?.parentElement; node && node !== document.body; node = node.parentElement) {
       const { overflow, overflowX, overflowY } = getComputedStyle(node);
-      if (/auto|scroll|hidden/.test(`${overflow}${overflowX}${overflowY}`)) {
-        const box = node.getBoundingClientRect();
-        return {
-          top: Math.max(0, box.top), bottom: Math.min(window.innerHeight, box.bottom),
-          left: Math.max(0, box.left), right: Math.min(window.innerWidth, box.right),
-        };
-      }
+      if (!/auto|scroll|hidden/.test(`${overflow}${overflowX}${overflowY}`)) continue;
+      const box = node.getBoundingClientRect(), left = box.left + node.clientLeft, top = box.top + node.clientTop;
+      limit.top = Math.max(limit.top, top); limit.bottom = Math.min(limit.bottom, top + node.clientHeight);
+      limit.left = Math.max(limit.left, left); limit.right = Math.min(limit.right, left + node.clientWidth);
     }
-    return { top: 0, bottom: window.innerHeight, left: 0, right: window.innerWidth };
+    return limit;
   }
 
   function show() {
