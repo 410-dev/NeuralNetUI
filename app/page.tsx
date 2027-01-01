@@ -114,7 +114,7 @@ import { agentModelAllowed } from "@/lib/agent/models";
 import { isNativeShell, nativePush } from "@/lib/native-bridge";
 import { describeConnectionFailure, isConnectionFailureCode } from "@/lib/connection-errors";
 import { moveItemById, moveItemsById, nudgeItemById } from "@/lib/ordered-list";
-import { duplicateConversation } from "@/lib/conversation-duplicate";
+import { copyTitle, duplicateConversation } from "@/lib/conversation-duplicate";
 import { branchesHoldingRevision, deleteMessageEverywhere, deleteMessageFromBranch, revisionGroupOf } from "@/lib/branch-deletion";
 
 type SettingsTab = "general" | "appearance" | "connection" | "computer" | "mcp" | "toolbox" | "tools" | "models" | "reasoning" | "policies" | "users" | "plans" | "data" | "account";
@@ -1488,7 +1488,8 @@ export default function Home() {
 
   // The copy is a new chat in every identifier the database keys on, so both chats can be
   // opened, branched and deleted independently of each other.
-  async function duplicateHistory(id: string, title: string) {
+  /** `quiet`: from the row menu, where the copy appearing in the list says enough. */
+  async function duplicateHistory(id: string, title: string, quiet = false) {
     if (duplicating) return;
     setDuplicating(true);
     try {
@@ -1498,9 +1499,12 @@ export default function Home() {
       const copy = duplicateConversation(source, { id: uid("conversation"), title, stamp: now(), newId: (kind) => uid(kind) });
       const created = await fetch("/api/conversations", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(copy) });
       if (!created.ok) { const body = await created.json().catch(() => ({})); throw new Error(body.error || c.duplicateChatFailed); }
+      // Without its source's folder limit the copy would see the whole storage, so it does not stay without it.
+      const scoped = await fetch("/api/drive/scope", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ conversationId: copy.id, copyFrom: id }) }).catch(() => undefined);
+      if (!scoped?.ok) { await fetch(`/api/conversations/${copy.id}`, { method: "DELETE" }).catch(() => undefined); throw new Error(c.duplicateChatFailed); }
       await refreshHistories();
       setRenameTarget(null);
-      await notify({ tone: "success", title: c.duplicateChat, message: c.duplicatedChat, detail: copy.title });
+      if (!quiet) await notify({ tone: "success", title: c.duplicateChat, message: c.duplicatedChat, detail: copy.title });
     } catch (caught) { setError(caught instanceof Error ? caught.message : c.duplicateChatFailed); setRenameTarget(null); }
     finally { setDuplicating(false); }
   }
@@ -2141,7 +2145,7 @@ export default function Home() {
           }} />
           <div className="history-heading"><p className="section-label">{c.histories}</p></div>
           <div className="history-list">
-            {visibleHistory.map((item, index) => <HistoryRow key={item.id} item={item} active={item.id === conversation?.id} afterPinned={!item.pinnedAt && index > 0 && Boolean(visibleHistory[index - 1].pinnedAt)} c={c} locale={locale} onOpen={() => loadConversation(item.id)} onPin={() => void toggleHistoryPin(item)} onRename={() => setRenameTarget(item)} onDelete={() => void deleteHistory(item.id)} onDownload={config.userPolicies?.allowChatExport !== false ? () => void downloadHistory(item.id) : undefined} />)}
+            {visibleHistory.map((item, index) => <HistoryRow key={item.id} item={item} active={item.id === conversation?.id} afterPinned={!item.pinnedAt && index > 0 && Boolean(visibleHistory[index - 1].pinnedAt)} c={c} locale={locale} onOpen={() => loadConversation(item.id)} onPin={() => void toggleHistoryPin(item)} onRename={() => setRenameTarget(item)} onDelete={() => void deleteHistory(item.id)} onDuplicate={() => void duplicateHistory(item.id, copyTitle(item.title, histories.map(chat => chat.title)), true)} onDownload={config.userPolicies?.allowChatExport !== false ? () => void downloadHistory(item.id) : undefined} />)}
             {!visibleHistory.length && <p className="history-empty">{c.historyEmpty}</p>}
             <button className="chat-manager-launch" onClick={()=>{setChatManagerOpen(true);setMobileOpen(false);}}><span>{locale==="ko"?"채팅 관리하기":"Manage chats"}</span></button>
           </div>
@@ -2542,7 +2546,7 @@ function ToolProviderEntry({ manifest, c, locale }: { manifest: ToolProviderMani
  * One chat in the history list. Its actions float over the right end of the title on a blurred plate, so the title
  * keeps the full row until a pointer hovers it or, on touch screens, a long-press reveals them.
  */
-function HistoryRow({ item, active, afterPinned, c, locale, onOpen, onPin, onRename, onDelete, onDownload }: { item: ConversationSummary; active: boolean; afterPinned: boolean; c: CopySet; locale: Locale; onOpen: () => void; onPin: () => void; onRename: () => void; onDelete: () => void; onDownload?: () => void }) {
+function HistoryRow({ item, active, afterPinned, c, locale, onOpen, onPin, onRename, onDelete, onDuplicate, onDownload }: { item: ConversationSummary; active: boolean; afterPinned: boolean; c: CopySet; locale: Locale; onOpen: () => void; onPin: () => void; onRename: () => void; onDelete: () => void; onDuplicate: () => void; onDownload?: () => void }) {
   const moreRef = useRef<HTMLButtonElement>(null);
   const suppressClick = useRef(false);
   const [open, setOpen] = useState(false);
@@ -2556,6 +2560,7 @@ function HistoryRow({ item, active, afterPinned, c, locale, onOpen, onPin, onRen
     {menu.value && moreRef.current && <FloatingMenu label={label} anchor={moreRef.current} placement="row" closing={menu.closing} onClose={close} items={[
       { id: "rename", label: ko ? "이름 바꾸기" : "Rename", icon: <Pencil size={16} />, onSelect: onRename },
       { id: "pin", label: item.pinnedAt ? (ko ? "고정 해제" : "Unpin") : (ko ? "고정하기" : "Pin"), icon: item.pinnedAt ? <PinOff size={16} /> : <Pin size={16} />, onSelect: onPin },
+      { id: "duplicate", label: ko ? "복제하기" : "Duplicate", icon: <Copy size={16} />, onSelect: onDuplicate },
       ...(onDownload ? [{ id: "download", label: ko ? "다운로드" : "Download", icon: <Download size={16} />, onSelect: onDownload }] : []),
       { id: "delete", label: ko ? "삭제" : "Delete", icon: <Trash2 size={16} />, danger: true, onSelect: onDelete },
     ]} />}

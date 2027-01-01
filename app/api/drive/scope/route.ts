@@ -17,7 +17,15 @@ export async function GET(request: Request) {
 }
 export async function PUT(request: Request) {
   try {
-    const user = requireUser(request), body = await request.json(), folder = normalizeStorageFolder(body.folder);
+    const user = requireUser(request), body = await request.json();
+    // A copied chat works under the same limit as its source, also when that folder is gone (which means no access).
+    if (typeof body.copyFrom === "string") {
+      if (!db.prepare("SELECT 1 FROM conversations WHERE id = ? AND user_id = ?").get(body.copyFrom, user.id)) return Response.json({ error: "Conversation not found." }, { status: 404 });
+      const copied = chatFolder(body.copyFrom);
+      setChatFolder(user.id, String(body.conversationId || ""), copied);
+      return Response.json({ folder: copied ?? null });
+    }
+    const folder = normalizeStorageFolder(body.folder);
     if (folder) requireFolder(user.id, folder.id);
     setChatFolder(user.id, String(body.conversationId || ""), folder);
     return Response.json({ folder: folder ?? null });

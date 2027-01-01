@@ -38,3 +38,18 @@ export function duplicateConversation(source: Conversation, options: { id: strin
     updatedAt: stamp,
   };
 }
+
+/**
+ * The name of a copy: "Plans" becomes "Plans-2", then "Plans-3" and so on, the first one no chat has. A copy of a copy
+ * counts on ("Plans-2" gives "Plans-3") when the chat it was copied from is there; otherwise a trailing number is part
+ * of the name ("2026-12" gives "2026-12-2"). Only the names are compared.
+ */
+export function copyTitle(title: string, existing: Iterable<string>, limit = 200): string {
+  const taken = new Set([...existing].map(name => name.trim())), name = title.trim();
+  const numbered = /^(.+)-(\d+)$/.exec(name);
+  const base = numbered && Number(numbered[2]) >= 2 && taken.has(numbered[1]) ? numbered[1] : name;
+  for (let count = 2; ; count++) {
+    const candidate = `${base.slice(0, limit - 1 - String(count).length)}-${count}`;
+    if (!taken.has(candidate)) return candidate;
+  }
+}
