@@ -1,6 +1,7 @@
 import { authErrorResponse, requireUser } from "@/lib/auth";
 import { addAgentItem, listAgentItems, removeAgentItem, updateAgentItem, type AgentItemKind } from "@/lib/agent/store";
 import { agentAccess, markAgentChanged } from "@/lib/agent/runtime";
+import { forgetMemorySnapshots } from "@/lib/memory-snapshots";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -18,7 +19,7 @@ export async function POST(request: Request) {
   catch (error) { return authErrorResponse(error); }
 }
 export async function PATCH(request: Request) {
-  try { const user = guard(request); const body = await request.json(); const item = updateAgentItem(user.id, String(body.id || ""), body); markAgentChanged(user.id); return Response.json({ item }); }
+  try { const user = guard(request); const body = await request.json(); const item = updateAgentItem(user.id, String(body.id || ""), body); if (item.kind === "memory") forgetMemorySnapshots(user.id, "agent"); markAgentChanged(user.id); return Response.json({ item }); }
   catch (error) { return authErrorResponse(error); }
 }
 export async function DELETE(request: Request) {

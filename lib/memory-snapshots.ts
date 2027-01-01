@@ -1,7 +1,7 @@
 import { db } from "./database.ts";
 
 /**
- * After a memory was corrected or removed no chat may go on sending the old one, so the lists the chats were told are
+ * After the person corrected a memory, or one was removed, no chat may go on sending the old one, so the lists the chats were told are
  * dropped (see memorySnapshot in lib/personal-store.ts). "agent" covers the agent's chat and its subagents.
  */
 export function forgetMemorySnapshots(userId: string, store: "chat" | "agent") {

@@ -92,6 +92,9 @@ async function apiPart() {
   const agentTurn = async () => { const at = calls.length; await json('/api/agent/messages', 'POST', { content: 'hi', modelId: 'base' }); for (let i = 0; i < 100 && calls.length === at; i++) await delay(50); const body = calls[at]; for (let i = 0; i < 100 && (await json('/api/agent')).mainBusy; i++) await delay(50); return { system: body.messages[0].content, names: body.tools.map(tool => tool.function.name) }; };
   let agent = await agentTurn(); assert.match(agent.system, /# Personal agent[^]*존댓말[^]*디카페인[^]*workboard_add/); assert.ok(!agent.system.includes('호연') && !agent.system.includes('부산')); assert.ok(agent.names.includes('read_past_chat') && !agent.names.includes('user_memory'));
   const [item] = (await json('/api/agent/items?kind=memory')).items; await json('/api/agent/items', 'PATCH', { id: item.id, title: '커피는 오전에만' }); agent = await agentTurn(); assert.match(agent.system, /오전에만/); assert.ok(!agent.system.includes('디카페인'));
+  // Its own running notes do not change the prompt of its warm chat; a removal does.
+  tools = [['workboard_update', { id: item.id, title: '커피는 저녁에만' }]]; await agentTurn(); assert.equal((await memories('agent'))[0].text, '커피는 저녁에만'); assert.equal((await agentTurn()).system, agent.system);
+  tools = [['workboard_remove', { id: item.id }]]; await agentTurn(); assert.ok(!(await agentTurn()).system.includes('커피'));
   sent = await ask('fresh'); assert.match(sent.system, /호연/); assert.ok(!sent.system.includes('오전에만') && !sent.system.includes('존댓말') && !sent.names.includes('read_past_chat'));
 
   // ---- earlier chats: found by words, read as a summary of what was said only

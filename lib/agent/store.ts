@@ -188,7 +188,8 @@ export function updateAgentItem(userId: string, id: string, input: AgentItemInpu
   const startsAt = iso(input.startsAt), endsAt = iso(input.endsAt);
   db.prepare("UPDATE agent_items SET title = ?, body = ?, status = ?, starts_at = ?, ends_at = ?, updated_at = ? WHERE id = ? AND user_id = ?")
     .run(title, pick(input.body?.slice(0, 20_000), current.body), pick(input.status?.slice(0, 40), current.status), pick(startsAt, current.startsAt), pick(endsAt, current.endsAt), now(), id, userId);
-  if (current.kind === "memory") forgetMemorySnapshots(userId, "agent");
+  // The agent keeps running notes in its memories and changes one in most of its replies. That does not reach the chats
+  // that were already told (it would make them read everything again each time); what the person changes does.
   return getAgentItem(userId, id)!;
 }
 

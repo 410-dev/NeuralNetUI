@@ -69,7 +69,9 @@ export function updateMemory(userId: string, store: MemoryStore, id: string, val
   const text = memoryText(value, store);
   if (store === "agent") {
     if (getAgentItem(userId, id)?.kind !== "memory") throw fail("Memory not found.", 404);
-    return agentEntry(updateAgentItem(userId, id, agentParts(text)));
+    const entry = agentEntry(updateAgentItem(userId, id, agentParts(text)));
+    forgetMemorySnapshots(userId, store);
+    return entry;
   }
   const stamp = now();
   if (!db.prepare("UPDATE user_memories SET content = ?, updated_at = ? WHERE id = ? AND user_id = ?").run(text, stamp, id, userId).changes) throw fail("Memory not found.", 404);
