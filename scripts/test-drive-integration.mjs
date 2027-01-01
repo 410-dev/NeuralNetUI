@@ -12,6 +12,8 @@ import path from 'node:path';
 import { once } from 'node:events';
 import Database from 'better-sqlite3';
 
+// The drive sits under More until the person pins it.
+const openDrive = async target => { await target.locator('.sidebar').getByRole('button', { name: '더보기' }).click(); await target.getByRole('menuitem', { name: '드라이브' }).click(); };
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 const calls = []; let nextTool;
 const sse = (res, chunks) => { res.setHeader('Content-Type', 'text/event-stream'); res.end(chunks.map(chunk => `data: ${JSON.stringify(chunk)}\n\n`).join('') + 'data: [DONE]\n\n'); };
@@ -99,7 +101,7 @@ try {
     const shot = async (page, name) => { if (process.env.SHOTS) { await delay(350); await page.screenshot({ path: path.join(process.env.SHOTS, `${name}.png`) }); } };
     const page = await open({ width: 1280, height: 860 });
     const drive = page.getByRole('dialog', { name: '드라이브' }), row = name => drive.locator('.drive-row', { has: page.locator(`strong[title="${name}"]`) });
-    await page.getByRole('button', { name: '드라이브', exact: true }).first().click(); await row('프로젝트').waitFor(); await shot(page, 'drive-root');
+    await openDrive(page); await row('프로젝트').waitFor(); await shot(page, 'drive-root');
     // A real drag of a file onto a folder, then of two selected items at once.
     await row('loose.txt').dragTo(row('프로젝트')); await row('loose.txt').waitFor({ state: 'detached' });
     assert.ok(names(await list(project.id)).includes('loose.txt'));
@@ -139,7 +141,7 @@ try {
     for (let i = 0; i < 40 && (await json(`/api/drive/scope?conversation=${chatId}`)).folder; i++) await delay(50);
     assert.equal((await json(`/api/drive/scope?conversation=${chatId}`)).folder, null);
     // Phone.
-    const phone = await open({ width: 390, height: 844 }, { isMobile: true, hasTouch: true }); await phone.locator('.mobile-menu').tap(); await phone.getByRole('button', { name: '드라이브', exact: true }).first().tap(); await phone.locator('.drive-row').first().waitFor(); await shot(phone, 'phone-drive');
+    const phone = await open({ width: 390, height: 844 }, { isMobile: true, hasTouch: true }); await phone.locator('.mobile-menu').tap(); await openDrive(phone); await phone.locator('.drive-row').first().waitFor(); await shot(phone, 'phone-drive');
     assert.equal(await phone.evaluate(() => document.querySelector('.drive-dialog').scrollWidth > document.querySelector('.drive-dialog').clientWidth), false, 'nothing is wider than the phone');
     await phone.locator('.drive-row.folder .drive-more').first().tap(); await phone.getByRole('menuitem', { name: '이동' }).tap(); await phone.locator('.folder-tree-row').first().waitFor(); await shot(phone, 'phone-move');
     assert.deepEqual(errors, []);

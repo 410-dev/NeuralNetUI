@@ -50,7 +50,7 @@
 .drive-row .circle-check { flex: 0 0 auto; width: 20px; height: 20px; opacity: .45; transition: opacity .16s, background .16s; }
 .drive-row:hover .circle-check, .drive-row .circle-check:focus-visible, .drive-row .circle-check.selected { opacity: 1; }
 .drive-open { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 12px; padding: 7px 8px; background: transparent; color: inherit; text-align: left; }
-.drive-mark { flex: 0 0 34px; height: 34px; display: grid; place-items: center; overflow: hidden; border-radius: 9px; background: rgba(255,255,255,.055); color: var(--muted); }
+.drive-mark { flex: 0 0 34px; height: 34px; display: grid; place-items: center; overflow: hidden; border-radius: var(--radius-media); background: rgba(255,255,255,.055); color: var(--muted); }
 .drive-row.folder .drive-mark { color: var(--accent-bright); }
 .drive-mark img { width: 100%; height: 100%; object-fit: cover; }
 .drive-name { min-width: 0; display: grid; gap: 2px; }
@@ -68,10 +68,10 @@
 .drive-foot > :nth-child(2) { flex: 1 1 auto; min-width: 0; }
 .drive-foot button { display: flex; align-items: center; gap: 6px; height: 30px; padding: 0 11px; border-radius: var(--radius-pill); background: transparent; color: var(--muted); font-size: 12px; transition: background .16s, color .16s; }
 .drive-foot button:hover { background: rgba(255,255,255,.07); color: var(--text); }
-.drive-ghost { position: fixed; top: -200px; left: 0; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 9px 15px; border-radius: 12px; background: #2b2b33; color: white; font-size: 13px; }
+.drive-ghost { position: fixed; top: -200px; left: 0; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 9px 15px; border-radius: var(--radius-xs); background: #2b2b33; color: white; font-size: 13px; }
 .drive-menu { position: fixed; z-index: 5; min-width: 184px; display: grid; gap: 2px; padding: 6px; border: 1px solid var(--border-strong); border-radius: var(--radius-md); background: #202026; box-shadow: var(--shadow); animation: drive-menu-in .16s var(--ease-out) both; transform-origin: top right; }
 @keyframes drive-menu-in { from { opacity: 0; transform: scale(.95) translateY(-4px); } to { opacity: 1; transform: none; } }
-.drive-menu > * { display: flex; align-items: center; gap: 10px; height: 36px; padding: 0 12px; border-radius: 13px; background: transparent; color: var(--text); font-size: 13px; text-decoration: none; transition: background .14s; }
+.drive-menu > * { display: flex; align-items: center; gap: 10px; height: 36px; padding: 0 12px; border-radius: var(--radius-xs); background: transparent; color: var(--text); font-size: 13px; text-decoration: none; transition: background .14s; }
 .drive-menu > :hover, .drive-menu > :focus-visible { background: rgba(255,255,255,.08); }
 .drive-menu .danger { color: var(--danger-text); }
 
