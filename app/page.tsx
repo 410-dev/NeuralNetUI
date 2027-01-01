@@ -596,19 +596,22 @@ export default function Home() {
     return () => { stopped = true; window.clearInterval(timer); window.removeEventListener("focus", focus); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [config.account?.id, conversation?.id, conversation?.temporary, agentOpen, vmConnectionId]);
+  const [drive, setDrive] = useState<{ folder: string | null } | null>(null);
+  const driveOver = drive !== null;
   // While the agent is open: follow its state, and tell the server this device is looking so it does not push here.
   useEffect(() => {
     if (!agentOpen) return;
     const deviceId = (() => { try { const saved = localStorage.getItem("neural-device-id"); if (saved) return saved; const created = uid("device"); localStorage.setItem("neural-device-id", created); return created; } catch { return "browser"; } })();
     const report = (visible: boolean) => fetch("/api/agent/presence", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ deviceId, visible }), keepalive: true }).catch(() => undefined);
-    const visible = () => document.visibilityState === "visible";
+    // Under the drive the agent is not being looked at, so its notifications still come.
+    const visible = () => document.visibilityState === "visible" && !driveOver;
     const poll = window.setInterval(() => { if (visible()) agentSyncRef.current(); }, 3000);
     const heartbeat = window.setInterval(() => { if (visible()) void report(true); }, 20_000);
     const onVisibility = () => { void report(visible()); if (visible()) agentSyncRef.current(); };
     void report(visible());
     document.addEventListener("visibilitychange", onVisibility);
     return () => { window.clearInterval(poll); window.clearInterval(heartbeat); document.removeEventListener("visibilitychange", onVisibility); void report(false); };
-  }, [agentOpen]);
+  }, [agentOpen, driveOver]);
   const [storagePickerOpen, setStoragePickerOpen] = useState(false);
   const [chatManagerOpen, setChatManagerOpen] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
@@ -678,7 +681,6 @@ export default function Home() {
    * The drive covers the chat or the agent, which stay as they are underneath (a running reply, an unsent draft). Its
    * address is /?drive=1, or /?drive=<folder>; `under` is the address of what it covers.
    */
-  const [drive, setDrive] = useState<{ folder: string | null } | null>(null);
   const driveRef = useRef(drive), underRef = useRef({ entry: "/", now: "/" });
   driveRef.current = drive;
   useEffect(() => { if (!driveRef.current && driveFolder() === undefined) { const address = window.location.pathname + window.location.search; underRef.current = { entry: address, now: address }; } });
@@ -2171,7 +2173,7 @@ export default function Home() {
           }} />
           <div className="history-heading"><p className="section-label">{c.histories}</p></div>
           <div className="history-list">
-            {visibleHistory.map((item, index) => <HistoryRow key={item.id} item={item} active={item.id === conversation?.id} afterPinned={!item.pinnedAt && index > 0 && Boolean(visibleHistory[index - 1].pinnedAt)} c={c} locale={locale} onOpen={() => loadConversation(item.id)} onPin={() => void toggleHistoryPin(item)} onRename={() => setRenameTarget(item)} onDelete={() => void deleteHistory(item.id)} onDuplicate={() => void duplicateHistory(item.id, copyTitle(item.title, histories.map(chat => chat.title)), true)} onDownload={config.userPolicies?.allowChatExport !== false ? () => void downloadHistory(item.id) : undefined} />)}
+            {visibleHistory.map((item, index) => <HistoryRow key={item.id} item={item} active={!drive && item.id === conversation?.id} afterPinned={!item.pinnedAt && index > 0 && Boolean(visibleHistory[index - 1].pinnedAt)} c={c} locale={locale} onOpen={() => loadConversation(item.id)} onPin={() => void toggleHistoryPin(item)} onRename={() => setRenameTarget(item)} onDelete={() => void deleteHistory(item.id)} onDuplicate={() => void duplicateHistory(item.id, copyTitle(item.title, histories.map(chat => chat.title)), true)} onDownload={config.userPolicies?.allowChatExport !== false ? () => void downloadHistory(item.id) : undefined} />)}
             {!visibleHistory.length && <p className="history-empty">{c.historyEmpty}</p>}
             <button className="chat-manager-launch" onClick={()=>{setChatManagerOpen(true);setMobileOpen(false);}}><span>{locale==="ko"?"채팅 관리하기":"Manage chats"}</span></button>
           </div>
