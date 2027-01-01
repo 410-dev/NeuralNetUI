@@ -1,3 +1,4 @@
+import { normalizeSidebarPinned } from "./sidebar-nav.ts";
 import { DEFAULT_APPEARANCE, DEFAULT_LOGIN_APPEARANCE, normalizeAppearance, normalizeLoginAppearance } from "./appearance";
 import { readHiddenModelIds } from "./hidden-models";
 import { DEFAULT_HARNESS_SETTINGS } from "./harness";
@@ -49,6 +50,8 @@ const appearanceSchema = z.object({
   chatBackgroundGlow: z.boolean().default(true),
   lmfShowAllWindows: z.boolean().default(false),
   wrapToolLines: z.boolean().default(false),
+  // Ids this version does not know are dropped rather than refused, so a newer client's choice cannot block saving.
+  sidebarPinned: z.unknown().transform(normalizeSidebarPinned),
   greetings: z.object({
     ko: z.partialRecord(z.enum(["earlyDawn", "morning", "midday", "afternoon", "evening", "night", "lateNight"]), z.array(z.string().max(200)).max(5)).optional(),
     en: z.partialRecord(z.enum(["earlyDawn", "morning", "midday", "afternoon", "evening", "night", "lateNight"]), z.array(z.string().max(200)).max(5)).optional(),
