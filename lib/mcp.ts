@@ -12,6 +12,7 @@ import type { McpAuthType, McpConnection, McpEntitlement, McpToolInfo, McpToolPo
 import type { ModelContentPart } from "./document-processing";
 import { classifyMcpAddress, describeMcpFailure, mcpStorageLink, mcpToolAlias, type McpStorageLink } from "./mcp-utils";
 import { importStreamToStorage } from "./storage-chunk-upload";
+import { saveTarget, type FolderScope } from "./drive-tree";
 import { configureOAuthNetwork, McpOAuthError, oauthAccessToken, readOAuthConfig, type McpOAuthConfig } from "./mcp-oauth";
 import { mcpOAuthPreset } from "./mcp-oauth-presets";
 import { TOOL_DEFINITION_MODES, type ToolDefinitionMode } from "./mcp-tool-definitions";
@@ -297,21 +298,24 @@ export async function mcpConnectionBindings(userId: string, connectionId: string
 
 export type McpToolProgress = { stage: "tool" | "storage"; progress: number; total?: number; message?: string; name?: string };
 
+/** What the chat behind a call allows: the storage folder it was given, and the chat itself (its attachments). */
+export type ToolSession = { folder?: FolderScope; conversationId?: string };
+
 /**
  * Runs one MCP tool call. The connection's timeout is a limit on silence, not on total time: every progress
  * notification from the server restarts it, so a long download that keeps reporting is never cut off. Files the
  * server marks for saving (see mcpStorageLink) are then streamed into the caller's private storage the same way.
  */
-export async function executeMcpTool(userId: string, binding: McpToolBinding, args: unknown, signal?: AbortSignal, onProgress?: (update: McpToolProgress) => void, elicit?: (request: ElicitationRequest) => Promise<ElicitationAnswer>): Promise<{ result: unknown; content?: ModelContentPart[] }> {
+export async function executeMcpTool(userId: string, binding: McpToolBinding, args: unknown, signal?: AbortSignal, onProgress?: (update: McpToolProgress) => void, elicit?: (request: ElicitationRequest) => Promise<ElicitationAnswer>, session: ToolSession = {}): Promise<{ result: unknown; content?: ModelContentPart[] }> {
   const row = ownedRow(userId, binding.connectionId);
   if (row.kind !== "vm") assertEntitled(userId);
   if (!row.enabled) throw new AuthError("이 MCP 연결은 비활성화되어 있습니다.", 403);
-  if (row.kind === "vm") return recordedCall(row.id, binding.toolName, () => runMcpTool(row, userId, binding, args, signal, onProgress, elicit), output => (output.result as { isError?: unknown } | undefined)?.isError === true);
-  return runMcpTool(row, userId, binding, args, signal, onProgress, elicit);
+  if (row.kind === "vm") return recordedCall(row.id, binding.toolName, () => runMcpTool(row, userId, binding, args, signal, onProgress, elicit, session), output => (output.result as { isError?: unknown } | undefined)?.isError === true);
+  return runMcpTool(row, userId, binding, args, signal, onProgress, elicit, session);
 }
 
-async function runMcpTool(row: McpRow, userId: string, binding: McpToolBinding, args: unknown, signal?: AbortSignal, onProgress?: (update: McpToolProgress) => void, elicit?: (request: ElicitationRequest) => Promise<ElicitationAnswer>): Promise<{ result: unknown; content?: ModelContentPart[] }> {
-  if (row.kind === "vm" && isVmFileTool(binding.toolName)) return runVmFileTool(userId, binding.toolName, (args && typeof args === "object" ? args : {}) as Record<string, unknown>, signal ?? AbortSignal.timeout(row.tool_timeout_seconds * 1000), message => onProgress?.({ stage: "storage", progress: 0, message }));
+async function runMcpTool(row: McpRow, userId: string, binding: McpToolBinding, args: unknown, signal?: AbortSignal, onProgress?: (update: McpToolProgress) => void, elicit?: (request: ElicitationRequest) => Promise<ElicitationAnswer>, session: ToolSession = {}): Promise<{ result: unknown; content?: ModelContentPart[] }> {
+  if (row.kind === "vm" && isVmFileTool(binding.toolName)) return runVmFileTool(userId, binding.toolName, (args && typeof args === "object" ? args : {}) as Record<string, unknown>, signal ?? AbortSignal.timeout(row.tool_timeout_seconds * 1000), message => onProgress?.({ stage: "storage", progress: 0, message }), session);
   const timeoutMs = (row.tool_timeout_seconds || DEFAULT_MCP_TOOL_TIMEOUT_SECONDS) * 1000;
   const response = await talkToServer(row.url, signal, async () => {
     // Google's Workspace servers: stateless calls, with the person approving data access when the server asks.
@@ -343,7 +347,7 @@ async function runMcpTool(row: McpRow, userId: string, binding: McpToolBinding, 
   for (const part of response.content || []) {
     const link = mcpStorageLink(part, row.url);
     if (link) {
-      const saved = await saveLinkToStorage(row, userId, link, timeoutMs, signal, onProgress);
+      const saved = await saveLinkToStorage(row, userId, link, timeoutMs, signal, onProgress, session.folder);
       content.push({ type: "text", text: saved.text }); summaries.push(saved.summary);
     }
     else if (part.type === "text") {
@@ -371,15 +375,16 @@ function formatBytes(bytes: number) {
  * no data arrives for the connection's timeout (at least a minute). A failed transfer leaves nothing in storage. The
  * server's copy is deleted after a successful save.
  */
-async function saveLinkToStorage(row: McpRow, userId: string, link: McpStorageLink, toolTimeoutMs: number, signal: AbortSignal | undefined, onProgress?: (update: McpToolProgress) => void) {
+async function saveLinkToStorage(row: McpRow, userId: string, link: McpStorageLink, toolTimeoutMs: number, signal: AbortSignal | undefined, onProgress?: (update: McpToolProgress) => void, scope?: FolderScope) {
   const headers: Record<string, string> = row.auth_type === "none" || !row.credential ? {} : { authorization: `Bearer ${row.credential}` };
   try {
+    const folder = saveTarget(userId, scope);
     await assertNetworkTarget(userId, link.url);
     const response = await fetch(link.url, { headers, redirect: "error", ...(signal ? { signal } : {}) });
     if (!response.ok || !response.body) { await response.body?.cancel().catch(() => undefined); throw new Error(`The MCP server answered ${response.status} for the file.`); }
     let reported = 0;
     const stored = await importStreamToStorage({
-      userId, name: link.name, size: link.size, ...(link.sha256 ? { sha256: link.sha256 } : {}), body: response.body,
+      userId, name: link.name, size: link.size, ...(folder ? { folder } : {}), ...(link.sha256 ? { sha256: link.sha256 } : {}), body: response.body,
       idleTimeoutMs: Math.max(60_000, toolTimeoutMs), ...(signal ? { signal } : {}),
       onProgress: received => { const now = Date.now(); if (now - reported < 1000 && received < link.size) return; reported = now; onProgress?.({ stage: "storage", progress: received, total: link.size, name: link.name }); },
     });

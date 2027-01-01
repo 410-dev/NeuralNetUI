@@ -2,6 +2,7 @@ import type { ModelContentPart } from "../document-processing.ts";
 import type { AppConfig, ChatWaitPhase, Locale, ModelConfig, ToolEvent, UserRole } from "../types.ts";
 import type { ToolOptions, ToolProviderManifest } from "./catalog.ts";
 import type { ToolState } from "./state.ts";
+import type { FolderScope } from "../drive-tree.ts";
 
 /**
  * One function a provider offers, in the shape of an MCP `Tool`. Built-in and installed providers both describe
@@ -63,6 +64,11 @@ export interface ToolRequestContext {
   scheduledRun?: { scheduleId: string; runId: string };
   /** The model and reasoning preset the chat chose for this reply (a scheduled task made here can keep them). */
   selection?: { modelId: string; reasoningPresetId?: string };
+  /**
+   * The storage folder this session was given (the "storage" provider's `folder`), set by resolveTools for every provider.
+   * Anything that reads or saves stored files must stay inside it; see saveTarget and scopeRoot in lib/drive-tree.ts.
+   */
+  storageFolder?: FolderScope;
   /** The tool switches this request runs with (a scheduled task made here keeps them for its runs). */
   toolState?: ToolState;
 }

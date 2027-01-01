@@ -7,6 +7,8 @@ import { TextDialog } from "./text-dialog";
 import { useMessageDialog } from "./message-dialog";
 import { HistorySearch } from "./history-search";
 import { StorageManager } from "./storage-manager";
+import { DriveExplorer } from "./drive";
+import { ChatFolderChip, FolderScopeDialog, FolderScopeRow } from "./folder-scope";
 import { ChatManager } from "./chat-manager";
 import { AdminConversationsDialog, AdminFilesDialog } from "./admin-user-audit";
 import { ImageLightbox } from "./image-lightbox";
@@ -46,7 +48,7 @@ import { formatTokenCount } from "@/lib/harness";
 import { applyContextState, isSummarized, normalizeContextState, withoutContentOverride, type ContextState } from "@/lib/context-state";
 import { parseCompactCommand, slashSuggestions, type CompactCommand } from "@/lib/compact-command";
 import { ContextView } from "./context-view";
-import { clearFunctionSelections, DEFAULT_TOOL_STATE, enabledProviderCount, normalizeToolState, resolveProviderState, setProviderEnabled, setProviderFunctions, setProviderOption, type ToolState } from "@/lib/tools/state";
+import { clearFunctionSelections, DEFAULT_TOOL_STATE, enabledProviderCount, normalizeToolState, resolveProviderState, setProviderEnabled, setProviderFunctions, setProviderOption, setStorageFolder, type StorageFolder, type ToolState } from "@/lib/tools/state";
 import { SectionTitle } from "./section-title";
 import { SelectMenu, usePopoverPresence } from "./select-menu";
 import { NeuralMark } from "./neural-mark";
@@ -65,7 +67,7 @@ import { ScrollText, Globe, UserPlus,
   Search, Server, Settings2, SlidersHorizontal, Square, Trash2, UserRound, X, Globe2, Link2,
   Braces, Layers, LogOut, Users, ShieldCheck, Clock3, MapPin, ListChecks, MessageCircle, Wrench, LocateFixed, Power, Upload, HardDrive,
   Palette, PanelLeftClose, PanelLeftOpen, Pin, PinOff, Repeat2, Settings, Type, Zap, MessageSquareDashed, Save, Minimize2, Eye, EyeOff, Keyboard, DatabaseBackup, Gauge, Cable, Code2, Unlock,
-  RotateCcw, Video, LockKeyhole, ShieldAlert, Bot, BellRing, Monitor , LayoutTemplate, Sparkles, MessagesSquare, AlarmClock, CalendarClock } from "lucide-react";
+  RotateCcw, FolderOpen, Video, LockKeyhole, ShieldAlert, Bot, BellRing, Monitor , LayoutTemplate, Sparkles, MessagesSquare, AlarmClock, CalendarClock } from "lucide-react";
 import { Children, cloneElement, Fragment, createContext, CSSProperties, FormEvent, isValidElement, KeyboardEvent, MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent, ReactNode, WheelEvent as ReactWheelEvent, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import ReactMarkdown from "react-markdown";
@@ -146,12 +148,12 @@ const uid = createClientId;
 const now = () => new Date().toISOString();
 const titleFrom = (text: string) => text.trim().split(/\s+/).slice(0, 7).join(" ").slice(0, 58) || "New chat";
 /** The composer's tool menu: every provider offered to this account and this chat's switches for them. */
-type ToolMenu = { state: ToolState; providers: ToolProviderManifest[]; setEnabled: (manifest: ToolProviderManifest, value: boolean) => void; setOption: (manifest: ToolProviderManifest, key: string, value: boolean | number) => void; setFunctions: (manifest: ToolProviderManifest, names: string[]) => void };
+type ToolMenu = { state: ToolState; providers: ToolProviderManifest[]; setEnabled: (manifest: ToolProviderManifest, value: boolean) => void; setOption: (manifest: ToolProviderManifest, key: string, value: boolean | number) => void; setFunctions: (manifest: ToolProviderManifest, names: string[]) => void; pickFolder: () => void; setFolder: (folder: StorageFolder | undefined) => void };
 /** Cancels one running tool call in the open chat (the reply continues without its result). */
 /** Whether tool records wrap long lines unless one is switched on its own (Settings > Appearance). */
 const ToolWrapContext = createContext(false);
 const ToolCancelContext = createContext<((toolCallId: string) => void) | undefined>(undefined);
-const ToolMenuContext = createContext<ToolMenu>({ state: DEFAULT_TOOL_STATE, providers: [], setEnabled: () => undefined, setOption: () => undefined, setFunctions: () => undefined });
+const ToolMenuContext = createContext<ToolMenu>({ state: DEFAULT_TOOL_STATE, providers: [], setEnabled: () => undefined, setOption: () => undefined, setFunctions: () => undefined, pickFolder: () => undefined, setFolder: () => undefined });
 /** On a phone a settings list and its editor take turns on screen; choosing an item opens its editor. */
 /** Phones: opens (or closes) one list item's editor as its own screen, titled with the item's name. */
 const SettingsDetailContext = createContext<(open: boolean, title?: string) => void>(() => undefined);
@@ -644,7 +646,7 @@ export default function Home() {
   /** Tool switches and options are account preferences: apply locally, then save the batched change. */
   const changeSavedTool = (next: ToolState, id: string) => {
     setToolState(next);
-    const { functions: _functions, ...saved } = next.providers[id] || { enabled: false };
+    const { functions: _functions, folder: _folder, ...saved } = next.providers[id] || { enabled: false };
     pendingToolsRef.current = { ...pendingToolsRef.current, [id]: saved };
     window.clearTimeout(toolSaveTimerRef.current);
     toolSaveTimerRef.current = window.setTimeout(() => {
@@ -658,7 +660,28 @@ export default function Home() {
     setOption: (manifest, key, value) => changeSavedTool(setProviderOption(toolState, manifest, key, value), manifest.id),
     // Narrowing a provider's functions applies to this chat only and is not saved.
     setFunctions: (manifest, names) => setToolState(current => setProviderFunctions(current, manifest.id, names, manifest.defaultEnabled)),
+    pickFolder: () => setFolderPickerOpen(true), setFolder: folder => void changeChatFolder(folder),
   };
+  const [driveOpen, setDriveOpen] = useState(false), [folderPickerOpen, setFolderPickerOpen] = useState(false);
+  const storageFolder = toolState.providers.storage?.folder;
+  /** The storage folder belongs to the open chat. The server keeps it; before the first message it goes along with that. */
+  async function changeChatFolder(folder: StorageFolder | undefined, chatId = conversation?.id) {
+    const previous = storageFolder;
+    setToolState(current => setStorageFolder(current, folder));
+    const storage = offeredTools.find(manifest => manifest.id === "storage");
+    if (folder && storage && !resolveProviderState(toolState, storage).enabled) changeSavedTool(setStorageFolder(setProviderEnabled(toolState, "storage", true), folder), "storage");
+    if (!chatId) return;
+    try { await readApiResponse(await fetch("/api/drive/scope", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ conversationId: chatId, folder: folder ?? null }) }), locale); }
+    catch (caught) { if (pendingConversationIdRef.current === chatId) setToolState(current => setStorageFolder(current, previous)); setError(caught instanceof Error ? caught.message : String(caught)); }
+  }
+  // An opened chat brings its own folder. A chat without one changes nothing here: opening it already cleared the last one.
+  useEffect(() => {
+    const chatId = conversation?.id; if (!chatId || agentOpen) return;
+    const controller = new AbortController();
+    void fetch(`/api/drive/scope?conversation=${encodeURIComponent(chatId)}`, { cache: "no-store", signal: controller.signal }).then(response => response.ok ? response.json() : undefined)
+      .then((body?: { folder: StorageFolder | null }) => { if (body?.folder) setToolState(current => setStorageFolder(current, body.folder!)); }).catch(() => undefined);
+    return () => controller.abort();
+  }, [conversation?.id, agentOpen]);
   const [renderedMessageCount, setRenderedMessageCount] = useState(60);
   const [queuedPrompts, setQueuedPrompts] = useState<QueuedPrompt[]>([]);
   const abortRef = useRef<AbortController | null>(null);
@@ -713,7 +736,7 @@ export default function Home() {
       .then(async ([next, stored]: [PublicConfig, { conversations: ConversationSummary[] }]) => {
         setConfig(next);
         void showAuditNotices(next.preferences.language === "ko");
-        setToolState(normalizeToolState(next.preferences.enabledTools));
+        setToolState(current => setStorageFolder(normalizeToolState(next.preferences.enabledTools), current.providers.storage?.folder));
         setHistories(stored.conversations || []);
         const visible = next.models.filter((model) => model.visible !== false&&(next.planModelIds.includes(model.id)||next.planModelIds.includes(model.sourceModel)));
         const first = visible.find((model) => model.id === next.preferences.defaultModelId) || visible[0];
@@ -2089,6 +2112,7 @@ export default function Home() {
           </div>
           <div className="new-chat-halo"><button className="pill-button primary-nav" title={c.newChat} aria-label={c.newChat} onClick={() => newChat()}><MessageSquarePlus size={19} /> <span>{c.newChat}</span></button></div>
           <button className="pill-button" title={c.search} aria-label={c.search} onClick={() => setSearching(true)}><Search size={18} /> <span>{c.search}</span></button>
+          <button className="pill-button drive-nav" title={locale === "ko" ? "드라이브" : "Drive"} aria-label={locale === "ko" ? "드라이브" : "Drive"} onClick={() => { setDriveOpen(true); setMobileOpen(false); }}><FolderOpen size={18} /> <span>{locale === "ko" ? "드라이브" : "Drive"}</span></button>
           <button className="pill-button" title={c.storageManager} aria-label={c.storageManager} onClick={() => { setStorageOpen(true); setMobileOpen(false); }}><HardDrive size={18} /> <span>{c.storageManager}</span></button>
           <button className={`pill-button ${agentOpen ? "active" : ""}`} title={c.agent} aria-label={c.agent} aria-pressed={agentOpen} onClick={() => { openAgent(); setMobileOpen(false); }}><Bot size={18} /> <span>{c.agent}</span></button>
           <button className={`pill-button schedules-nav ${schedulesOpen ? "active" : ""}`} title={locale === "ko" ? "예약 작업" : "Scheduled tasks"} aria-label={locale === "ko" ? "예약 작업" : "Scheduled tasks"} onClick={() => { setSchedulesOpen({}); setMobileOpen(false); }}><AlarmClock size={18} /> <span>{locale === "ko" ? "예약 작업" : "Scheduled tasks"}</span>{schedulePulse.activeTotal > 0 && <em className="nav-count">{schedulePulse.activeTotal}</em>}</button>
@@ -2159,6 +2183,8 @@ export default function Home() {
       {schedulesOpen && <ScheduledTasksManager ko={locale === "ko"} onClose={() => setSchedulesOpen(null)} chats={histories} models={configuredVisibleModels} currentConversationId={conversation && !conversation.temporary && !agentOpen ? conversation.id : undefined} currentModelId={selectedModel?.id} focusId={schedulesOpen.focusId} focusConversationId={schedulesOpen.focusConversationId} onOpenConversation={id => void loadConversation(id)} onCountChange={active => setSchedulePulse(current => ({ ...current, activeTotal: active }))} />}
       {computerOpen && <ComputerDashboard ko={locale === "ko"} onClose={() => setComputerOpen(false)} onSettings={() => { setComputerOpen(false); setSettingsTab("computer"); setSettingsOpen(true); }} />}
       {storageOpen && <StorageManager ko={locale === "ko"} onClose={() => setStorageOpen(false)} onOpenConversation={id=>void loadConversation(id)} onConversationsChanged={()=>void managedChatsChanged()} />}
+      {driveOpen && <DriveExplorer ko={locale === "ko"} onClose={() => setDriveOpen(false)} onOpenConversation={id=>void loadConversation(id)} onConversationsChanged={()=>void managedChatsChanged()} onUseInChat={folder => { setDriveOpen(false); if (agentOpen) newChat(); void changeChatFolder({ id: folder.id, access: "write" }, agentOpen ? "" : conversation?.id); }} />}
+      {folderPickerOpen && <FolderScopeDialog ko={locale === "ko"} value={storageFolder} onChange={folder => void changeChatFolder(folder)} onClose={() => setFolderPickerOpen(false)} />}
       {storagePickerOpen && <StorageManager ko={locale === "ko"} selectMode maxSelectable={Math.max(0,config.toolSettings.maxAttachmentsPerMessage-draftAttachments.length)} onSelect={attachStoredFiles} onClose={() => setStoragePickerOpen(false)} />}
       {chatManagerOpen&&<ChatManager
         ko={locale==="ko"}
@@ -2365,6 +2391,7 @@ function Composer(props: { hideTools?: boolean; lmfCache?: { expiresAt: number; 
         </div>
         {attachments.length > 0 && <small className="attachment-count">{attachments.length} {c.imagesAttached}</small>}
         {!props.hideTools && activeToolCount > 0 && <small className="enabled-tools"><Wrench size={11} />{activeToolCount}</small>}
+        {!props.hideTools && toolMenu.state.providers.storage?.folder && <ChatFolderChip ko={locale === "ko"} value={toolMenu.state.providers.storage.folder} onOpen={toolMenu.pickFolder} onClear={() => toolMenu.setFolder(undefined)} />}
         {!props.hideTools && activeSkillCount > 0 && <small className="enabled-tools"><Sparkles size={11} />{activeSkillCount}</small>}
       </div>
       <div className="composer-field">
@@ -2444,8 +2471,8 @@ function OptionNumber({ field, value, locale, onChange }: { field: Extract<ToolO
  * provider and a fold with its options and functions. MCP functions are listed from the server when first unfolded.
  */
 function ToolProviderEntry({ manifest, c, locale }: { manifest: ToolProviderManifest; c: CopySet; locale: Locale }) {
-  const { state, setEnabled, setOption, setFunctions } = useContext(ToolMenuContext);
-  const { enabled, options, functions: selectedNames } = resolveProviderState(state, manifest);
+  const { state, setEnabled, setOption, setFunctions, pickFolder, setFolder } = useContext(ToolMenuContext);
+  const { enabled, options, functions: selectedNames, folder } = resolveProviderState(state, manifest);
   const connectionId = manifest.origin === "user" && manifest.id.startsWith("mcp:") ? manifest.id.slice(4) : undefined;
   const [open, setOpen] = useState(false), [remote, setRemote] = useState<McpToolInfo[]>(), [loading, setLoading] = useState(false), [error, setError] = useState("");
   useEffect(() => {
@@ -2463,10 +2490,12 @@ function ToolProviderEntry({ manifest, c, locale }: { manifest: ToolProviderMani
   const functionSwitches = Boolean(connectionId) || manifest.functions.length > 1;
   const Icon = MENU_TOOL_ICONS[manifest.icon] || Wrench;
   const label = manifest.label[locale];
-  const booleanOptions = (manifest.options || []).filter(field => field.kind === "boolean");
+  // With a folder, the folder's own access replaces the switches for the whole storage.
+  const booleanOptions = (manifest.options || []).filter(field => field.kind === "boolean").filter(() => !folder);
   return <div className={`mcp-composer-entry tool-provider-entry ${open ? "open" : ""}`}>
     <div className="tool-toggle-row"><Icon size={17} /><span><strong>{label}</strong><small>{manifest.description[locale]}</small></span><button className="mcp-session-fold" type="button" aria-label={locale === "ko" ? `${label} 세부 항목 펼치기` : `Expand ${label} details`} aria-expanded={open} onClick={() => setOpen(value => !value)}><ChevronDown size={15} /></button><button type="button" role="switch" aria-label={label} aria-checked={enabled} className={`toggle ${enabled ? "on" : ""}`} onClick={() => setEnabled(manifest, !enabled)}><i /></button></div>
     <Collapse open={open} lazy><div className="mcp-session-tools">
+      {manifest.id === "storage" && <FolderScopeRow ko={locale === "ko"} value={folder} onOpen={pickFolder} onClear={() => setFolder(undefined)} />}
       {booleanOptions.map(field => {
         const value = options[field.key] === true;
         const paired = manifest.options?.find(other => other.kind === "integer" && other.pairedWith === field.key);
@@ -2474,8 +2503,8 @@ function ToolProviderEntry({ manifest, c, locale }: { manifest: ToolProviderMani
           {paired?.kind === "integer" ? <OptionNumber field={paired} value={Number(options[paired.key])} locale={locale} onChange={value => setOption(manifest, paired.key, value)} /> : <span />}
           <button type="button" role="switch" aria-label={field.label[locale]} aria-checked={value} className={`toggle ${value ? "on" : ""}`} onClick={() => setOption(manifest, field.key, !value)}><i /></button></div>;
       })}
-      {(manifest.options || []).flatMap(field => field.kind === "integer" && !field.pairedWith ? [field] : []).map(field =>
-        <div className="tool-option-row" key={field.key}><span><strong>{field.label[locale]}</strong><small>{field.min}–{field.max}</small></span><OptionNumber field={field} value={Number(options[field.key])} locale={locale} onChange={value => setOption(manifest, field.key, value)} /><span /></div>)}
+      {(manifest.options || []).flatMap(field => field.kind === "integer" && (!field.pairedWith || folder?.access === "write") ? [field] : []).map(field =>
+        <div className="tool-option-row" key={field.key}><span><strong>{field.pairedWith ? (locale === "ko" ? "새 파일 한도" : "New file limit") : field.label[locale]}</strong><small>{field.min}–{field.max}</small></span><OptionNumber field={field} value={Number(options[field.key])} locale={locale} onChange={value => setOption(manifest, field.key, value)} /><span /></div>)}
       {loading && <p><LoaderCircle className="spin" size={14} />{locale === "ko" ? "도구를 불러오는 중" : "Loading tools"}</p>}
       {error && <p className="error">{error}</p>}
       {listed.map(item => {

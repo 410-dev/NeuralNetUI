@@ -6,6 +6,7 @@ import { pipeline } from "node:stream/promises";
 import type { Tool } from "@modelcontextprotocol/client";
 import { dataDir, db } from "./database";
 import { readUpload, remainingStorageBytes, saveHostFile } from "./uploads";
+import { fileInside, saveTarget, scopeRoot, type FolderScope } from "./drive-tree";
 import { vmBaseUrl, vmConnection, vmFetch, vmHeaders } from "./vm";
 
 /** Tools NeuralNetUI adds to the virtual computer's own: moving files between it and the account's private storage. */
@@ -20,13 +21,14 @@ export const isVmFileTool = (name: string) => VM_FILE_TOOLS.some(tool => tool.na
 
 const formatBytes = (bytes: number) => bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixed(2)} GB` : bytes >= 1024 ** 2 ? `${(bytes / 1024 ** 2).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
 
-export async function runVmFileTool(userId: string, name: string, args: Record<string, unknown>, signal: AbortSignal, onProgress?: (message: string) => void) {
+export async function runVmFileTool(userId: string, name: string, args: Record<string, unknown>, signal: AbortSignal, onProgress?: (message: string) => void, session: { folder?: FolderScope; conversationId?: string } = {}) {
   const vm = vmConnection(userId);
   if (!vm) throw new Error("No virtual computer is connected.");
   const base = vmBaseUrl(vm.url);
   if (name === "copy_to_storage") {
     const source = String(args.path || "").trim();
     if (!source) throw new Error("A path is required.");
+    const folder = saveTarget(userId, session.folder);
     const limit = remainingStorageBytes(userId);
     if (limit <= 0) throw new Error("Private storage is full.");
     const response = await vmFetch(vm)(`${base}/files?path=${encodeURIComponent(source)}`, { headers: vmHeaders(vm), signal });
@@ -44,15 +46,18 @@ export async function runVmFileTool(userId: string, name: string, args: Record<s
         const now = Date.now(); if (now - shown > 1000) { shown = now; onProgress?.(`${formatBytes(received)}${size ? ` / ${formatBytes(size)}` : ""}`); }
       });
       await pipeline(counted, createWriteStream(file, { mode: 0o600 }));
-      const stored = await saveHostFile(file, userId, String(args.filename || "").trim() || path.posix.basename(source));
+      const stored = await saveHostFile(file, userId, String(args.filename || "").trim() || path.posix.basename(source), folder);
       return { result: { type: "saved_to_storage", id: stored.metadata.id, name: stored.metadata.name, size: received, url: stored.metadata.url }, content: [{ type: "text" as const, text: `Saved "${stored.metadata.name}" (${formatBytes(received)}) to the user's private storage. Link for the user: ${stored.markdown}` }] };
     } finally { await fs.rm(work, { recursive: true, force: true }).catch(() => undefined); }
   }
   if (name === "copy_from_storage") {
     const wanted = String(args.file || "").trim(), destination = String(args.path || "").trim();
     if (!wanted || !destination) throw new Error("A file and a destination path are required.");
-    const row = db.prepare("SELECT id FROM uploads WHERE user_id = ? AND deleted_at IS NULL AND (id = ? OR name = ?) ORDER BY created_at DESC LIMIT 1").get(userId, wanted, wanted) as { id: string } | undefined;
-    if (!row) throw new Error(`No file "${wanted}" in private storage.`);
+    // With a folder, only its files and the files attached to this very chat can be copied.
+    const root = session.folder && scopeRoot(userId, session.folder);
+    const attached = (id: string) => Boolean(session.conversationId && db.prepare("SELECT 1 FROM message_attachments a JOIN messages m ON m.id = a.message_id WHERE a.upload_id = ? AND m.conversation_id = ?").get(id, session.conversationId));
+    const row = (db.prepare("SELECT id FROM uploads WHERE user_id = ? AND deleted_at IS NULL AND (id = ? OR name = ?) ORDER BY created_at DESC").all(userId, wanted, wanted) as Array<{ id: string }>).find(item => !root || fileInside(userId, item.id, root.id) || attached(item.id));
+    if (!row) throw new Error(root ? `No file "${wanted}" in the storage folder "${root.name}" or this chat's attachments.` : `No file "${wanted}" in private storage.`);
     const stored = await readUpload(row.id, userId);
     const stat = await fs.stat(stored.paths.original);
     onProgress?.(formatBytes(stat.size));

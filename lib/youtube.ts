@@ -5,6 +5,7 @@ import path from "node:path";
 import { dataDir } from "./database.ts";
 import { describeTarget, executableName, fileExists, readExecutableTarget, runExecutable, targetMatchesHost, toolsDir } from "./managed-binaries.ts";
 import { remainingStorageBytes, saveHostFile } from "./uploads.ts";
+import type { FolderTarget } from "./drive-tree.ts";
 import {
   chooseTrack, estimatedSize, formatSelector, infoHeader, languagesSummary, page, parseSubtitles, pickFormat, SubtitleError, transcriptText, videoUrl, type VideoInfo,
 } from "./youtube-subtitles.ts";
@@ -205,7 +206,7 @@ async function folderSize(dir: string): Promise<number> {
  * Downloads a video into private storage. The limit is the smaller of what is left in the account's storage and the
  * harness's per-video cap; the download stops as soon as its files pass it, and nothing is kept then.
  */
-export async function downloadYoutubeVideo(input: { userId: string; url: string; maxHeight?: number; settings: YoutubeSettings; signal: AbortSignal; onProgress?: (message: string, progress?: number, total?: number) => void }) {
+export async function downloadYoutubeVideo(input: { userId: string; url: string; maxHeight?: number; settings: YoutubeSettings; signal: AbortSignal; folder?: FolderTarget; onProgress?: (message: string, progress?: number, total?: number) => void }) {
   const { url: canonical } = videoUrl(input.url);
   const remaining = remainingStorageBytes(input.userId);
   const limit = Math.min(remaining, input.settings.maxDownloadMb * 1024 * 1024);
@@ -260,7 +261,7 @@ export async function downloadYoutubeVideo(input: { userId: string; url: string;
     const size = (await fs.stat(file)).size;
     if (size > remainingStorageBytes(input.userId)) throw new SubtitleError(`The video is ${human(size)}, more than the space left in private storage, so it was not saved.`);
     input.onProgress?.("Saving to private storage");
-    const stored = await saveHostFile(file, input.userId, path.basename(file));
+    const stored = await saveHostFile(file, input.userId, path.basename(file), input.folder);
     return {
       text: [`Downloaded: ${info.title || path.basename(file)}`, `Channel: ${info.channel || info.uploader || "(unknown)"}`,
         `Resolution: ${info.resolution || "audio only"}; format: ${info.format_id || "?"}; size: ${human(size)}`,

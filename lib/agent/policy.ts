@@ -25,7 +25,7 @@ export function isReadOnlyCall(providerId: string, functionName: string, args: R
     case "web-search": case "page-visit": case "current-time": case "artifact": return true;
     case "youtube": return functionName !== "download_youtube_video";
     case "scheduled-tasks": return functionName === "scheduled_task_control" || functionName === "list_scheduled_tasks";
-    case "storage": return ["search", "read"].includes(String(args.action || "").toLowerCase());
+    case "storage": return ["search", "read", "list"].includes(String(args.action || "").toLowerCase());
     case "browser": return !WRITE_WORDS.test(functionName.replace(/^browser_/, ""));
     default: return false;
   }

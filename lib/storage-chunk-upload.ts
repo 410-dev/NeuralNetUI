@@ -7,12 +7,13 @@ import type { StoredAttachment } from "./types.ts";
 import { dataDir, db } from "./database.ts";
 import { usedStorageBytes } from "./storage-usage.ts";
 import { readUpload, saveStagedUpload } from "./uploads.ts";
+import { getFolder, requireFolder, type FolderTarget } from "./drive-tree.ts";
 
 export const STORAGE_UPLOAD_CHUNK_BYTES=8*1024*1024;
 const SESSION_TTL_MS=24*60*60*1000;
 const stagingRoot=path.join(dataDir,"storage-upload-staging");
 
-type UploadManifest={id:string;userId:string;name:string;size:number;chunkSize:number;totalChunks:number;createdAt:string;completedUploadId?:string};
+type UploadManifest={id:string;userId:string;name:string;size:number;chunkSize:number;totalChunks:number;createdAt:string;completedUploadId?:string;folderId?:string};
 
 function assertSessionId(id:string){if(!/^[0-9a-f-]{36}$/i.test(id))throw Object.assign(new Error("Upload session not found."),{code:"ENOENT"});}
 const sessionDir=(id:string)=>{assertSessionId(id);return path.join(stagingRoot,id);};
@@ -33,11 +34,12 @@ export async function cleanupStorageUploadSessions(now=Date.now()){
   db.prepare("DELETE FROM storage_upload_sessions WHERE created_at<?").run(new Date(now-SESSION_TTL_MS).toISOString());
 }
 
-export async function beginStorageUpload(input:{name?:unknown;size?:unknown},userId:string){
+export async function beginStorageUpload(input:{name?:unknown;size?:unknown;folderId?:unknown},userId:string){
+  const folderId=input.folderId?requireFolder(userId,String(input.folderId)).id:undefined;
   await cleanupStorageUploadSessions();const name=String(input.name||"").normalize("NFC").replace(/[\u0000-\u001f\u007f]/g,"").replace(/[\\/]+/g,"-").trim().slice(0,240);const size=Number(input.size);
   if(!name||name==="."||name==="..")throw new Error("A valid file name is required.");if(!Number.isSafeInteger(size)||size<0)throw new Error("The file size is not supported.");
   const id=randomUUID(),totalChunks=Math.ceil(size/STORAGE_UPLOAD_CHUNK_BYTES),createdAt=new Date().toISOString();db.transaction(()=>{const account=db.prepare("SELECT storage_quota_bytes AS quota FROM users WHERE id=?").get(userId) as {quota:number}|undefined;if(!account)throw new Error("Storage owner not found.");const used=usedStorageBytes(userId);const pending=(db.prepare("SELECT COALESCE(SUM(size),0) AS bytes FROM storage_upload_sessions WHERE user_id=? AND completed_upload_id IS NULL").get(userId) as {bytes:number}).bytes;if(used+pending+size>account.quota)throw new Error("The selected file exceeds the remaining storage capacity.");db.prepare("INSERT INTO storage_upload_sessions(id,user_id,size,created_at) VALUES(?,?,?,?)").run(id,userId,size,createdAt);})();
-  const manifest:UploadManifest={id,userId,name,size,chunkSize:STORAGE_UPLOAD_CHUNK_BYTES,totalChunks,createdAt};try{await fs.mkdir(sessionDir(id),{recursive:false,mode:0o700});await writeManifest(manifest);return{id,chunkSize:manifest.chunkSize,totalChunks};}catch(error){db.prepare("DELETE FROM storage_upload_sessions WHERE id=? AND user_id=?").run(id,userId);await fs.rm(sessionDir(id),{recursive:true,force:true}).catch(()=>undefined);throw error;}
+  const manifest:UploadManifest={id,userId,name,size,chunkSize:STORAGE_UPLOAD_CHUNK_BYTES,totalChunks,createdAt,...(folderId?{folderId}:{})};try{await fs.mkdir(sessionDir(id),{recursive:false,mode:0o700});await writeManifest(manifest);return{id,chunkSize:manifest.chunkSize,totalChunks};}catch(error){db.prepare("DELETE FROM storage_upload_sessions WHERE id=? AND user_id=?").run(id,userId);await fs.rm(sessionDir(id),{recursive:true,force:true}).catch(()=>undefined);throw error;}
 }
 
 export async function writeStorageUploadChunk(id:string,index:number,userId:string,data:Buffer){
@@ -55,7 +57,8 @@ export async function completeStorageUpload(id:string,userId:string){
   const work=(async()=>{const manifest=await readManifest(id,userId);if(manifest.completedUploadId)return(await readUpload(manifest.completedUploadId,userId)).metadata;
     for(let index=0;index<manifest.totalChunks;index++){const stat=await fs.stat(chunkPath(id,index)).catch(()=>undefined);const expected=index===manifest.totalChunks-1?manifest.size-index*manifest.chunkSize:manifest.chunkSize;if(!stat?.isFile()||stat.size!==expected)throw new Error(`Upload chunk ${index+1} is missing.`);}
     const assembled=path.join(sessionDir(id),"assembled.tmp");await fs.unlink(assembled).catch(()=>undefined);await fs.writeFile(assembled,new Uint8Array(),{mode:0o600,flag:"wx"});
-    try{for(let index=0;index<manifest.totalChunks;index++)await pipeline(createReadStream(chunkPath(id,index)),createWriteStream(assembled,{flags:"a",mode:0o600}));const stat=await fs.stat(assembled);if(stat.size!==manifest.size)throw new Error("The assembled upload size does not match the source file.");const attachment=await saveStagedUpload(assembled,manifest.name,userId,id);await Promise.all(Array.from({length:manifest.totalChunks},(_,index)=>fs.unlink(chunkPath(id,index)).catch(()=>undefined)));return attachment;}finally{await fs.unlink(assembled).catch(()=>undefined);}
+    try{for(let index=0;index<manifest.totalChunks;index++)await pipeline(createReadStream(chunkPath(id,index)),createWriteStream(assembled,{flags:"a",mode:0o600}));const stat=await fs.stat(assembled);if(stat.size!==manifest.size)throw new Error("The assembled upload size does not match the source file.");// The folder may have been deleted meanwhile; the finished upload then lands in the root instead of being lost.
+      const attachment=await saveStagedUpload(assembled,manifest.name,userId,id,manifest.folderId&&getFolder(userId,manifest.folderId)?{folderId:manifest.folderId}:undefined);await Promise.all(Array.from({length:manifest.totalChunks},(_,index)=>fs.unlink(chunkPath(id,index)).catch(()=>undefined)));return attachment;}finally{await fs.unlink(assembled).catch(()=>undefined);}
   })();completionLocks.set(id,work);try{return await work;}finally{completionLocks.delete(id);}
 }
 
@@ -64,6 +67,7 @@ export async function cancelStorageUpload(id:string,userId:string){await readMan
 export type StreamImport = {
   userId: string;
   name: string;
+  folder?: FolderTarget;
   /** Exact size announced by the sender; the transfer must deliver exactly this many bytes. */
   size: number;
   /** Optional hex SHA-256 of the whole file, checked before the file is stored. */
@@ -114,7 +118,7 @@ export async function importStreamToStorage(input: StreamImport): Promise<Stored
     } finally { await file.close(); }
     if (received !== input.size) throw new Error(`The transfer ended early (${received} of ${input.size} bytes).`);
     if (input.sha256 && hash.digest("hex") !== input.sha256.trim().toLowerCase()) throw new Error("The file checksum does not match.");
-    const stored = await saveStagedUpload(staged, input.name, input.userId, session.id);
+    const stored = await saveStagedUpload(staged, input.name, input.userId, session.id, input.folder);
     await fs.rm(sessionDir(session.id), { recursive: true, force: true }).catch(() => undefined);
     return stored;
   } catch (error) {

@@ -5,12 +5,13 @@ import path from "node:path";
 import { sniffRasterMimeType } from "./document-processing.ts";
 import { classifyMcpAddress } from "./mcp-utils.ts";
 import { saveHostFile } from "./uploads.ts";
+import type { FolderTarget } from "./drive-tree.ts";
 
 const MAX_REDIRECTS = 4;
 const DOWNLOAD_TIMEOUT_MS = 120_000;
 const RASTER_EXTENSIONS: Record<string, string> = { "image/png":".png", "image/jpeg":".jpg", "image/webp":".webp", "image/gif":".gif" };
 
-export type UrlImportOptions = { name?: string; limitBytes: number; allowPrivateNetwork: boolean; signal?: AbortSignal };
+export type UrlImportOptions = { name?: string; limitBytes: number; allowPrivateNetwork: boolean; signal?: AbortSignal; folder?: FolderTarget };
 
 /**
  * Check a download target. Link-local, reserved and IPv4-mapped addresses are always refused;
@@ -80,7 +81,7 @@ export async function importUrlToStorage(rawUrl: string, userId: string, options
     const raster = sniffRasterMimeType(Buffer.concat(header).subarray(0, 32));
     let name = String(options.name || "").trim() || responseFilename(response, url) || "download";
     if (raster && !path.extname(name)) name += RASTER_EXTENSIONS[raster] || "";
-    const stored = await saveHostFile(target, userId, name);
+    const stored = await saveHostFile(target, userId, name, options.folder);
     return { ...stored, sourceUrl: url.toString() };
   } finally { await fs.rm(workDir, { recursive: true, force: true }).catch(() => undefined); }
 }
