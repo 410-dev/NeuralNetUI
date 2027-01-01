@@ -9,13 +9,13 @@ export const dynamic = "force-dynamic";
 export async function POST(request: Request) {
   try {
     const user = requireUser(request);
-    const body = await request.json() as { modelId?: string; aliasBaseModelId?: string; tools?: unknown; conversationId?: string; clientContext?: { timeZone?: string; locale?: string; language?: string } };
+    const body = await request.json() as { modelId?: string; aliasBaseModelId?: string; tools?: unknown; conversationId?: string; personalization?: unknown; temporary?: boolean; clientContext?: { timeZone?: string; locale?: string; language?: string } };
     if (!body.modelId) return Response.json({ error: "modelId is required." }, { status: 400 });
     const owner = body.conversationId ? agentConversation(body.conversationId) : undefined;
     // The agent's main chat uses the agent's own prompt and tool switches, not the composer's.
     const agent = owner?.userId === user.id && owner.kind === "main" ? (await import("@/lib/agent/runtime")).agentRequestShape(user.id) : undefined;
     const value = await estimateRequestOverhead(user.id, user.role, {
-      modelId: body.modelId, aliasBaseModelId: body.aliasBaseModelId, tools: body.tools, conversationId: body.conversationId,
+      modelId: body.modelId, aliasBaseModelId: body.aliasBaseModelId, tools: body.tools, conversationId: body.conversationId, personalization: body.personalization, temporary: body.temporary === true,
       clientContext: body.clientContext as never, ...(agent ? { agent } : {}),
     });
     return Response.json(value);

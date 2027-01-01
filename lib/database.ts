@@ -1058,6 +1058,27 @@ function openDatabase() {
       );`);
     connection.prepare("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)").run(51, new Date().toISOString());
   })();
+  // Personalization: what ordinary chats remember about the person, and what each chat keeps for itself (its switches, the
+  // system prompts it was given, the memories it was told). New tables only, so an earlier version still opens this database.
+  if (!connection.prepare("SELECT 1 FROM schema_migrations WHERE version = 52").get()) connection.transaction(() => {
+    connection.exec(`
+      CREATE TABLE IF NOT EXISTS user_memories (
+        id TEXT NOT NULL,
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        content TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (user_id, id)
+      );
+      -- No reference to conversations: saving a chat deletes and inserts its row, which would cascade.
+      CREATE TABLE IF NOT EXISTS conversation_personal (
+        conversation_id TEXT PRIMARY KEY,
+        switches TEXT,
+        prompts TEXT,
+        memory TEXT
+      );`);
+    connection.prepare("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)").run(52, new Date().toISOString());
+  })();
   return connection;
 }
 

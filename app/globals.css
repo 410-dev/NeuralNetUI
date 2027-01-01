@@ -174,7 +174,7 @@ button.usage-lmf-name:hover { color:#fff; }
 .usage-credit-list button span,.usage-credit-list button small { display:block; }
 .usage-credit-list button small { color:var(--dim);font-size:10px;margin-top:2px; }
 
-.chat-surface { flex: 1; min-width: 0; position: relative; overflow: hidden; display: flex; flex-direction: column; border-radius: var(--radius-xl); }
+.chat-surface { flex: 1; min-width: 0; position: relative; overflow: clip; display: flex; flex-direction: column; border-radius: var(--radius-xl); }
 .ambient-glow { pointer-events: none; position: absolute; width: min(960px, 90%); height: min(650px, 82%); left: 50%; top: 52%; transform: translate(-50%, -50%); background: radial-gradient(ellipse, color-mix(in srgb, var(--glow-color, rgb(var(--accent-rgb))) 38%, transparent) 0%, color-mix(in srgb, var(--glow-color, rgb(var(--accent-rgb))) 20%, transparent) 29%, transparent 69%); filter: blur(4px); --glow-ease: cubic-bezier(.22,.8,.28,1); transition: opacity .6s ease, top .64s var(--glow-ease), width .64s var(--glow-ease), height .64s var(--glow-ease); }
 .chat-surface { transition: background-color .5s ease; }
 .app-shell.chat-active .chat-surface { background: #08080a; }

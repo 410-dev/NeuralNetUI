@@ -1,9 +1,11 @@
 "use client";
 
-import { Brain, Check, Clock, Eraser, EyeOff, Layers, Minimize2, Paperclip, Pencil, RotateCcw, Undo2, Wrench, X } from "lucide-react";
+import { Brain, Check, Clock, Eraser, EyeOff, Layers, Minimize2, Paperclip, Pencil, RefreshCw, RotateCcw, Undo2, Wrench, X } from "lucide-react";
 import { Fragment, useState } from "react";
 import { createPortal } from "react-dom";
 import { applyContextState, type ContextMessageOverride, type ContextState } from "@/lib/context-state";
+import type { PersonalSection } from "@/lib/personalization";
+import type { PromptRecord } from "@/lib/system-prompt";
 import type { StoredMessage, ToolEvent } from "@/lib/types";
 import { useModalTransition } from "@/lib/use-modal-focus";
 import { TextDialog } from "./text-dialog";
@@ -18,6 +20,19 @@ type Props = {
   state: ContextState | undefined;
   includeReasoning: boolean;
   systemPrompt: string;
+  /** The prompt was written for this chat; it is not a recorded one. */
+  own: boolean;
+  /** The chat's prompt is closed to this account. */
+  hidden: boolean;
+  /** The settings hold another prompt than the one recorded in this chat. */
+  outdated: boolean;
+  onRefresh: () => void;
+  /** Prompts of other models and presets this chat was given. */
+  records: PromptRecord[];
+  onUseRecord?: (record: PromptRecord) => void;
+  /** What personalization adds after the system prompt. */
+  sections: PersonalSection[];
+  onPersonalization: () => void;
   summaryEditing: boolean;
   setSummaryEditing: (value: boolean) => void;
   onSave: (state: ContextState) => Promise<boolean>;
@@ -29,7 +44,9 @@ type TextEdit = { kind: "content" | "reasoning"; messageId: string; value: strin
 
 const pretty = (value: unknown) => { try { return JSON.stringify(value ?? null, null, 2); } catch { return String(value); } };
 
-export function ContextView({ ko, messages, state, includeReasoning, systemPrompt, summaryEditing, setSummaryEditing, onSave, confirm, onClose }: Props) {
+const SECTION_NAMES: Record<PersonalSection["id"], [string, string]> = { name: ["사용자 이름", "Name"], instructions: ["기본 지침", "Instructions"], memory: ["메모리", "Memory"] };
+
+export function ContextView({ ko, messages, state, includeReasoning, systemPrompt, own, hidden, outdated, onRefresh, records, onUseRecord, sections, onPersonalization, summaryEditing, setSummaryEditing, onSave, confirm, onClose }: Props) {
   const current: ContextState = state || { overrides: {} };
   const applied = applyContextState(messages, current);
   const entries = new Map(applied.entries.map(entry => [entry.original.id, entry]));
@@ -38,7 +55,7 @@ export function ContextView({ ko, messages, state, includeReasoning, systemPromp
   const tracedIndex = current.toolsTracedThroughMessageId ? messages.findIndex(message => message.id === current.toolsTracedThroughMessageId) : -1;
   const [textEdit, setTextEdit] = useState<TextEdit>();
   const [toolEdit, setToolEdit] = useState<{ messageId: string; event: ToolEvent }>();
-  const [systemOpen, setSystemOpen] = useState(false);
+  const [systemOpen, setSystemOpen] = useState(false), [guideOpen, setGuideOpen] = useState(false);
 
   const patchOverride = (messageId: string, change: (override: ContextMessageOverride) => ContextMessageOverride) => {
     const overrides = { ...current.overrides };
@@ -68,9 +85,20 @@ export function ContextView({ ko, messages, state, includeReasoning, systemPromp
       <button type="button" onClick={onClose} aria-label={t("닫기", "Close")}><X size={16} /></button>
     </header>
 
-    {systemPrompt && <section className="context-card context-system">
-      <button type="button" className="context-card-head" aria-expanded={systemOpen} onClick={() => setSystemOpen(value => !value)}><span>{t("시스템 프롬프트", "System prompt")}</span><small>{t("추론 메뉴에서 편집", "Edit from the reasoning menu")}</small></button>
-      {systemOpen && <p className="context-text">{systemPrompt}</p>}
+    {(systemPrompt || hidden || records.length > 0) && <section className="context-card context-system">
+      <button type="button" className="context-card-head" aria-expanded={systemOpen} onClick={() => setSystemOpen(value => !value)}><span>{t("시스템 프롬프트", "System prompt")}</span><small>{own ? t("직접 쓴 프롬프트", "Written for this chat") : outdated ? t("설정이 바뀜", "Settings changed") : t("추론 메뉴에서 편집", "Edit from the reasoning menu")}</small></button>
+      {outdated && <div className="context-actions"><small className="context-note">{t("이 채팅에 기록된 프롬프트를 쓰고 있습니다. 설정의 프롬프트는 그 뒤에 바뀌었습니다.", "This chat uses the prompt recorded in it. The one in the settings has changed since.")}</small><button type="button" onClick={onRefresh}><RefreshCw size={12} />{t("갱신", "Update")}</button></div>}
+      {systemOpen && <>
+        <p className={`context-text ${systemPrompt ? "" : "muted"}`}>{systemPrompt || (hidden ? t("관리자가 이 모델의 프롬프트를 공개하지 않았습니다.", "The administrator keeps this model's prompt private.") : t("(없음)", "(none)"))}</p>
+        {records.filter(record => record.prompt.trim()).map(record => <div className="context-record" key={`${record.modelId}:${record.presetId || ""}`}><details><summary>{record.modelName}{record.presetName ? ` · ${record.presetName}` : ""}{record.available === false ? t(" · 사라진 모델", " · removed model") : ""} · {new Date(record.recordedAt).toLocaleDateString(ko ? "ko-KR" : "en-US")}</summary><p className="context-text">{record.prompt}</p>
+          {onUseRecord && <div className="context-actions"><button type="button" onClick={() => onUseRecord(record)}>{t("이 채팅에 사용", "Use in this chat")}</button></div>}</details></div>)}
+      </>}
+    </section>}
+
+    {sections.length > 0 && <section className="context-card context-system">
+      <button type="button" className="context-card-head" aria-expanded={guideOpen} onClick={() => setGuideOpen(value => !value)}><span>{t("모델 지침", "Model instructions")}</span><small>{sections.map(section => SECTION_NAMES[section.id][ko ? 0 : 1]).join(" · ")}</small></button>
+      {guideOpen && <>{sections.map(section => <div className="context-prompt-part" key={section.id}><strong>{SECTION_NAMES[section.id][ko ? 0 : 1]}</strong><p className="context-text">{section.text}</p></div>)}
+        <div className="context-actions"><button type="button" onClick={onPersonalization}><Pencil size={12} />{t("개인화에서 편집", "Edit in Personalization")}</button></div></>}
     </section>}
 
     {applied.summary !== undefined && <section className="context-card context-summary">

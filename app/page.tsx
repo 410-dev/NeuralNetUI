@@ -70,7 +70,7 @@ import { ScrollText, Globe, UserPlus,
   Search, Server, Settings2, SlidersHorizontal, Square, Trash2, UserRound, X, Globe2, Link2,
   Braces, Layers, LogOut, Users, ShieldCheck, Clock3, MapPin, ListChecks, MessageCircle, Wrench, LocateFixed, Power, Upload, HardDrive,
   Palette, PanelLeftClose, PanelLeftOpen, Pin, PinOff, Repeat2, Settings, Type, Zap, MessageSquareDashed, Save, Minimize2, Eye, EyeOff, Keyboard, DatabaseBackup, Gauge, Cable, Code2, Unlock,
-  RotateCcw, FolderOpen, Video, LockKeyhole, ShieldAlert, Bot, BellRing, Monitor , LayoutTemplate, Sparkles, MessagesSquare, AlarmClock, CalendarClock, EllipsisVertical } from "lucide-react";
+  RotateCcw, FolderOpen, Video, LockKeyhole, ShieldAlert, Bot, BellRing, Monitor , LayoutTemplate, Sparkles, MessagesSquare, AlarmClock, CalendarClock, EllipsisVertical, Puzzle, History, Brain, UserRoundCog } from "lucide-react";
 import { Children, cloneElement, Fragment, createContext, CSSProperties, FormEvent, isValidElement, KeyboardEvent, MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent, ReactNode, WheelEvent as ReactWheelEvent, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import ReactMarkdown from "react-markdown";
@@ -83,7 +83,7 @@ import type {
   ReasoningPreset, MessageEditMode, CompactedEditMode, StoredAttachment, StoredMessage, StorageFile, Locale, AccountInfo, UserSummary, ToolEvent, MultipleChoiceQuestion, ToolSettings, AccentPaletteId, AppearancePreferences, LoginAppearance, ConnectionDriver, McpConnection, McpToolInfo, ArtifactDocument, HarnessSettings,
 } from "@/lib/types";
 import { advertisedContextWindowTokens, contextUsageDisplayLimitTokens, effectiveContextWindowTokens } from "@/lib/model-context";
-import { shouldExpandComposer } from "@/lib/composer-layout";
+import { nextComposerExpanded } from "@/lib/composer-layout";
 import { createClientId } from "@/lib/client-id";
 import { multipleChoiceAnswers, pendingMultipleChoiceEvent } from "@/lib/conversation-messages";
 import { secureInputTool } from "@/lib/secure-input-names";
@@ -104,9 +104,11 @@ import { aliasBaseModel, aliasFallbackBase, aliasWithBaseModel } from "@/lib/ali
 import { DEFAULT_THINKING_TAGS, type ThinkingTag } from "@/lib/thinking-tags";
 import { InferenceParamsDialog, type InferenceParamsResult } from "@/app/inference-params-dialog";
 import { refreshSamplingDefaults } from "@/lib/sampling-params";
-import { readRoleTurns, withRoleTurns, type RoleTurns } from "@/lib/role-turns";
-import { canPersonalizeSystemPrompt, resolveSystemPrompt, systemPromptEditable, withSystemPromptOverride, type SystemPromptOverrides } from "@/lib/system-prompt";
+import { readRoleTurns, ROLE_TURNS_KEY, withRoleTurns, type RoleTurns } from "@/lib/role-turns";
+import { canPersonalizeSystemPrompt, keptPrompt, resolveChatPrompt, systemPromptEditable, withoutKeptPrompt, withSystemPromptOverride, type PromptRecord, type SystemPromptOverrides } from "@/lib/system-prompt";
 import { SystemPromptDialog } from "@/app/system-prompt-dialog";
+import { KeptPromptBanner, PersonalizationView, PersonalMenuContext, PersonalMenuRows, type PersonalMenu } from "@/app/personalization";
+import { DEFAULT_PERSONALIZATION, DEFAULT_PERSONAL_SWITCHES, type PersonalizationSettings, type PersonalPart, type PersonalSection, type PersonalSwitches } from "@/lib/personalization";
 import { useKeyboardReturn } from "@/lib/use-keyboard-return";
 import { A2uiConversation, A2uiDrawing, A2uiEventCard, type A2uiAction } from "./a2ui-surface";
 import { a2uiSurfaces } from "@/lib/a2ui/runtime";
@@ -154,6 +156,8 @@ function driveFolder(): string | null | undefined {
   const value = window.location.pathname === "/" ? new URLSearchParams(window.location.search).get("drive") : null;
   return value === null ? undefined : /^[A-Za-z0-9_-]{8,100}$/.test(value) ? value : null;
 }
+/** Whether the address is the personalization view's. */
+const personalizationAddress = () => window.location.pathname === "/" && new URLSearchParams(window.location.search).get("personalization") === "1";
 const titleFrom = (text: string) => text.trim().split(/\s+/).slice(0, 7).join(" ").slice(0, 58) || "New chat";
 /** The composer's tool menu: every provider offered to this account and this chat's switches for them. */
 type ToolMenu = { state: ToolState; providers: ToolProviderManifest[]; setEnabled: (manifest: ToolProviderManifest, value: boolean) => void; setOption: (manifest: ToolProviderManifest, key: string, value: boolean | number) => void; setFunctions: (manifest: ToolProviderManifest, names: string[]) => void; pickFolder: () => void; setFolder: (folder: StorageFolder | undefined) => void };
@@ -597,13 +601,14 @@ export default function Home() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [config.account?.id, conversation?.id, conversation?.temporary, agentOpen, vmConnectionId]);
   const [drive, setDrive] = useState<{ folder: string | null } | null>(null);
-  const driveOver = drive !== null;
+  /** A view of its own (the drive or personalization) covers the chat or the agent. */
+  const driveOver = drive !== null || personalizationOpen;
   // While the agent is open: follow its state, and tell the server this device is looking so it does not push here.
   useEffect(() => {
     if (!agentOpen) return;
     const deviceId = (() => { try { const saved = localStorage.getItem("neural-device-id"); if (saved) return saved; const created = uid("device"); localStorage.setItem("neural-device-id", created); return created; } catch { return "browser"; } })();
     const report = (visible: boolean) => fetch("/api/agent/presence", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ deviceId, visible }), keepalive: true }).catch(() => undefined);
-    // Under the drive the agent is not being looked at, so its notifications still come.
+    // Under another view the agent is not being looked at, so its notifications still come.
     const visible = () => document.visibilityState === "visible" && !driveOver;
     const poll = window.setInterval(() => { if (visible()) agentSyncRef.current(); }, 3000);
     const heartbeat = window.setInterval(() => { if (visible()) void report(true); }, 20_000);
@@ -643,6 +648,9 @@ export default function Home() {
   const [sessionPrompts, setSessionPrompts] = useState<SystemPromptOverrides>({});
   const sessionPromptsRef = useRef<SystemPromptOverrides>({});
   sessionPromptsRef.current = sessionPrompts;
+  // Personalization: the account's settings with the switches chosen last, and what the open chat keeps for itself.
+  const [personal, setPersonal] = useState<{ settings: PersonalizationSettings; switches: PersonalSwitches; agentEnabled: boolean } | null>(null);
+  const [chatPersonal, setChatPersonal] = useState<{ chatId: string; switches: PersonalSwitches; prompts: PromptRecord[] }>();
   const [draftAttachments, setDraftAttachments] = useState<StoredAttachment[]>([]);
   const [uploadingImages, setUploadingImages] = useState(false);
   const [toolState, setToolState] = useState<ToolState>(DEFAULT_TOOL_STATE);
@@ -678,17 +686,24 @@ export default function Home() {
   };
   const [folderPickerOpen, setFolderPickerOpen] = useState(false);
   /**
-   * The drive covers the chat or the agent, which stay as they are underneath (a running reply, an unsent draft). Its
+   * The drive (and personalization, at /?personalization=1) covers the chat or the agent, which stay as they are underneath (a running reply, an unsent draft). Its
    * address is /?drive=1, or /?drive=<folder>; `under` is the address of what it covers.
    */
-  const driveRef = useRef(drive), underRef = useRef({ entry: "/", now: "/" });
-  driveRef.current = drive;
-  useEffect(() => { if (!driveRef.current && driveFolder() === undefined) { const address = window.location.pathname + window.location.search; underRef.current = { entry: address, now: address }; } });
+  const driveRef = useRef(drive), personalizationRef = useRef(personalizationOpen), underRef = useRef({ entry: "/", now: "/" });
+  driveRef.current = drive; personalizationRef.current = personalizationOpen;
+  const covered = () => driveRef.current !== null || personalizationRef.current;
+  useEffect(() => { if (!covered() && driveFolder() === undefined && !personalizationAddress()) { const address = window.location.pathname + window.location.search; underRef.current = { entry: address, now: address }; } });
   function showDrive(folder: string | null, history: "push" | "replace" | "none" = "push") {
-    driveRef.current = { folder }; setDrive({ folder }); setMobileOpen(false);
+    driveRef.current = { folder }; setDrive({ folder }); personalizationRef.current = false; setPersonalizationOpen(false); setMobileOpen(false);
     if (history !== "none") window.history[history === "push" ? "pushState" : "replaceState"]({}, "", `/?drive=${folder ? encodeURIComponent(folder) : 1}`);
   }
-  function leaveDrive() { driveRef.current = null; setDrive(null); }
+  function showPersonalization(history: "push" | "replace" | "none" = "push") {
+    driveRef.current = null; setDrive(null); personalizationRef.current = true; setPersonalizationOpen(true); setMobileOpen(false);
+    if (history !== "none") window.history[history === "push" ? "pushState" : "replaceState"]({}, "", "/?personalization=1");
+  }
+  function leaveCover() { driveRef.current = null; setDrive(null); personalizationRef.current = false; setPersonalizationOpen(false); }
+  /** Back to what is underneath, as a step of its own in the history. */
+  function closeCover() { leaveCover(); window.history.pushState({}, "", underRef.current.now); }
   const storageFolder = toolState.providers.storage?.folder;
   /** The storage folder belongs to the open chat. The server keeps it; before the first message it goes along with that. */
   async function changeChatFolder(folder: StorageFolder | undefined, chatId = conversation?.id) {
@@ -771,7 +786,7 @@ export default function Home() {
         const routeId = decodeURIComponent(window.location.pathname).match(/^\/chat\/([a-zA-Z0-9_-]+)\/?$/)?.[1];
         if (routeId) await loadConversation(routeId, false, true);
         else if (new URLSearchParams(window.location.search).get("agent") === "1") openAgent(true);
-        else { const folder = driveFolder(); newChat(true); if (folder !== undefined) showDrive(folder, "replace"); }
+        else { const folder = driveFolder(), personalization = personalizationAddress(); newChat(true); if (folder !== undefined) showDrive(folder, "replace"); else if (personalization) showPersonalization("replace"); }
       }).catch(() => setError("설정 또는 대화 기록을 불러오지 못했습니다."));
   }, [auth?.authenticated]);
 
@@ -780,8 +795,9 @@ export default function Home() {
     const navigateHistory = () => {
       const folder = driveFolder(), under = underRef.current;
       if (folder !== undefined) { showDrive(folder, "none"); return; }
-      // Back to what the drive covers: it is still there, so nothing is loaded again.
-      if (driveRef.current && under.entry === window.location.pathname + window.location.search) { leaveDrive(); if (under.now !== under.entry) window.history.replaceState({}, "", under.now); return; }
+      if (personalizationAddress()) { showPersonalization("none"); return; }
+      // Back to what the view covers: it is still there, so nothing is loaded again.
+      if (covered() && under.entry === window.location.pathname + window.location.search) { leaveCover(); if (under.now !== under.entry) window.history.replaceState({}, "", under.now); return; }
       const routeId = decodeURIComponent(window.location.pathname).match(/^\/chat\/([a-zA-Z0-9_-]+)\/?$/)?.[1];
       if (routeId) void loadConversation(routeId, false, true);
       else if (new URLSearchParams(window.location.search).get("agent") === "1") openAgent(true);
@@ -1123,7 +1139,64 @@ export default function Home() {
   // Role turn markers (experimental) are offered only where the system prompt can be edited and the workspace allows them.
   const roleTurnsAvailable = canEditSystemPrompt && config.harnessSettings?.roleTurnsEnabled === true;
   const personalPrompt = selectedModel ? config.preferences.modelSystemPrompts?.[selectedModel.id] : undefined;
-  const selectedSystemPrompt = selectedModel ? resolveSystemPrompt({ model: selectedModel, selectedId: selectedModel.id, preset: selectedPreset, allowed: canEditSystemPrompt, personal: personalPrompt, session: sessionPrompts }) : "";
+  const ownChatPersonal = !agentOpen && chatPersonal?.chatId === conversation?.id ? chatPersonal : undefined;
+  // A chat keeps the prompts it was given (see resolveChatPrompt); ones closed to this account stay on the server.
+  const promptRecords = useMemo(() => (ownChatPersonal?.prompts || []).filter(record => !record.hidden), [ownChatPersonal]);
+  const promptFor = (preset: ReasoningPreset | undefined, session?: SystemPromptOverrides) => resolveChatPrompt({ model: selectedModel || {}, selectedId: selectedModel?.id || "", preset, allowed: canEditSystemPrompt, personal: personalPrompt, session, records: promptRecords });
+  const chatPrompt = promptFor(selectedPreset, sessionPrompts);
+  const selectedSystemPrompt = selectedModel ? chatPrompt.prompt : "";
+  const hiddenRecord = ownChatPersonal?.prompts.find(record => record.hidden && record.modelId === selectedModel?.id && (record.presetId || "") === (selectedPreset?.id || ""));
+  // Until the open chat's own switches are read, a request leaves them out and the server uses the stored ones.
+  const personalSwitches = ownChatPersonal?.switches ?? personal?.switches ?? DEFAULT_PERSONAL_SWITCHES;
+  const sentSwitchesRef = useRef<PersonalSwitches | undefined>(undefined);
+  sentSwitchesRef.current = personal && (!conversation || ownChatPersonal) ? personalSwitches : undefined;
+  useEffect(() => {
+    if (!config.account?.id) { setPersonal(null); return; }
+    const controller = new AbortController();
+    void fetch("/api/personalization", { cache: "no-store", signal: controller.signal }).then(response => response.ok ? response.json() : undefined).then(body => { if (body) setPersonal(body); }).catch(() => undefined);
+    return () => controller.abort();
+  }, [config.account?.id]);
+  // Read when a chat opens and after each reply, which may have bound a prompt to it.
+  useEffect(() => {
+    const chatId = conversation?.id;
+    if (!chatId || agentOpen || isGenerating) return;
+    const controller = new AbortController();
+    void fetch(`/api/conversations/${encodeURIComponent(chatId)}/personal`, { cache: "no-store", signal: controller.signal }).then(response => response.ok ? response.json() : undefined)
+      .then(body => { if (body) setChatPersonal({ chatId, ...body }); }).catch(() => undefined);
+    return () => controller.abort();
+  }, [conversation?.id, agentOpen, isGenerating]);
+  const failed = (caught: unknown) => setError(caught instanceof Error ? caught.message : String(caught));
+  const sendJson = async <T,>(url: string, method: string, body: unknown) => readApiResponse<T>(await fetch(url, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }), locale);
+  /** The choice belongs to this chat, and the next new chat starts with it. */
+  function switchPersonal(part: PersonalPart, value: boolean) {
+    const switches = { ...personalSwitches, [part]: value };
+    setPersonal(current => current && { ...current, switches });
+    void sendJson("/api/personalization", "PUT", { switches }).catch(failed);
+    if (!conversation) return;
+    const chatId = conversation.id;
+    setChatPersonal(current => ({ chatId, switches, prompts: current?.chatId === chatId ? current.prompts : [] }));
+    void sendJson(`/api/conversations/${encodeURIComponent(chatId)}/personal`, "PUT", { switches }).catch(failed);
+  }
+  async function changeRecord(action: "refresh" | "remove", modelId: string, presetId?: string) {
+    if (!conversation) return;
+    const chatId = conversation.id;
+    try {
+      const body = await sendJson<{ prompts: PromptRecord[] }>(`/api/conversations/${encodeURIComponent(chatId)}/personal`, "POST", { action, modelId, presetId });
+      setChatPersonal(current => current?.chatId === chatId ? { ...current, prompts: body.prompts } : current);
+    } catch (caught) { failed(caught); }
+  }
+  const usePromptHere = (prompt: string) => { if (selectedModel) void storeSessionPrompts(withSystemPromptOverride(sessionPromptsRef.current, selectedModel.id, selectedPreset?.id, prompt)).catch(failed); };
+  const personalMenu: PersonalMenu = {
+    settings: personal?.settings ?? DEFAULT_PERSONALIZATION, switches: personalSwitches, temporary: conversation ? conversation.temporary === true : temporaryMode, onSwitch: switchPersonal, onOpen: () => showPersonalization(),
+    kept: (() => {
+      if (agentOpen || !selectedModel || !canEditSystemPrompt || chatPrompt.own) return undefined;
+      const nameOf = (id: string) => config.models.find(model => model.id === id)?.name;
+      const own = keptPrompt(sessionPrompts, selectedModel.id, selectedPreset?.id, [ROLE_TURNS_KEY]);
+      if (own && own.prompt.trim() !== chatPrompt.prompt) return { kind: "own" as const, modelName: nameOf(own.modelId) || ownChatPersonal?.prompts.find(record => record.modelId === own.modelId)?.modelName || own.modelId, onLoad: () => usePromptHere(own.prompt), onDelete: () => void storeSessionPrompts(withoutKeptPrompt(sessionPromptsRef.current, own.prompt, [ROLE_TURNS_KEY])).catch(failed) };
+      const gone = promptRecords.findLast(record => record.available === false && record.prompt.trim() && record.prompt !== chatPrompt.prompt);
+      return gone && { kind: "gone" as const, modelName: gone.modelName, onLoad: () => usePromptHere(gone.prompt), onDelete: () => void changeRecord("remove", gone.modelId, gone.presetId) };
+    })(),
+  };
   // What this branch sends to the model: summary, dropped details and context-view edits.
   const [contextState, setContextState] = useState<{ key: string; state: ContextState }>();
   const contextKey = conversation && activeBranch ? `${conversation.id}:${activeBranch.id}` : "";
@@ -1158,6 +1231,15 @@ export default function Home() {
     autoFollowThreadRef.current = following;
     setThreadAutoFollow(following);
   }, [contextViewOpen]);
+  // What follows the system prompt, as the server would send it now.
+  const [contextSections, setContextSections] = useState<PersonalSection[]>([]);
+  useEffect(() => {
+    if (!contextViewOpen || !conversation || isGenerating) return;
+    const controller = new AbortController();
+    void fetch("/api/personalization/preview", { method: "POST", signal: controller.signal, headers: { "Content-Type": "application/json" }, body: JSON.stringify({ conversationId: conversation.id, modelId: selectedModel?.id, aliasBaseModelId: selectedModel?.isAlias ? selectedAliasBase?.id : undefined, switches: sentSwitchesRef.current }) })
+      .then(response => response.ok ? response.json() : undefined).then(body => { if (body) setContextSections(body.sections); }).catch(() => undefined);
+    return () => controller.abort();
+  }, [contextViewOpen, conversation?.id, isGenerating, selectedModel?.id, selectedAliasBase?.id, personalSwitches, personal?.settings, personalizationOpen]);
   const saveContextState = async (state: ContextState) => {
     if (!conversation || !activeBranch) return false;
     const key = `${conversation.id}:${activeBranch.id}`;
@@ -1171,13 +1253,13 @@ export default function Home() {
   // each reply (reading on-demand MCP definitions adds them to the list).
   const [requestOverhead, setRequestOverhead] = useState<{ key: string; value: RequestOverhead }>();
   const repliesSoFar = messages.filter(message => message.role === "assistant").length;
-  const overheadKey = selectedModel ? JSON.stringify([selectedModel.id, selectedModel.isAlias ? selectedAliasBase?.id : undefined, toolState, conversation?.id ?? "", repliesSoFar]) : "";
+  const overheadKey = selectedModel ? JSON.stringify([selectedModel.id, selectedModel.isAlias ? selectedAliasBase?.id : undefined, toolState, conversation?.id ?? "", repliesSoFar, agentOpen ? null : personalSwitches, personal?.settings ?? null, temporaryMode]) : "";
   useEffect(() => {
     if (!overheadKey || isGenerating) return;
-    const [modelId, aliasBaseModelId, tools, conversationId] = JSON.parse(overheadKey) as [string, string | undefined, ToolState, string];
+    const [modelId, aliasBaseModelId, tools, conversationId, , switches, , temporary] = JSON.parse(overheadKey) as [string, string | undefined, ToolState, string, number, PersonalSwitches | null, unknown, boolean];
     const controller = new AbortController();
     const timer = setTimeout(() => {
-      void fetch("/api/chat/overhead", { method: "POST", signal: controller.signal, headers: { "Content-Type": "application/json" }, body: JSON.stringify({ modelId, aliasBaseModelId, tools, conversationId: conversationId || undefined, clientContext: { timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, locale: navigator.language, language: config.preferences.language } }) })
+      void fetch("/api/chat/overhead", { method: "POST", signal: controller.signal, headers: { "Content-Type": "application/json" }, body: JSON.stringify({ modelId, aliasBaseModelId, tools, conversationId: conversationId || undefined, personalization: switches ?? undefined, temporary, clientContext: { timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, locale: navigator.language, language: config.preferences.language } }) })
         .then(response => response.ok ? response.json() as Promise<{ toolDefinitionTokens: number; systemTokens: number }> : undefined)
         .then(body => { if (body) setRequestOverhead({ key: overheadKey, value: { definitions: body.toolDefinitionTokens, system: body.systemTokens } }); })
         .catch(() => undefined);
@@ -1400,12 +1482,12 @@ export default function Home() {
   function navigateToChat(id: string, replace = false) {
     const method = replace ? "replaceState" : "pushState";
     // A new chat is saved while the drive covers it: the address on screen stays the drive's.
-    if (replace && driveRef.current) { underRef.current.now = `/chat/${encodeURIComponent(id)}`; return; }
+    if (replace && covered()) { underRef.current.now = `/chat/${encodeURIComponent(id)}`; return; }
     window.history[method]({}, "", `/chat/${encodeURIComponent(id)}`);
   }
 
   function newChat(replaceUrl = false, temporary = false) {
-    leaveDrive();
+    leaveCover();
     agentOpenRef.current = false; setAgentOpen(false); setAgentDialog(null);
     setMainVisit(value => value + 1);
     abandonRef.current = true; abortRef.current?.abort();
@@ -1489,7 +1571,7 @@ export default function Home() {
     const abandoned = temporaryIdRef.current;
     // Opening a chat from the new-chat screen glides the composer down like a first send; URL loads dock at once.
     if (navigate && !messages.length) captureComposer();
-    leaveDrive();
+    leaveCover();
     setAgentOpen(false);
     try {
       abandonRef.current = true; abortRef.current?.abort(); clearQueuedPrompts();
@@ -1530,6 +1612,8 @@ export default function Home() {
       // Without its source's folder limit the copy would see the whole storage, so it does not stay without it.
       const scoped = await fetch("/api/drive/scope", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ conversationId: copy.id, copyFrom: id }) }).catch(() => undefined);
       if (!scoped?.ok) { await fetch(`/api/conversations/${copy.id}`, { method: "DELETE" }).catch(() => undefined); throw new Error(c.duplicateChatFailed); }
+      // Its prompts and switches come along too; a copy without them still works.
+      await fetch(`/api/conversations/${copy.id}/personal`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "copy", from: id }) }).catch(() => undefined);
       await refreshHistories();
       setRenameTarget(null);
       if (!quiet) await notify({ tone: "success", title: c.duplicateChat, message: c.duplicatedChat, detail: copy.title });
@@ -1757,7 +1841,7 @@ export default function Home() {
       void refreshRouting(working.modelId, runtimeAliasBaseModelId, working.id, "next");
       const response = await fetch("/api/chat", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ conversationId: working.id, branchId, assistantMessageId: placeholder.id, revisionGroupId, modelId: working.modelId, aliasBaseModelId: runtimeAliasBaseModelId, reasoningPresetId: working.reasoningPresetId, systemPromptOverrides: sessionPromptsRef.current,
+        body: JSON.stringify({ conversationId: working.id, branchId, assistantMessageId: placeholder.id, revisionGroupId, modelId: working.modelId, aliasBaseModelId: runtimeAliasBaseModelId, reasoningPresetId: working.reasoningPresetId, systemPromptOverrides: sessionPromptsRef.current, personalization: sentSwitchesRef.current,
           tools: options?.tools || toolState,
           clientContext: { timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, locale: navigator.language, language: config.preferences.language },
           messages: requestMessages.map((message) => ({ id: message.id, role: message.role, content: message.content, ...(message.contextPrefix ? { contextPrefix: message.contextPrefix } : {}), reasoning_content: message.reasoning, toolEvents: message.toolEvents, attachments: message.attachments?.map(({ id }) => ({ id })) })) }),
@@ -2154,6 +2238,7 @@ export default function Home() {
   return (
     <ToolCancelContext.Provider value={(toolCallId) => { const id = conversation?.id || pendingConversationIdRef.current; if (id) void fetch(`/api/chat/${id}/tool-cancel`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ toolCallId }) }).catch(() => undefined); }}>
     <ToolMenuContext.Provider value={toolMenu}>
+    <PersonalMenuContext.Provider value={personalMenu}>
     <ToolWrapContext.Provider value={appearance.wrapToolLines === true}>
     <main className={`app-shell ${messages.length ? "chat-active" : "chat-idle"} ${temporaryActive ? "temporary-chat" : ""} ${contextViewOpen && messages.length ? "context-view-active" : ""} ${appearance.chatBackgroundGlow !== false ? "chat-glow" : ""}`}>
       <button className="mobile-menu" aria-label={locale === "ko" ? "메뉴 열기" : "Open menu"} onClick={() => setMobileOpen(true)}><Menu size={20} /></button>
@@ -2165,7 +2250,7 @@ export default function Home() {
           </div>
           <SidebarNav ko={locale === "ko"} pinned={appearance.sidebarPinned} newChat={{ label: c.newChat, onOpen: () => newChat() }} entries={{
             search: { onOpen: () => setSearching(true) },
-            agent: { active: agentOpen && !drive, attention: agentAttention > 0, onOpen: () => { openAgent(); setMobileOpen(false); } },
+            agent: { active: agentOpen && !driveOver, attention: agentAttention > 0, onOpen: () => { openAgent(); setMobileOpen(false); } },
             schedules: { active: Boolean(schedulesOpen), badge: schedulePulse.activeTotal, onOpen: () => { setSchedulesOpen({}); setMobileOpen(false); } },
             drive: { active: Boolean(drive), onOpen: () => { if (drive?.folder === null) setMobileOpen(false); else showDrive(null); } },
             computer: computer ? { active: computerOpen, online: computer.online, onOpen: () => { setComputerOpen(true); setMobileOpen(false); } } : undefined,
@@ -2173,16 +2258,16 @@ export default function Home() {
           }} />
           <div className="history-heading"><p className="section-label">{c.histories}</p></div>
           <div className="history-list">
-            {visibleHistory.map((item, index) => <HistoryRow key={item.id} item={item} active={!drive && item.id === conversation?.id} afterPinned={!item.pinnedAt && index > 0 && Boolean(visibleHistory[index - 1].pinnedAt)} c={c} locale={locale} onOpen={() => loadConversation(item.id)} onPin={() => void toggleHistoryPin(item)} onRename={() => setRenameTarget(item)} onDelete={() => void deleteHistory(item.id)} onDuplicate={() => void duplicateHistory(item.id, copyTitle(item.title, histories.map(chat => chat.title)), true)} onDownload={config.userPolicies?.allowChatExport !== false ? () => void downloadHistory(item.id) : undefined} />)}
+            {visibleHistory.map((item, index) => <HistoryRow key={item.id} item={item} active={!driveOver && item.id === conversation?.id} afterPinned={!item.pinnedAt && index > 0 && Boolean(visibleHistory[index - 1].pinnedAt)} c={c} locale={locale} onOpen={() => loadConversation(item.id)} onPin={() => void toggleHistoryPin(item)} onRename={() => setRenameTarget(item)} onDelete={() => void deleteHistory(item.id)} onDuplicate={() => void duplicateHistory(item.id, copyTitle(item.title, histories.map(chat => chat.title)), true)} onDownload={config.userPolicies?.allowChatExport !== false ? () => void downloadHistory(item.id) : undefined} />)}
             {!visibleHistory.length && <p className="history-empty">{c.historyEmpty}</p>}
             <button className="chat-manager-launch" onClick={()=>{setChatManagerOpen(true);setMobileOpen(false);}}><span>{locale==="ko"?"채팅 관리하기":"Manage chats"}</span></button>
           </div>
         </section>
-        <ProfileCard ko={locale === "ko"} name={config.profile.name} settingsLabel={c.settings} onSettings={() => { setSettingsOpen(true); setMobileOpen(false); }} onPersonalization={() => { setPersonalizationOpen(true); setMobileOpen(false); }} onSignOut={() => void signOut()}><UsageDonut ko={locale==="ko"} collapsed={collapsed} showAllQuotaWindows={appearance.lmfShowAllWindows===true}/></ProfileCard>
+        <ProfileCard ko={locale === "ko"} name={config.profile.name} settingsLabel={c.settings} onSettings={() => { setSettingsOpen(true); setMobileOpen(false); }} onPersonalization={() => { if (personalizationOpen) setMobileOpen(false); else showPersonalization(); }} onSignOut={() => void signOut()}><UsageDonut ko={locale==="ko"} collapsed={collapsed} showAllQuotaWindows={appearance.lmfShowAllWindows===true}/></ProfileCard>
       </aside>
       {mobileOpen && <button className="mobile-scrim" aria-label={c.closeMenu} onClick={() => setMobileOpen(false)} />}
 
-      <section className={`chat-surface ${agentOpen && agentState?.access.enabled ? `agent-mode ${agentDocked ? "agent-docked" : ""}` : ""} ${drive ? "drive-open" : ""}`} data-view-motion={agentOpen ? agentViewMotion || undefined : undefined}>
+      <section className={`chat-surface ${agentOpen && agentState?.access.enabled ? `agent-mode ${agentDocked ? "agent-docked" : ""}` : ""} ${drive ? "drive-open" : personalizationOpen ? "personal-open" : ""}`} data-view-motion={agentOpen ? agentViewMotion || undefined : undefined}>
         <div className="ambient-glow" />
         <div className="model-switcher">
           <button className="model-trigger" onClick={() => { if (!modelMenuOpen) setModelControlNotice(null); setModelMenuOpen((value) => !value); }}><span>{serversOffline ? c.serverOffline : selectedModel?.name || c.selectModel}</span><ChevronDown size={16} className={modelMenuOpen ? "rotate" : ""} /></button>
@@ -2213,7 +2298,7 @@ export default function Home() {
           {!messages.length && !agentOpen ? <div className="idle-center"><div key={temporaryActive ? "temporary" : "regular"} className={`welcome ${modeSwapped ? "mode-swap" : ""}`}><h1>{agentOpen ? (locale === "ko" ? "무엇을 맡길까요?" : "What should I take care of?") : temporaryActive ? c.temporaryGreeting : greeting}</h1><p>{agentOpen ? (locale === "ko" ? "일정·메일 확인, 알림 예약, 사이트·채널 추적처럼 계속 돌봐야 하는 일을 맡겨 보세요." : "Hand over ongoing work: checking schedules and mail, reminders, watching sites and channels.") : temporaryActive ? c.temporaryChatHint : c.welcome}</p></div><Composer hideTools={agentOpen} c={c} organizationNotice={config.organizationMode === true && !temporaryActive} appearance={appearance} draft={draft} setDraft={setDraft} sendMessage={sendMessage} keyDown={handleComposerKeyDown} isGenerating={isGenerating} repetition={visibleRepetition} onRepetitionStop={() => void stopRepeatingResponse(false)} onRepetitionRetry={() => void stopRepeatingResponse(true)} onRepetitionIgnore={ignoreRepetition} queuedPrompts={queuedPrompts} onRemoveQueuedPrompt={removeQueuedPrompt} selectedModel={selectedModel} models={config.models} selectedPreset={selectedPreset} contextBreakdown={contextBreakdown} lmfCache={lmfCache && lmfCache.modelId === selectedModel?.id && lmfCache.conversationId === conversation?.id ? lmfCache : undefined} onContextOpen={() => { if (!isGenerating) void refreshRouting(selectedModel?.id, selectedAliasBase?.id, conversation?.id, "next"); }} harnessSettings={config.harnessSettings} presetOpen={presetMenuOpen} setPresetOpen={setPresetMenuOpen} setPreset={setSelectedPresetId} defaultReasoningPresetId={config.preferences.defaultReasoningPresetId} setDefaultReasoning={() => void setDefaultSelection("reasoning")} rememberReasoning={rememberReasoning} onEditSystemPrompt={canEditSystemPrompt ? () => { setPresetMenuOpen(false); setSystemPromptOpen(true); } : undefined} roleTurns={roleTurnsAvailable && selectedModel ? readRoleTurns(sessionPrompts, selectedModel.id).enabled : undefined} onToggleRoleTurns={() => void toggleRoleTurns()} error={error} clearError={() => setError("")} notice={notice} clearNotice={() => setNotice("")} attachments={draftAttachments} maxAttachments={config.toolSettings.maxAttachmentsPerMessage} uploadingImages={uploadingImages} onFiles={uploadImages} onOpenStorage={()=>setStoragePickerOpen(true)} onRemoveAttachment={removeDraftAttachment} pendingChoice={pendingChoice} pendingApproval={pendingApproval} onChoiceSubmit={submitToolInput} sendHeld={sendHeld} switchNotice={presetMenuOpen ? "" : switchNotice} /></div> : <>
             <div className="thread-shell">
               <div className={`thread ${activityHidden ? "activity-hidden" : ""}`} ref={threadRef} onScroll={handleThreadScroll} aria-live="polite">
-                {contextViewOpen ? <ContextView ko={locale === "ko"} messages={messages} state={branchContext} includeReasoning={rememberReasoning} systemPrompt={selectedSystemPrompt} summaryEditing={contextSummaryEditing} setSummaryEditing={setContextSummaryEditing} onSave={saveContextState} confirm={askConfirm} onClose={() => setContextViewOpen(false)} /> : <>
+                {contextViewOpen ? <ContextView ko={locale === "ko"} messages={messages} state={branchContext} includeReasoning={rememberReasoning} systemPrompt={selectedSystemPrompt} own={chatPrompt.own} hidden={Boolean(hiddenRecord)} outdated={!chatPrompt.own && (chatPrompt.outdated || hiddenRecord?.outdated === true)} onRefresh={() => void changeRecord("refresh", selectedModel?.id || "", selectedPreset?.id)} records={promptRecords.filter(record => record !== chatPrompt.record)} onUseRecord={canEditSystemPrompt ? record => usePromptHere(record.prompt) : undefined} sections={contextSections} onPersonalization={() => showPersonalization()} summaryEditing={contextSummaryEditing} setSummaryEditing={setContextSummaryEditing} onSave={saveContextState} confirm={askConfirm} onClose={() => setContextViewOpen(false)} /> : <>
                 {agentOpen && !visibleTranscript.length && <div className="agent-empty welcome"><h1>{locale === "ko" ? "무엇을 맡길까요?" : "What should I take care of?"}</h1><p>{locale === "ko" ? "일정·메일 확인, 알림 예약, 사이트·채널 추적처럼 계속 돌봐야 하는 일을 맡겨 보세요." : "Hand over ongoing work: checking schedules and mail, reminders, watching sites and channels."}</p></div>}
                 {hiddenMessageCount > 0 && <button className="load-earlier" onClick={loadEarlierMessages}>{c.loadEarlier} · {hiddenMessageCount}</button>}
                 <ScheduledTaskOpener.Provider value={openScheduledTask}><AgentThreadProvider value={agentOpen ? agentThread : null}><A2uiConversation value={a2uiConversation}>{renderedMessages.map((message) => <Message onToolInput={submitToolInput} agentMode={agentOpen} agentRunId={agentRunOf.get(message.id)} c={c} locale={locale} key={message.id} message={message} waitProgress={pendingWait?.messageId === message.id ? pendingWait.progress : undefined} waitPhase={isGenerating && pendingWait?.messageId === message.id ? pendingWait.phase : undefined} waitStartedAt={pendingWait?.messageId === message.id ? pendingWait.startedAt : undefined} renderStrikethrough={config.preferences.renderStrikethrough !== false} appearance={appearance} pending={isGenerating && message.id === messages[messages.length - 1]?.id} revisions={messageRevisions.get(message.revisionGroupId || message.id) || []} onFork={editUserRequest} onEditAssistant={editAssistantResponse} onEditArtifact={(eventId,artifact)=>void editArtifact(message.id,eventId,artifact)} onRegenerate={regenerateAssistantMessage} onRegenerateUser={regenerateUserMessage} onDeleteUser={deleteUserMessage} onRevision={(branchId) => void switchBranch(branchId)} />)}</A2uiConversation></AgentThreadProvider></ScheduledTaskOpener.Provider>
@@ -2225,8 +2310,9 @@ export default function Home() {
             <Composer hideTools={agentOpen} c={c} organizationNotice={config.organizationMode === true && !temporaryActive} appearance={appearance} draft={draft} setDraft={setDraft} sendMessage={sendMessage} keyDown={handleComposerKeyDown} isGenerating={isGenerating} repetition={visibleRepetition} onRepetitionStop={() => void stopRepeatingResponse(false)} onRepetitionRetry={() => void stopRepeatingResponse(true)} onRepetitionIgnore={ignoreRepetition} queuedPrompts={queuedPrompts} onRemoveQueuedPrompt={removeQueuedPrompt} selectedModel={selectedModel} models={config.models} selectedPreset={selectedPreset} contextBreakdown={contextBreakdown} lmfCache={lmfCache && lmfCache.modelId === selectedModel?.id && lmfCache.conversationId === conversation?.id ? lmfCache : undefined} onContextOpen={() => { if (!isGenerating) void refreshRouting(selectedModel?.id, selectedAliasBase?.id, conversation?.id, "next"); }} harnessSettings={config.harnessSettings} presetOpen={presetMenuOpen} setPresetOpen={setPresetMenuOpen} setPreset={setSelectedPresetId} defaultReasoningPresetId={config.preferences.defaultReasoningPresetId} setDefaultReasoning={() => void setDefaultSelection("reasoning")} rememberReasoning={rememberReasoning} onEditSystemPrompt={canEditSystemPrompt ? () => { setPresetMenuOpen(false); setSystemPromptOpen(true); } : undefined} roleTurns={roleTurnsAvailable && selectedModel ? readRoleTurns(sessionPrompts, selectedModel.id).enabled : undefined} onToggleRoleTurns={() => void toggleRoleTurns()} error={error} clearError={() => setError("")} notice={notice} clearNotice={() => setNotice("")} attachments={draftAttachments} maxAttachments={config.toolSettings.maxAttachmentsPerMessage} uploadingImages={uploadingImages} onFiles={uploadImages} onOpenStorage={()=>setStoragePickerOpen(true)} onRemoveAttachment={removeDraftAttachment} pendingChoice={pendingChoice} pendingApproval={pendingApproval} onChoiceSubmit={submitToolInput} sendHeld={sendHeld} switchNotice={presetMenuOpen ? "" : switchNotice} />
           </>}
         </div></>}
+        {personalizationOpen && personal && <PersonalizationView ko={locale === "ko"} initial={personal.settings} agentEnabled={personal.agentEnabled} models={configuredVisibleModels.filter(model => model.imageGeneration !== true)} onSaved={settings => setPersonal(current => current && { ...current, settings })} onClose={closeCover} />}
         {drive && <DriveView ko={locale === "ko"} folderId={drive.folder} onFolder={(folder, replace) => showDrive(folder, replace ? "replace" : "push")} refreshKey={`${storageOpen}:${isGenerating}`} onOpenConversation={id => void loadConversation(id)} onConversationsChanged={() => void managedChatsChanged()} onUseInChat={folder => {
-          if (agentOpen) newChat(); else { leaveDrive(); window.history.pushState({}, "", underRef.current.now); }
+          if (agentOpen) newChat(); else closeCover();
           void changeChatFolder({ id: folder.id, access: "write" }, agentOpen ? "" : conversation?.id);
         }} />}
       </section>
@@ -2249,13 +2335,13 @@ export default function Home() {
         onDeleted={()=>void managedChatsChanged()}
       />}
       {renameTarget && <TextDialog ko={locale === "ko"} title={locale === "ko" ? "채팅 제목 변경" : "Rename chat"} value={renameTarget.title} saveLabel={c.saveEdit} cancelLabel={c.cancel} secondary={{ label: c.duplicateChat, icon: <Copy size={15} />, busy: duplicating, onAction: (title) => { const target = renameTarget; void duplicateHistory(target.id, title); } }} onClose={() => setRenameTarget(null)} onSave={title => { const target = renameTarget; void (async () => { try { const response = await fetch(`/api/conversations/${target.id}`, {method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({title})}); if (!response.ok) throw new Error(locale === "ko" ? "제목 변경 실패" : "Rename failed"); setConversation(current => current?.id === target.id ? {...current,title} : current); await refreshHistories(); setRenameTarget(null); } catch (caught) { setError(caught instanceof Error ? caught.message : "Rename failed"); setRenameTarget(null); } })(); }} />}
-      {systemPromptOpen && selectedModel && <SystemPromptDialog ko={locale === "ko"} model={selectedModel} personalPrompt={personalPrompt} initialPresetId={selectedPreset?.id} overrides={sessionPrompts} roleTurns={roleTurnsAvailable ? readRoleTurns(sessionPrompts, selectedModel.id) : undefined} onSave={saveSystemPrompts} onClose={() => setSystemPromptOpen(false)} />}
+      {systemPromptOpen && selectedModel && <SystemPromptDialog ko={locale === "ko"} model={selectedModel} initialPresetId={selectedPreset?.id} overrides={sessionPrompts} defaultFor={id => promptFor(selectedModel.reasoningPresets.find(preset => preset.id === id))} onRefresh={id => changeRecord("refresh", selectedModel.id, id)} roleTurns={roleTurnsAvailable ? readRoleTurns(sessionPrompts, selectedModel.id) : undefined} onSave={saveSystemPrompts} onClose={() => setSystemPromptOpen(false)} />}
       {settingsOpen && (!(computerInvite || ssoResult) || config.account) && <SettingsPanel key={computerInvite} chatData={<ChatDataSettings c={c} ko={locale === "ko"} count={histories.length} onDownload={config.userPolicies?.allowChatExport !== false ? () => setExportTarget("all") : undefined} onDelete={() => void deleteAllHistories()} />} initialTab={settingsTab} computerInvite={computerInvite} ssoResult={ssoResult} initial={config} serverStates={serverStates} onAccentPreview={setAccentPreview} onClose={() => { setSettingsOpen(false); setSettingsTab(undefined); setAccentPreview(""); setComputerInvite(""); setSsoResult(""); }} onLogout={signOut} onSaved={(next) => { setConfig(next); const visible = next.models.filter((item) => item.visible !== false); const model = visible.find((item) => item.id === selectedModelIdRef.current) || visible.find((item) => item.id === next.preferences.defaultModelId) || visible[0]; const preset = model?.reasoningPresets.find((item) => item.id === selectedPresetId) || model?.reasoningPresets.find((item) => item.id === next.preferences.defaultReasoningPresetId) || model?.reasoningPresets[0]; selectedModelIdRef.current = model?.id || ""; setSelectedModelId(model?.id || ""); setSelectedPresetId(preset?.id || ""); }} />}
-      {personalizationOpen && <PersonalizationDialog ko={locale === "ko"} onClose={() => setPersonalizationOpen(false)} />}
       {exportTarget && <ExportDialog c={c} conversation={exportTarget === "all" ? undefined : exportTarget} initialIncludeReasoning={config.preferences.exportReasoning} onClose={() => setExportTarget(null)} onPreference={(value) => { const next = { ...config, preferences: { ...config.preferences, exportReasoning: value } }; setConfig(next); fetch("/api/config?scope=personal", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(next) }); }} />}
       {messageDialog}
     </main>
     </ToolWrapContext.Provider>
+    </PersonalMenuContext.Provider>
     </ToolMenuContext.Provider>
     </ToolCancelContext.Provider>
   );
@@ -2315,6 +2401,8 @@ function ContextWindowIndicator({ c, locale, model, models, usage, includeReason
 
 /** Inline padding plus the gaps between the composer's three cells. */
 const INLINE_COMPOSER_CHROME = 26;
+/** The lists that open beside the composer's + menu. */
+type MenuFlyout = "personal" | "tools" | "skills";
 
 function Composer(props: { hideTools?: boolean; lmfCache?: { expiresAt: number; totalSeconds?: number; label: string }; onContextOpen?: () => void; c: CopySet; organizationNotice?: boolean; appearance: AppearancePreferences; draft: string; setDraft: (value: string) => void; sendMessage: (event?: FormEvent) => Promise<void>; keyDown: (event: KeyboardEvent<HTMLTextAreaElement>) => void; repetition?: RepetitionFinding; onRepetitionStop: () => void; onRepetitionRetry: () => void; onRepetitionIgnore: () => void; isGenerating: boolean; queuedPrompts: QueuedPrompt[]; onRemoveQueuedPrompt: (id: string) => void; selectedModel?: ModelConfig; models: ModelConfig[]; selectedPreset?: ReasoningPreset; contextBreakdown: ContextUsage; harnessSettings?: HarnessSettings; presetOpen: boolean; setPresetOpen: (value: boolean) => void; setPreset: (id: string) => void; defaultReasoningPresetId?: string; setDefaultReasoning: () => void; rememberReasoning: boolean; onEditSystemPrompt?: () => void; roleTurns?: boolean; onToggleRoleTurns?: () => void; error: string; clearError: () => void; notice?: string; clearNotice?: () => void; attachments: StoredAttachment[]; maxAttachments: number; uploadingImages: boolean; onFiles: (files: File[]) => void; onOpenStorage: () => void; onRemoveAttachment: (attachment: StoredAttachment) => void; pendingChoice?: ToolEvent; pendingApproval?: ToolEvent; onChoiceSubmit: (id: string, value: unknown) => Promise<boolean>; sendHeld: boolean; switchNotice: string }) {
   const { c, appearance, draft, setDraft, sendMessage, keyDown, repetition, onRepetitionStop, onRepetitionRetry, onRepetitionIgnore, isGenerating, queuedPrompts, onRemoveQueuedPrompt, selectedModel, models, selectedPreset, contextBreakdown, harnessSettings, presetOpen, setPresetOpen, setPreset, defaultReasoningPresetId, setDefaultReasoning, rememberReasoning, onEditSystemPrompt, roleTurns, onToggleRoleTurns, error, clearError, notice, clearNotice, attachments, maxAttachments, uploadingImages, onFiles, onOpenStorage, onRemoveAttachment, pendingChoice, pendingApproval, onChoiceSubmit, sendHeld, switchNotice } = props;
@@ -2377,12 +2465,13 @@ function Composer(props: { hideTools?: boolean; lmfCache?: { expiresAt: number; 
   const menuSkills = useMemo(() => toolMenu.providers.filter(isSkillProvider).sort((left, right) => left.order - right.order), [toolMenu.providers]);
   const activeToolCount = enabledProviderCount(toolMenu.state, menuTools);
   const activeSkillCount = enabledProviderCount(toolMenu.state, menuSkills);
-  const [menuFlyout, setMenuFlyout] = useState<"tools" | "skills" | null>(null);
+  const [menuFlyout, setMenuFlyout] = useState<MenuFlyout | null>(null);
   // A submenu that closes on its own plays its exit before it goes.
   const flyout = usePresence(menuFlyout, 150);
   const shownFlyout = flyout.value;
+  const personalLabel = locale === "ko" ? "개인화" : "Personalization", flyoutTitle = shownFlyout === "personal" ? personalLabel : shownFlyout === "tools" ? c.tools : c.skills;
   useEffect(() => { if (!addMenuOpen) setMenuFlyout(null); }, [addMenuOpen]);
-  const hoverFlyout = (event: React.PointerEvent, value: "tools" | "skills" | null) => { if (event.pointerType === "mouse") setMenuFlyout(value); };
+  const hoverFlyout = (event: React.PointerEvent, value: MenuFlyout | null) => { if (event.pointerType === "mouse") setMenuFlyout(value); };
   const[toolGroups,setToolGroups]=useState<Record<string,boolean>>({internet:true,awareness:true,agent:true,interaction:true,workspace:true,mcp:true});
   const toggleToolGroup=(key:string)=>setToolGroups(current=>({...current,[key]:!current[key]}));
   useEffect(() => {
@@ -2401,8 +2490,8 @@ function Composer(props: { hideTools?: boolean; lmfCache?: { expiresAt: number; 
     if (!shell || !measure) return;
     const controls = (leadRef.current?.offsetWidth || 0) + (trailRef.current?.offsetWidth || 0);
     const available = shell.clientWidth - controls - INLINE_COMPOSER_CHROME;
-    setExpanded(shouldExpandComposer(stackedRows, draft, available, measure.scrollWidth));
-  }, [draft, shellWidth, stackedRows, activeToolCount]);
+    setExpanded(current => nextComposerExpanded(current, stackedRows, draft, available, measure.scrollWidth));
+  }, [draft, shellWidth, stackedRows, activeToolCount + activeSkillCount]);
   useLayoutEffect(() => {
     const element = textRef.current;
     if (!element) return;
@@ -2431,15 +2520,16 @@ function Composer(props: { hideTools?: boolean; lmfCache?: { expiresAt: number; 
             {/* The agent's tools are set in its own settings, not from the chat's menu. */}
             {!props.hideTools && <>
               <hr className="add-menu-divider" />
+              <button type="button" className={`add-menu-action add-menu-branch ${menuFlyout === "personal" ? "open" : ""}`} aria-expanded={menuFlyout === "personal"} onPointerEnter={event => hoverFlyout(event, "personal")} onClick={() => setMenuFlyout(current => current === "personal" ? null : "personal")}><UserRoundCog size={17} /><span><strong>{personalLabel}</strong></span><ChevronRight size={15} /></button>
               <button type="button" className={`add-menu-action add-menu-branch ${menuFlyout === "tools" ? "open" : ""}`} aria-expanded={menuFlyout === "tools"} onPointerEnter={event => hoverFlyout(event, "tools")} onClick={() => setMenuFlyout(current => current === "tools" ? null : "tools")}><Wrench size={17} /><span><strong>{c.tools}</strong></span>{activeToolCount > 0 && <em>{activeToolCount}</em>}<ChevronRight size={15} /></button>
               <button type="button" className={`add-menu-action add-menu-branch ${menuFlyout === "skills" ? "open" : ""}`} aria-expanded={menuFlyout === "skills"} onPointerEnter={event => hoverFlyout(event, "skills")} onClick={() => setMenuFlyout(current => current === "skills" ? null : "skills")}><Sparkles size={17} /><span><strong>{c.skills}</strong></span>{activeSkillCount > 0 && <em>{activeSkillCount}</em>}<ChevronRight size={15} /></button>
             </>}
           </div>}
-          {addMenuMounted && !props.hideTools && shownFlyout && <div key={shownFlyout} className={`popover add-menu-popover add-menu-flyout ${addMenuClosing || flyout.closing ? "closing" : ""}`} role="group" aria-label={shownFlyout === "tools" ? c.tools : c.skills}>
-            <p>{shownFlyout === "tools" ? c.tools : c.skills}</p>
+          {addMenuMounted && !props.hideTools && shownFlyout && <div key={shownFlyout} className={`popover add-menu-popover add-menu-flyout ${addMenuClosing || flyout.closing ? "closing" : ""}`} role="group" aria-label={flyoutTitle}>
+            <p>{flyoutTitle}</p>
             {/* On a phone the list covers the menu: its title goes back to it. */}
-            <button type="button" className="add-menu-back" onClick={() => setMenuFlyout(null)}><ChevronLeft size={16} /><span>{shownFlyout === "tools" ? c.tools : c.skills}</span></button>
-            {shownFlyout === "tools" ? TOOL_SECTION_ORDER.map(section => {
+            <button type="button" className="add-menu-back" onClick={() => setMenuFlyout(null)}><ChevronLeft size={16} /><span>{flyoutTitle}</span></button>
+            {shownFlyout === "personal" ? <PersonalMenuRows ko={locale === "ko"} /> : shownFlyout === "tools" ? TOOL_SECTION_ORDER.map(section => {
               const providers = menuTools.filter(manifest => manifest.section === section).sort((left, right) => left.order - right.order);
               if (!providers.length) return null;
               return <section key={section} className={`composer-tool-group ${section === "mcp" ? "mcp-tool-group" : ""}`}><button type="button" aria-expanded={toolGroups[section]} onClick={() => toggleToolGroup(section)}><span>{TOOL_SECTION_LABELS[section][locale]}</span><ChevronDown size={14} /></button><Collapse open={Boolean(toolGroups[section])} lazy><div>{providers.map(manifest => <ToolProviderEntry key={manifest.id} manifest={manifest} c={c} locale={locale} />)}</div></Collapse></section>;
@@ -2447,9 +2537,8 @@ function Composer(props: { hideTools?: boolean; lmfCache?: { expiresAt: number; 
           </div>}
         </div>
         {attachments.length > 0 && <small className="attachment-count">{attachments.length} {c.imagesAttached}</small>}
-        {!props.hideTools && activeToolCount > 0 && <small className="enabled-tools"><Wrench size={11} />{activeToolCount}</small>}
+        {!props.hideTools && activeToolCount + activeSkillCount > 0 && <small className="enabled-tools" title={`${c.tools} ${activeToolCount} · ${c.skills} ${activeSkillCount}`}><Puzzle size={12} />{activeToolCount + activeSkillCount}</small>}
         {!props.hideTools && toolMenu.state.providers.storage?.folder && <ChatFolderChip ko={locale === "ko"} value={toolMenu.state.providers.storage.folder} onOpen={toolMenu.pickFolder} onClear={() => toolMenu.setFolder(undefined)} />}
-        {!props.hideTools && activeSkillCount > 0 && <small className="enabled-tools"><Sparkles size={11} />{activeSkillCount}</small>}
       </div>
       <div className="composer-field">
         {suggestions.length > 0 && <div className="slash-suggestions" role="listbox" aria-label={locale === "ko" ? "명령어" : "Commands"}>
@@ -2480,6 +2569,7 @@ function Composer(props: { hideTools?: boolean; lmfCache?: { expiresAt: number; 
         <button className={`send-button ${showStop ? "stopping" : ""} ${sendHeld ? "held" : ""}`} type="submit" disabled={!showStop && (uploadingImages || Boolean(pendingInput))} aria-busy={sendHeld || undefined} title={sendHeld ? c.sendHeld : undefined} aria-label={sendHeld ? c.sendHeld : showStop ? c.stop : pendingInput ? c.choiceWaiting : isGenerating ? c.addToQueue : c.send}>{sendHeld ? <LoaderCircle className="spin" size={18} /> : showStop ? <Square size={14} fill="currentColor" /> : <ArrowUp size={20} />}</button>
       </div>
     </form>
+    <KeptPromptBanner ko={locale === "ko"} />
     <p className="composer-note">{c.disclaimer}{props.organizationNotice && <><br />{c.organizationNotice}</>}</p>
   </div>;
 }
@@ -2513,7 +2603,7 @@ function CodeSnippet({ c, children, fadeDurationMs = 0 }: { c: CopySet; children
   </div>;
 }
 
-const MENU_TOOL_ICONS: Record<ToolIcon, typeof Wrench> = { search: Globe2, link: Link2, braces: Braces, clock: Clock3, alarm: AlarmClock, "map-pin": MapPin, "hard-drive": HardDrive, "list-checks": ListChecks, code: Code2, cable: Cable, wrench: Wrench, globe: Globe2, video: Video, monitor: Monitor, layout: LayoutTemplate };
+const MENU_TOOL_ICONS: Record<ToolIcon, typeof Wrench> = { search: Globe2, link: Link2, braces: Braces, clock: Clock3, alarm: AlarmClock, "map-pin": MapPin, "hard-drive": HardDrive, "list-checks": ListChecks, code: Code2, cable: Cable, wrench: Wrench, globe: Globe2, video: Video, monitor: Monitor, layout: LayoutTemplate, brain: Brain, history: History };
 
 /** A bounded number option. Typing stays free; the value is clamped and saved when the field loses focus or on Enter. */
 function OptionNumber({ field, value, locale, onChange }: { field: Extract<ToolOptionField, { kind: "integer" }>; value: number; locale: Locale; onChange: (value: number) => void }) {
@@ -2613,13 +2703,6 @@ function ProfileCard({ ko, name, settingsLabel, onSettings, onPersonalization, o
       { id: "sign-out", label: ko ? "로그아웃" : "Sign out", icon: <LogOut size={16} />, onSelect: onSignOut },
     ]} />}
   </div>;
-}
-
-/** Empty for now: the place is there, its contents come later. */
-function PersonalizationDialog({ ko, onClose }: { ko: boolean; onClose: () => void }) {
-  const { ref, close, closing } = useModalTransition(onClose), title = ko ? "개인화" : "Personalization";
-  return createPortal(<div ref={ref} tabIndex={-1} className={`harness-modal-layer ${closing ? "modal-closing" : ""}`} role="dialog" aria-modal="true" aria-label={title}><button className="settings-backdrop" tabIndex={-1} onClick={() => close()} aria-label={ko ? "닫기" : "Close"} />
-    <section className="harness-dialog personalization-dialog"><header><h2>{title}</h2><button type="button" onClick={() => close()} aria-label={ko ? "닫기" : "Close"}><X size={20} /></button></header></section></div>, document.body);
 }
 
 /** Settings > Account: every chat at once, downloaded or deleted. */
@@ -2825,7 +2908,7 @@ function MultipleChoiceResponse({ event }: { event: ToolEvent }) {
   })}</div></div>;
 }
 
-const EVENT_TOOL_ICONS: Record<ToolIcon, typeof Wrench> = { search: Search, link: Link2, braces: Braces, clock: Clock3, alarm: AlarmClock, "map-pin": LocateFixed, "hard-drive": HardDrive, "list-checks": ListChecks, code: Code2, cable: Cable, wrench: Wrench, globe: Globe2, video: Video, monitor: Monitor, layout: LayoutTemplate };
+const EVENT_TOOL_ICONS: Record<ToolIcon, typeof Wrench> = { search: Search, link: Link2, braces: Braces, clock: Clock3, alarm: AlarmClock, "map-pin": LocateFixed, "hard-drive": HardDrive, "list-checks": ListChecks, code: Code2, cable: Cable, wrench: Wrench, globe: Globe2, video: Video, monitor: Monitor, layout: LayoutTemplate, brain: Brain, history: History };
 
 function ToolEventIcon({ name, size = 15 }: { name: string; size?: number }) {
   const Icon = EVENT_TOOL_ICONS[toolIconFor(name)] || Wrench;

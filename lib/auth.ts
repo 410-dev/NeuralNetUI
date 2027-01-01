@@ -324,7 +324,7 @@ export function updateUserPreferences(userId: string, displayName: string, prefe
   const row = db.prepare("SELECT preferences FROM users WHERE id = ?").get(userId) as { preferences: string } | undefined;
   let existing: Record<string, unknown> = {};
   try { existing = JSON.parse(row?.preferences || "{}"); } catch { /* unreadable preferences start again */ }
-  const kept = Object.fromEntries(["enabledTools", "systemPromptOverrides"].filter(key => key in existing).map(key => [key, existing[key]]));
+  const kept = Object.fromEntries(["enabledTools", "systemPromptOverrides", "personalization", "personalSwitches"].filter(key => key in existing).map(key => [key, existing[key]]));
   db.prepare("UPDATE users SET display_name = ?, preferences = ?, updated_at = ? WHERE id = ?")
     .run(displayName, JSON.stringify({ ...kept, ...preferences }), new Date().toISOString(), userId);
 }

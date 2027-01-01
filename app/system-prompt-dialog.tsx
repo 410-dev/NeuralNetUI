@@ -1,21 +1,23 @@
 "use client";
 import { useState } from "react";
 import { createPortal } from "react-dom";
-import { LoaderCircle, MessagesSquare, RotateCcw, X } from "lucide-react";
+import { LoaderCircle, MessagesSquare, RefreshCw, RotateCcw, X } from "lucide-react";
 import { DEFAULT_ROLE_TURNS, MAX_ROLE_TURN_MARKER_LENGTH, wrapUserTurn, type RoleTurns } from "@/lib/role-turns";
 import { SelectMenu } from "@/app/select-menu";
 import { useModalTransition } from "@/lib/use-modal-focus";
-import { composeSystemPrompt, DEFAULT_PRESET_KEY, MAX_SYSTEM_PROMPT_OVERRIDE_LENGTH, systemPromptOverride, type SystemPromptOverrides } from "@/lib/system-prompt";
+import { DEFAULT_PRESET_KEY, MAX_SYSTEM_PROMPT_OVERRIDE_LENGTH, systemPromptOverride, type SystemPromptOverrides } from "@/lib/system-prompt";
 import type { ModelConfig } from "@/lib/types";
 
 /**
  * Shows the whole system prompt a model sends with each reasoning preset and lets the person rewrite it for the
- * current chat only. The default it starts from is the account's own prompt for the model (or the server default)
- * with the preset applied. Edits to several presets are kept until Save; a prompt put back to that default is removed.
+ * current chat only. The default it starts from is the prompt recorded in the chat, or for a new chat the account's own
+ * prompt for the model (or the server default) with the preset applied. Edits to several presets are kept until Save; a prompt put back to that default is removed.
  * While this chat's role turn markers are on for the model, a strip above the prompt edits the marker text.
  */
-export function SystemPromptDialog({ ko, model, personalPrompt, initialPresetId, overrides, roleTurns, onSave, onClose }: {
-  ko: boolean; model: ModelConfig; personalPrompt?: string; initialPresetId?: string; overrides: SystemPromptOverrides; roleTurns?: RoleTurns;
+export function SystemPromptDialog({ ko, model, initialPresetId, overrides, defaultFor, onRefresh, roleTurns, onSave, onClose }: {
+  ko: boolean; model: ModelConfig; initialPresetId?: string; overrides: SystemPromptOverrides; roleTurns?: RoleTurns;
+  /** What the chat sends without an edit: the prompt recorded in it, or the settings' own. */
+  defaultFor: (presetId?: string) => { prompt: string; outdated: boolean }; onRefresh: (presetId?: string) => Promise<void>;
   onSave: (changes: Array<{ presetId?: string; prompt: string | null }>, roleTurns?: RoleTurns) => Promise<void>; onClose: () => void;
 }) {
   const [markers, setMarkers] = useState(roleTurns);
@@ -28,7 +30,7 @@ export function SystemPromptDialog({ ko, model, personalPrompt, initialPresetId,
   const [error, setError] = useState("");
   const { ref, close, closing } = useModalTransition(onClose);
   const key = presetId || DEFAULT_PRESET_KEY;
-  const composedFor = (id?: string) => composeSystemPrompt({ systemPrompt: personalPrompt?.trim() ? personalPrompt : model.systemPrompt }, presets.find(preset => preset.id === id));
+  const composedFor = (id?: string) => defaultFor(id).prompt;
   const storedFor = (id?: string) => systemPromptOverride(overrides, model.id, id) ?? composedFor(id);
   const composed = composedFor(presetId);
   const text = drafts[key] ?? storedFor(presetId);
@@ -59,6 +61,8 @@ export function SystemPromptDialog({ ko, model, personalPrompt, initialPresetId,
         : "The model's whole system prompt with the selected reasoning preset applied. Edits apply to this chat only and carry over to a new chat opened from it. After a page reload, new chats start from the value in Settings > Models."}</p>
       <div className="system-prompt-status"><b className={customized ? "customized" : ""}>{customized ? (ko ? "이 채팅 전용" : "This chat") : (ko ? "기본값" : "Default")}</b>
         <button type="button" className="subtle-action" disabled={!customized} onClick={() => setDrafts(current => ({ ...current, [key]: composed }))}><RotateCcw size={14} />{ko ? "기본값으로 되돌리기" : "Restore default"}</button></div>
+      {defaultFor(presetId).outdated && <div className="system-prompt-outdated"><span>{ko ? "이 채팅에는 전에 기록된 프롬프트가 쓰입니다. 설정의 프롬프트는 그 뒤에 바뀌었습니다." : "This chat uses the prompt it was given earlier. The one in the settings has changed since."}</span>
+        <button type="button" className="subtle-action" onClick={() => void onRefresh(presetId)}><RefreshCw size={14} />{ko ? "갱신" : "Update"}</button></div>}
       {markers?.enabled && <div className="role-turns-strip">
         <header><strong><MessagesSquare size={14} />{ko ? "역할 턴 구분 문자열" : "Role turn markers"}</strong>
           <button type="button" className="subtle-action" disabled={markersDefault} onClick={() => setMarkers({ ...markers, before: DEFAULT_ROLE_TURNS.before, after: DEFAULT_ROLE_TURNS.after })}><RotateCcw size={13} />{ko ? "기본값" : "Default"}</button></header>

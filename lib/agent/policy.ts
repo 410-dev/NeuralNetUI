@@ -22,7 +22,7 @@ const WRITE_WORDS = /(click|type|fill|submit|press|select|upload|download|write|
 export function isReadOnlyCall(providerId: string, functionName: string, args: Record<string, unknown>, readOnlyHint?: boolean) {
   if (providerId.startsWith("mcp:")) return readOnlyHint === true;
   switch (providerId) {
-    case "web-search": case "page-visit": case "current-time": case "artifact": return true;
+    case "web-search": case "page-visit": case "current-time": case "artifact": case "chat-reference": return true;
     case "youtube": return functionName !== "download_youtube_video";
     case "scheduled-tasks": return functionName === "scheduled_task_control" || functionName === "list_scheduled_tasks";
     case "storage": return ["search", "read", "list"].includes(String(args.action || "").toLowerCase());

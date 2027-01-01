@@ -47,7 +47,11 @@ import { assertRoomForChat } from "./storage-usage";
 import { acquirePlanAdmission, assertPlanAccess, planDisabledToolIds, clearLiveTokenUsage, recordTokenUsage, releasePlanAdmission, remainingPlanOutputTokens, setLiveTokenUsage } from "./plans";
 import { generateCompatibleImage } from "./image-generation";
 import { createThinkingSplitter, effectiveThinkingTags, normalizeThinkingTags, type ThinkingTag } from "./thinking-tags";
-import { canPersonalizeSystemPrompt, readModelSystemPrompts, readSystemPromptOverrides, resolveSystemPrompt } from "./system-prompt";
+import { canPersonalizeSystemPrompt, readModelSystemPrompts, readSystemPromptOverrides, resolveChatPrompt } from "./system-prompt";
+import { personalPlan } from "./personal-runtime";
+import { chatPromptRecords, chatSwitches, keepMemorySnapshot, memorySnapshot, setChatSwitches } from "./personal-store";
+import { bindPrompt } from "./prompt-records";
+import { normalizePersonalSwitches } from "./personalization";
 import { readUserPreferences } from "./auth";
 
 type InputMessage = { id?: string; role: "user" | "assistant" | "system"; content: string; contextPrefix?: string; reasoning_content?: string; toolEvents?: ToolEvent[]; attachments?: Array<{ id: string }> };
@@ -84,6 +88,8 @@ export type StartChatJobInput = {
   reasoningPresetId?: string;
   /** This chat's own system prompts by model id, then reasoning preset id. */
   systemPromptOverrides?: Record<string, Record<string, string>>;
+  /** This chat's personalization switches. Left out (older clients, scheduled runs): the stored ones. */
+  personalization?: unknown;
   sendReasoning?: boolean;
   /** Tool switches for this request: the provider format, or the legacy switch object from older clients. */
   tools?: ToolState | Record<string, unknown>;
@@ -736,7 +742,10 @@ async function run(job: ChatJob) {
     // An account's own rewrite of this model and preset replaces the composed prompt, where the model allows it.
     // This chat's prompt, then the account's prompt for the model, then the server default — where the model allows it.
     const allowed = canPersonalizeSystemPrompt(selected, job.userRole);
-    const composedPrompt = resolveSystemPrompt({ model, selectedId: selected.id, preset, allowed, personal: readModelSystemPrompts(readUserPreferences(job.userId))[selected.id], session: readSystemPromptOverrides(job.input.systemPromptOverrides) });
+    // A chat keeps the prompt it was given; the agent's sessions follow the settings as they are.
+    const resolvedPrompt = resolveChatPrompt({ model, selectedId: selected.id, preset, allowed, personal: readModelSystemPrompts(readUserPreferences(job.userId))[selected.id], session: readSystemPromptOverrides(job.conversation.systemPromptOverrides), ...(job.agent ? {} : { records: chatPromptRecords(job.input.conversationId) }) });
+    if (!job.agent) bindPrompt(job.userId, job.input.conversationId, { selected, preset, allowed, resolved: resolvedPrompt });
+    const composedPrompt = resolvedPrompt.prompt;
     let systemPrompt = job.agent ? [composedPrompt, job.agent.systemPrompt].filter(Boolean).join("\n\n") : composedPrompt;
     if (model.imageGeneration === true) {
       if (connection.driver !== "openai") throw new Error("Image generation currently requires an OpenAI-compatible connection.");
@@ -773,6 +782,13 @@ async function run(job: ChatJob) {
       trackPhase(job); stampTotalDuration(job); job.waitPhase = undefined; job.waitProgress = undefined; job.status = "completed";
       await persist(job); broadcast(job, true); finishSubscribers(job); return;
     }
+    // What the person told every model, after the model's own prompt (and the agent's).
+    const personal = personalPlan({
+      userId: job.userId, conversationId: job.input.conversationId, place: job.agent ? "agent" : "chat", language: job.input.clientContext?.language, contextWindow: effectiveContextWindowTokens(model, config.models),
+      ...(job.agent ? {} : { switches: chatSwitches(job.userId, job.input.conversationId), temporary: job.conversation.temporary === true }), fresh: memorySnapshot(job.input.conversationId) !== undefined && await promptCacheCold(job, connection.driver),
+    });
+    if (personal.memoryList !== undefined) keepMemorySnapshot(job.userId, job.input.conversationId, personal.memoryList);
+    systemPrompt = [systemPrompt, personal.text].filter(Boolean).join("\n\n");
     // The branch's context state (summary, dropped details, context-view edits) shapes what the model receives.
     let contextState: ContextState | undefined;
     // The agent's main chat: once the provider's prompt cache has gone cold, the tool records before the turns kept word
@@ -787,7 +803,7 @@ async function run(job: ChatJob) {
     const contextInput = { ...job.input, messages: appliedContext.entries.map(({ message: { reasoning, ...message } }) => ({ ...message, ...(reasoning ? { reasoning_content: reasoning } : { reasoning_content: undefined }) })) };
     // Role turn markers (experimental): the chat's own switch for this model, only while the workspace allows them and
     // the account may personalize this model's prompts. The agent keeps its own message format.
-    const roleTurns = !job.agent && allowed && config.harnessSettings?.roleTurnsEnabled === true ? readRoleTurns(readSystemPromptOverrides(job.input.systemPromptOverrides), selected.id) : undefined;
+    const roleTurns = !job.agent && allowed && config.harnessSettings?.roleTurnsEnabled === true ? readRoleTurns(readSystemPromptOverrides(job.conversation.systemPromptOverrides), selected.id) : undefined;
     let messages: UpstreamMessage[] = await upstreamMessages(contextInput, job.userId, systemPrompt, config.toolSettings, model, roleTurns);
     if (appliedContext.summary) {
       const systems = messages.findLastIndex(message => message.role === "system") + 1;
@@ -812,7 +828,7 @@ async function run(job: ChatJob) {
     const levels = accountLevels(job.userId);
     const requestedState = withChatFolder(job.agent ? agentToolState(withAccountSwitches(job.agent.toolState ?? requestToolState(job.input.tools), levels), job.agent.autonomous, job.agent.mode) : job.scheduled ? scheduledToolState(withAccountSwitches(requestToolState(job.input.tools), levels)) : withAccountSwitches(requestToolState(job.input.tools), levels), job);
     toolRequest.toolState = requestedState;
-    const resolvedTools = await resolveTools(toolRequest, requestedState, job.agent ? [...toolSources(), ...job.agent.sources] : toolSources());
+    const resolvedTools = await resolveTools(toolRequest, requestedState, [...toolSources(), ...(job.agent?.sources ?? []), personal.source]);
     for (const dropped of resolvedTools.rejected) console.warn(`Tool ${dropped.name} from ${dropped.provider} was not offered: ${dropped.reason}.`);
     // Enabled skills teach the model how to use their functions: their instructions follow the system prompt.
     const skillPrompt = resolvedTools.instructions.join("\n\n");
@@ -1156,6 +1172,7 @@ export async function startChatJob(input: StartChatJobInput, userId: string, use
     const folder = requestToolState(input.tools).providers.storage?.folder;
     if (folder) setChatFolder(userId, input.conversationId, folder);
   }
+  if (!options.agent && input.personalization !== undefined) setChatSwitches(userId, input.conversationId, input.personalization);
   const job: ChatJob = {
     agent: options.agent, scheduled: options.scheduled, userId, userRole, input, conversation: input.systemPromptOverrides ? { ...conversation, systemPromptOverrides: readSystemPromptOverrides(input.systemPromptOverrides) } : conversation, status: "running", waitPhase: "preparing-response", controller: new AbortController(), subscribers: new Set(), waiting: new Map(),
     repetitionRules: agentRepetitionRules(normalizeRepetitionSettings(config.harnessSettings?.repetitionDetection), Boolean(options.agent)), repetitionCheck: { size: 0, at: 0 },
@@ -1212,7 +1229,7 @@ const overheadCache = new Map<string, { at: number; value: { toolDefinitionToken
  * definitions the switched-on tools would offer, and (for the agent's chat) its own system prompt. The context donut
  * shows these from the first message on. Listing MCP tools may call the servers, so results are kept for a minute.
  */
-export async function estimateRequestOverhead(userId: string, userRole: UserRole, input: { modelId: string; aliasBaseModelId?: string; tools?: unknown; conversationId?: string; clientContext?: StartChatJobInput["clientContext"]; agent?: { systemPrompt: string; toolState?: ToolState; sources: ToolProviderSource[] } }) {
+export async function estimateRequestOverhead(userId: string, userRole: UserRole, input: { modelId: string; aliasBaseModelId?: string; tools?: unknown; conversationId?: string; personalization?: unknown; temporary?: boolean; clientContext?: StartChatJobInput["clientContext"]; agent?: { systemPrompt: string; toolState?: ToolState; sources: ToolProviderSource[] } }) {
   const config = await readConfig();
   const { model } = runtimeModel(config, { modelId: input.modelId, aliasBaseModelId: input.aliasBaseModelId }, userId);
   const levels = accountLevels(userId);
@@ -1221,8 +1238,12 @@ export async function estimateRequestOverhead(userId: string, userRole: UserRole
   const state = folder ? setStorageFolder(plain, folder) : plain;
   const conversation = input.conversationId ? await readConversation(input.conversationId, userId).catch(() => undefined) : undefined;
   const history = (conversation?.branches || []).flatMap(branch => branch.messages).flatMap(message => message.toolEvents || []);
+  // Only a chat of this account's own says anything about what it was told.
+  const own = conversation ? input.conversationId : undefined;
+  const personal = personalPlan({ userId, conversationId: own, place: input.agent ? "agent" : "chat", language: input.clientContext?.language, contextWindow: effectiveContextWindowTokens(model, config.models),
+    ...(input.agent ? {} : { switches: normalizePersonalSwitches(input.personalization, chatSwitches(userId, own)), temporary: conversation?.temporary ?? input.temporary === true }) });
   // The chat's tool calls are in the key: definitions read on demand join the list.
-  const key = JSON.stringify([userId, model.id, input.conversationId || "", input.agent ? input.agent.systemPrompt : "", state, history.length]);
+  const key = JSON.stringify([userId, model.id, input.conversationId || "", input.agent ? input.agent.systemPrompt : "", personal.text, personal.tools, state, history.length]);
   const cached = overheadCache.get(key);
   if (cached && Date.now() - cached.at < 60_000) return cached.value;
   const controller = new AbortController(); const timer = setTimeout(() => controller.abort(), 20_000);
@@ -1236,11 +1257,11 @@ export async function estimateRequestOverhead(userId: string, userRole: UserRole
       disabledTools: planDisabledToolIds(userId), managedTools: managedToolsInstalled(userId),
       ...(input.agent ? { agent: { userId, mode: "main" as const, autonomous: false } } : {}),
     };
-    const resolved = await resolveTools(request, state, input.agent ? [...toolSources(), ...input.agent.sources] : toolSources());
+    const resolved = await resolveTools(request, state, [...toolSources(), ...(input.agent?.sources ?? []), personal.source]);
     const definitions = resolved.definitions;
     // Skill instructions join the system prompt, so they count with it.
     const skillPrompt = resolved.instructions.join("\n\n");
-    const value = { toolDefinitionTokens: definitions.length ? estimateTokens(definitions) : 0, systemTokens: (input.agent ? estimateTokens(input.agent.systemPrompt) : 0) + (skillPrompt ? estimateTokens(skillPrompt) : 0) };
+    const value = { toolDefinitionTokens: definitions.length ? estimateTokens(definitions) : 0, systemTokens: (input.agent ? estimateTokens(input.agent.systemPrompt) : 0) + (skillPrompt ? estimateTokens(skillPrompt) : 0) + (personal.text ? estimateTokens(personal.text) : 0) };
     overheadCache.set(key, { at: Date.now(), value });
     if (overheadCache.size > 500) overheadCache.delete(overheadCache.keys().next().value!);
     return value;

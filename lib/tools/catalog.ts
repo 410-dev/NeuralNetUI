@@ -14,7 +14,7 @@ export type ToolCategory = "internet" | "awareness" | "agent" | "interaction";
 /** Menu section: the fixed built-in categories, then the installed tiers. */
 /** "skill" holds providers that teach the model a way of working (instructions plus their own functions). */
 export type ToolSection = ToolCategory | "workspace" | "mcp" | "skill";
-export type ToolIcon = "search" | "link" | "braces" | "clock" | "alarm" | "map-pin" | "hard-drive" | "list-checks" | "code" | "cable" | "wrench" | "globe" | "video" | "monitor" | "layout";
+export type ToolIcon = "search" | "link" | "braces" | "clock" | "alarm" | "map-pin" | "hard-drive" | "list-checks" | "code" | "cable" | "wrench" | "globe" | "video" | "monitor" | "layout" | "brain" | "history";
 export type Localized = Record<Locale, string>;
 
 export type ToolOptionField =
@@ -169,11 +169,31 @@ export const BUILTIN_TOOL_PROVIDERS: readonly ToolProviderManifest[] = [
   },
 ];
 
+/**
+ * Functions that come with personalization. They are switched in its own screen and menu section, so they are in no tool
+ * list; the manifests give their calls a name and an icon.
+ */
+export const PERSONAL_TOOL_PROVIDERS: readonly ToolProviderManifest[] = [
+  {
+    id: "personal-memory", origin: "builtin", section: "awareness", order: 90, icon: "brain", defaultEnabled: true,
+    label: text("Memory", "메모리"), description: text("Lets the model remember things about you", "모델이 사용자에 대해 기억하도록 허용"),
+    functions: [{ name: "user_memory", label: text("Memory", "메모리"), description: text("Saves, corrects and removes memories about you", "사용자에 대한 기억 저장·수정·삭제") }],
+  },
+  {
+    id: "chat-reference", origin: "builtin", section: "awareness", order: 91, icon: "history", defaultEnabled: true,
+    label: text("Earlier chats", "기존 채팅 참조"), description: text("Lets the model find and summarize your earlier chats", "모델이 지난 채팅을 찾아 요약해 읽도록 허용"),
+    functions: [
+      { name: "search_past_chats", label: text("Search earlier chats", "지난 채팅 검색"), description: text("Titles, dates and matching lines", "제목·날짜와 일치하는 문장") },
+      { name: "read_past_chat", label: text("Read an earlier chat", "지난 채팅 읽기"), description: text("A summary written by a model", "모델이 쓴 요약") },
+    ],
+  },
+];
+
 /** Skill providers, listed apart from tools in the composer's menu. */
 export const isSkillProvider = (manifest: Pick<ToolProviderManifest, "section">) => manifest.section === "skill";
 
 const builtinById = new Map(BUILTIN_TOOL_PROVIDERS.map(manifest => [manifest.id, manifest]));
-const builtinByFunction = new Map(BUILTIN_TOOL_PROVIDERS.flatMap(manifest => manifest.functions.map(fn => [fn.name, manifest] as const)));
+const builtinByFunction = new Map([...BUILTIN_TOOL_PROVIDERS, ...PERSONAL_TOOL_PROVIDERS].flatMap(manifest => manifest.functions.map(fn => [fn.name, manifest] as const)));
 
 export function builtinToolProvider(id: string) { return builtinById.get(id); }
 

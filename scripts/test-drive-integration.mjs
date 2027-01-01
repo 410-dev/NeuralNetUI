@@ -177,7 +177,7 @@ try {
     await page.getByRole('button', { name: '새 채팅' }).first().click(); await chip.waitFor({ state: 'detached' });
     await page.goto(`${root}/chat/${chatId}`); await chip.getByText('개인').waitFor();
     // From the composer's tool menu: change the access, then remove the folder.
-    await page.locator('.add-menu-wrap > .icon-button').click(); await page.locator('.add-menu-branch').first().hover(); await delay(500); await page.getByRole('button', { name: '저장소 접근 세부 항목 펼치기' }).click(); await shot(page, 'composer-row'); await page.locator('.folder-scope-row > button').first().click();
+    await page.locator('.add-menu-wrap > .icon-button').click(); await page.locator('.add-menu-branch', { hasText: '도구' }).hover(); await delay(500); await page.getByRole('button', { name: '저장소 접근 세부 항목 펼치기' }).click(); await shot(page, 'composer-row'); await page.locator('.folder-scope-row > button').first().click();
     const choose = page.getByRole('dialog', { name: 'AI가 쓸 폴더' }); await choose.getByRole('radio', { name: '읽기만' }).click(); await shot(page, 'scope-dialog'); await choose.getByRole('button', { name: '이 폴더 사용' }).click();
     for (let i = 0; i < 40 && (await json(`/api/drive/scope?conversation=${chatId}`)).folder.access !== 'read'; i++) await delay(50);
     assert.equal((await json(`/api/drive/scope?conversation=${chatId}`)).folder.access, 'read');

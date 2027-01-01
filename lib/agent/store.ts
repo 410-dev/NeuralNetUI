@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { forgetMemorySnapshots } from "../memory-snapshots.ts";
 import { db } from "../database.ts";
 import { normalizeToolState, type StorageFolder, type ToolState } from "../tools/state.ts";
 import { normalizeLevels, type ToolLevels } from "../tools/levels.ts";
@@ -187,11 +188,15 @@ export function updateAgentItem(userId: string, id: string, input: AgentItemInpu
   const startsAt = iso(input.startsAt), endsAt = iso(input.endsAt);
   db.prepare("UPDATE agent_items SET title = ?, body = ?, status = ?, starts_at = ?, ends_at = ?, updated_at = ? WHERE id = ? AND user_id = ?")
     .run(title, pick(input.body?.slice(0, 20_000), current.body), pick(input.status?.slice(0, 40), current.status), pick(startsAt, current.startsAt), pick(endsAt, current.endsAt), now(), id, userId);
+  if (current.kind === "memory") forgetMemorySnapshots(userId, "agent");
   return getAgentItem(userId, id)!;
 }
 
 export function removeAgentItem(userId: string, id: string) {
-  return db.prepare("DELETE FROM agent_items WHERE id = ? AND user_id = ?").run(id, userId).changes > 0;
+  const memory = getAgentItem(userId, id)?.kind === "memory";
+  const removed = db.prepare("DELETE FROM agent_items WHERE id = ? AND user_id = ?").run(id, userId).changes > 0;
+  if (removed && memory) forgetMemorySnapshots(userId, "agent");
+  return removed;
 }
 
 // ---------------------------------------------------------------- schedules (notify-wakeup and scheduled tasks)
