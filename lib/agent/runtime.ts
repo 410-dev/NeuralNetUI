@@ -363,8 +363,6 @@ async function startRun(run: AgentRun) {
   const profile = readAgentProfile(run.userId);
   if (!profile) throw new Error("No agent profile.");
   const { settings, userId } = profile;
-  // Fails the run before anything is written when no model is usable by the agent.
-  await agentModel(userId, settings.subagentModelId || settings.modelId);
   // A task whose own tool list names a tool that is gone cannot do its work: say so at once instead of spending a run.
   const missing = run.kind === "schedule" && run.scheduleId ? missingTools(userId, getAgentSchedule(userId, run.scheduleId)?.tools) : [];
   if (missing.length) {
@@ -375,6 +373,8 @@ async function startRun(run: AgentRun) {
     if (run.report !== "always") await postToMain(userId, { content: `**${run.title}** · ${ko(settings) ? "실행 안 함" : "not run"}\n\n${reason}`, kind: "notice", runId: run.id });
     return;
   }
+  // Fails the run before anything is written when no model is usable by the agent.
+  await agentModel(userId, settings.subagentModelId || settings.modelId);
   const stamp = nowIso();
   const instructions = run.kind === "heartbeat" ? heartbeatInstructions(userId, settings) : run.instructions;
   // The time goes with the request, not the system prompt: a changing system prompt would restart the LMF session.

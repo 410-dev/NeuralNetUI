@@ -13,6 +13,8 @@
 .toolbox-icon { display: grid; place-items: center; color: var(--muted); }
 .toolbox-actions { display: flex; gap: 6px; flex: none; }
 .toolbox-dialog { width: min(520px, calc(100vw - 32px)); }
+.toolbox-dialog header p { margin: 4px 0 0; color: var(--muted); font-size: 12px; line-height: 1.5; }
+.toolbox-dialog .save-button { display: inline-flex; align-items: center; gap: 7px; }
 .toolbox-dialog-body { display: flex; flex-direction: column; gap: 16px; padding: 4px 0 12px; }
 .replace-choice { display: flex; flex-direction: column; gap: 6px; }
 .replace-choice > strong { font-size: 12.5px; margin-bottom: 2px; }
@@ -26,13 +28,13 @@
 .replace-option small { color: var(--muted); font-size: 11px; line-height: 1.5; }
 .replace-permission { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 9px 12px 11px 36px; border-top: 1px solid var(--border); animation: replace-in .22s var(--ease-out) both; }
 @keyframes replace-in { from { opacity: 0; transform: translateY(-4px); } }
-.task-tools { display: flex; flex-direction: column; gap: 10px; }
-.task-tools-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-.task-tools-head > span { display: flex; flex-direction: column; gap: 3px; font-size: 12.5px; }
-.task-tools-head small { color: var(--muted); font-size: 11px; line-height: 1.5; }
-.task-tools-missing { display: flex; align-items: center; gap: 9px; margin: 0; padding: 9px 12px; border-radius: var(--radius-md); background: rgba(224,168,74,.1); color: #e6bd78; font-size: 11.5px; line-height: 1.5; }
-.task-tools-missing > svg { flex: none; }
-.task-tools-missing > span { flex: 1; }
+.tool-pick { display: flex; flex-direction: column; gap: 10px; }
+.tool-pick-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.tool-pick-head > span { display: flex; flex-direction: column; gap: 3px; font-size: 12.5px; }
+.tool-pick-head small { color: var(--muted); font-size: 11px; line-height: 1.5; }
+.tool-pick-missing { display: flex; align-items: center; gap: 9px; margin: 0; padding: 9px 12px; border-radius: var(--radius-md); background: rgba(224,168,74,.1); color: #e6bd78; font-size: 11.5px; line-height: 1.5; }
+.tool-pick-missing > svg { flex: none; }
+.tool-pick-missing > span { flex: 1; }
 @media (max-width: 620px) {
   .toolbox-list > li { flex-wrap: wrap; }
   .toolbox-list > li > div:not(.select-menu) { flex: 1 1 60%; }

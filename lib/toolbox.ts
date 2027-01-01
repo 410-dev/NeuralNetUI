@@ -45,8 +45,11 @@ export function setAccountLevel(userId: string, toolId: string, level: ToolLevel
 // ---- where a tool is used
 
 export function toolUse(userId: string, toolId: string): ToolboxUse {
+  const agent = agentJson(userId), connectionId = connectionOf(toolId);
+  // Left unset, the agent follows the account's default; without one a computer is on and other connections are off.
+  const inherited = () => { const level = accountLevels(userId)[toolId]; return level ? level !== "off" : Boolean(connectionId && db.prepare("SELECT 1 FROM mcp_connections WHERE id = ? AND user_id = ? AND kind = 'vm'").get(connectionId, userId)); };
   return {
-    agent: agentJson(userId)?.toolState?.providers?.[toolId]?.enabled === true,
+    agent: agent !== undefined && (agent.toolState?.providers?.[toolId]?.enabled ?? inherited()),
     tasks: taskRows(userId).filter(row => row.enabled === 1 && (parse<string[]>(row.tools, []).includes(toolId) || parse<Switches>(row.tool_state, {}).providers?.[toolId]?.enabled === true)).map(({ id, title }) => ({ id, title })),
   };
 }
@@ -69,7 +72,7 @@ export function removedTools(userId: string): RemovedTool[] {
 /** Tools a hand-picked task list names that no longer exist. */
 export function missingTools(userId: string, tools: readonly string[] | undefined): string[] {
   return (tools ?? []).filter(id => { const connectionId = connectionOf(id); return connectionId !== undefined && !db.prepare("SELECT 1 FROM mcp_connections WHERE id = ? AND user_id = ?").get(connectionId, userId); })
-    .map(id => (db.prepare("SELECT name FROM toolbox_entries WHERE user_id = ? AND tool_id = ?").get(userId, id) as { name: string | null } | undefined)?.name || id.slice(0, PREFIX.length + 8));
+    .map(id => (db.prepare("SELECT name FROM toolbox_entries WHERE user_id = ? AND tool_id = ?").get(userId, id) as { name: string | null } | undefined)?.name || `#${id.slice(PREFIX.length, PREFIX.length + 8)}`);
 }
 
 // ---- removing and replacing
