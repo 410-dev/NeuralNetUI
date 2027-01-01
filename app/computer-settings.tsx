@@ -13,6 +13,8 @@ import { Collapse } from "./motion";
 import { SectionTitle } from "./section-title";
 import { SelectMenu } from "./select-menu";
 import { TextDialog } from "./text-dialog";
+import { loadToolbox, ReplaceChoice, usedBy, useToolbox } from "./toolbox-settings";
+import type { Replacement } from "@/lib/toolbox";
 
 type ConnectedApp = { id: string; name: string; createdAt: string; lastUsedAt?: string };
 type OwnComputer = Computer & { apps: ConnectedApp[]; calls: Array<{ app: string; tool: string; at: string }> };
@@ -59,13 +61,17 @@ const kindHelp = (kind: ComputerKind, ko: boolean) => ({
 function SetupCard({ ko, forOther, setups, onNeedRefresh }: { ko: boolean; forOther: boolean; setups: Setup[]; onNeedRefresh: () => void }) {
   const [kind, setKind] = useState<ComputerKind>("full");
   const [setup, setSetup] = useState<{ id: string; code: string; expiresAt: string }>(), [error, setError] = useState("");
-  const requested = useRef(false);
+  const { toolbox } = useToolbox(ko), removed = forOther ? [] : (toolbox?.removed ?? []).filter(item => item.kind !== "user");
+  // undefined: not answered yet; the command appears once it is (or when there is nothing to replace).
+  const [choice, setChoice] = useState<Replacement | null>(), answered = forOther || (toolbox !== undefined && (!removed.length || choice !== undefined));
+  const replaces = removed.length && choice ? choice : undefined, answer = JSON.stringify(replaces ?? null);
+  const requested = useRef("");
   const renew = useCallback(async () => {
     setError("");
-    try { setSetup(await send<{ id: string; code: string; expiresAt: string }>(ko, "/api/computers/setups", "POST", { forOther })); onNeedRefresh(); }
+    try { setSetup(await send<{ id: string; code: string; expiresAt: string }>(ko, "/api/computers/setups", "POST", { forOther, ...(answer === "null" ? {} : { replaces: JSON.parse(answer) }) })); onNeedRefresh(); }
     catch (problem) { setError(messageOf(problem)); }
-  }, [ko, forOther, onNeedRefresh]);
-  useEffect(() => { if (requested.current) return; requested.current = true; void renew(); }, [renew]);
+  }, [ko, forOther, answer, onNeedRefresh]);
+  useEffect(() => { if (!answered || requested.current === answer) return; requested.current = answer; setSetup(undefined); void renew(); }, [answered, answer, renew]);
   // The command always holds a code that still works: a new one is taken shortly before it runs out.
   const current = setups.find(item => item.id === setup?.id), installing = current?.stage === "installing";
   useEffect(() => {
@@ -81,8 +87,9 @@ function SetupCard({ ko, forOther, setups, onNeedRefresh }: { ko: boolean; forOt
       <li><strong>{ko ? "종류를 고릅니다" : "Choose a kind"}</strong>
         <div className="segmented-control" role="radiogroup" aria-label={ko ? "컴퓨터 종류" : "Kind of computer"}>{options.map(option => <button key={option.id} type="button" role="radio" aria-checked={kind === option.id} className={kind === option.id ? "active" : ""} onClick={() => setKind(option.id)}>{option.label}</button>)}</div>
         <small>{kindHelp(kind, ko)}</small></li>
+      {removed.length > 0 && <li><ReplaceChoice ko={ko} removed={removed} value={choice} onChange={setChoice} /></li>}
       <li><strong>{ko ? "명령어를 복사해 그 컴퓨터의 터미널에 붙여 넣습니다" : "Copy the command into that computer's terminal"}</strong>
-        <code className="computer-command">{command || (error ? "—" : ko ? "명령어를 만드는 중…" : "Preparing the command…")}</code>
+        <code className="computer-command">{command || (error ? "—" : !answered && removed.length ? (ko ? "위에서 대체 여부를 먼저 골라 주세요." : "Answer the question above first.") : ko ? "명령어를 만드는 중…" : "Preparing the command…")}</code>
         <span className="computer-row"><CopyButton ko={ko} text={command} label={ko ? "명령어 복사" : "Copy command"} primary /><small>{ko ? "한 번만 쓸 수 있는 명령어입니다. 다른 사람에게 보내지 마세요." : "It works once. Do not share it."}</small></span></li>
       <li><strong>{ko ? "기다리면 자동으로 연결됩니다" : "Wait; it connects by itself"}</strong>
         <span className={`computer-wait ${installing ? "installing" : ""}`} role="status"><LoaderCircle size={14} className="spin" />{installing ? (ko ? "설치하고 있습니다. 이 화면을 닫아도 계속 진행됩니다." : "Installing. It goes on even if you close this.") : (ko ? "명령어가 실행되기를 기다리는 중" : "Waiting for the command to run")}</span></li>
@@ -162,7 +169,8 @@ function ComputerCard({ ko, computer, connection, onChanged }: { ko: boolean; co
   const act = (work: () => Promise<unknown>) => { setNotice(""); void work().then(onChanged).catch(error => setNotice(messageOf(error))); };
   const change = (value: Record<string, unknown>) => act(() => send(ko, `/api/computers/${computer.id}`, "PATCH", value));
   async function remove() {
-    if (!await confirm({ tone: "danger", title: ko ? "컴퓨터 연결 해제" : "Disconnect computer", message: ko ? `${computer.name}의 연결을 해제할까요?` : `Disconnect ${computer.name}?`, detail: ko ? "컴퓨터의 파일과 프로그램은 그대로 남습니다. 도구 권한과 연결된 앱은 지워지고, 다시 쓰려면 새로 연결해야 합니다." : "Files and programs on the computer stay. Tool permissions and connected apps are removed, and you have to connect it again to use it.", confirmLabel: ko ? "연결 해제" : "Disconnect" })) return;
+    const names = usedBy((await loadToolbox(ko).catch(() => undefined))?.connected.find(item => item.id === `mcp:${computer.connectionId}`)?.use ?? { agent: false, tasks: [] }, ko);
+    if (!await confirm({ tone: "danger", title: ko ? "컴퓨터 연결 해제" : "Disconnect computer", message: ko ? `${computer.name}의 연결을 해제할까요?` : `Disconnect ${computer.name}?`, detail: `${ko ? "컴퓨터의 파일과 프로그램은 그대로 남습니다. 연결된 앱은 지워집니다. 다시 연결할 때 이 컴퓨터를 대체하도록 고르면 쓰던 곳과 권한을 이어받을 수 있습니다." : "Files and programs on the computer stay. Connected apps are removed. When you connect again, you can let the new one take this computer's place and permissions."}${names.length ? ` ${ko ? "지금 쓰는 곳:" : "In use by:"} ${names.join(", ")}` : ""}`, confirmLabel: ko ? "연결 해제" : "Disconnect" })) return;
     act(() => send(ko, `/api/computers/${computer.id}`, "DELETE"));
   }
   return <section className={`vm-card computer-card ${computer.enabled ? "" : "disabled"}`}>
@@ -244,13 +252,15 @@ function DirectCard({ ko, connection, onChanged }: { ko: boolean; connection: Mc
 function InviteCard({ ko, invite, onDone }: { ko: boolean; invite: string; onDone: (connected: boolean) => void }) {
   const [computer, setComputer] = useState<{ name: string; kind: ComputerKind; online: boolean; info?: ComputerInfo }>(), [error, setError] = useState(""), [busy, setBusy] = useState(false);
   useEffect(() => { void send<{ computer: { name: string; kind: ComputerKind; online: boolean; info?: ComputerInfo } }>(ko, "/api/computers/invite", "POST", { invite }).then(body => setComputer(body.computer)).catch(problem => setError(messageOf(problem))); }, [ko, invite]);
-  async function accept() { setBusy(true); setError(""); try { await send(ko, "/api/computers/invite", "POST", { invite, accept: true }); onDone(true); } catch (problem) { setError(messageOf(problem)); setBusy(false); } }
+  const { toolbox } = useToolbox(ko), removed = (toolbox?.removed ?? []).filter(item => item.kind !== "user"), [choice, setChoice] = useState<Replacement | null>();
+  async function accept() { setBusy(true); setError(""); try { await send(ko, "/api/computers/invite", "POST", { invite, accept: true, ...(choice ? { replaces: choice } : {}) }); onDone(true); } catch (problem) { setError(messageOf(problem)); setBusy(false); } }
   return <section className="vm-card computer-invite">
     <header><span className="mcp-connection-mark"><Link2 size={18} /></span><div><strong>{computer ? (ko ? "이 컴퓨터를 내 계정에 연결할까요?" : "Connect this computer to your account?") : error ? (ko ? "연결할 수 없습니다" : "This cannot be connected") : (ko ? "연결 링크를 확인하는 중" : "Checking the link")}</strong>
       {computer && <small><i className={`computer-dot ${computer.online ? "on" : ""}`} />{computer.name} · {kindName(computer.kind, ko)}{computer.info ? ` · ${describe(computer.info, ko).join(" · ")}` : ""}</small>}
       {computer && <small>{ko ? "연결하면 내 채팅과 에이전트가 이 컴퓨터를 쓸 수 있습니다. 설치한 사람은 더 이상 이 화면에서 관리할 수 없습니다." : "Your chats and agent can then use this computer. The person who installed it can no longer manage it here."}</small>}</div></header>
+    {computer && <ReplaceChoice ko={ko} removed={removed} value={choice} onChange={setChoice} />}
     {error && <p className="settings-notice" role="alert">{error}</p>}
-    <span className="vm-actions"><button type="button" className="secondary-button" onClick={() => onDone(false)}>{error ? (ko ? "닫기" : "Close") : (ko ? "나중에" : "Not now")}</button>{computer && <button type="button" className="save-button" disabled={busy} onClick={() => void accept()}>{busy ? <LoaderCircle size={14} className="spin" /> : <Check size={14} />}{ko ? "연결" : "Connect"}</button>}</span>
+    <span className="vm-actions"><button type="button" className="secondary-button" onClick={() => onDone(false)}>{error ? (ko ? "닫기" : "Close") : (ko ? "나중에" : "Not now")}</button>{computer && <button type="button" className="save-button" disabled={busy || (removed.length > 0 && choice === undefined)} onClick={() => void accept()}>{busy ? <LoaderCircle size={14} className="spin" /> : <Check size={14} />}{ko ? "연결" : "Connect"}</button>}</span>
   </section>;
 }
 

@@ -23,6 +23,11 @@ import {
 } from "./store";
 import { keepsSeriesSession, reusesSeriesSession } from "./series";
 import { scheduleToolState } from "./overrides";
+import { accountLevels, missingTools } from "../toolbox";
+import { effectiveRules, type ToolLevels } from "../tools/levels";
+import { listMcpConnections } from "../mcp";
+import { mcpProviderId } from "../tools/catalog";
+import { BROWSER_FUNCTIONS } from "../tools/mcp-source";
 import { BUILTIN_TOOL_PROVIDERS } from "../tools/catalog";
 import { agentModelAllowed } from "./models";
 import { runChatSchedule } from "../schedules/runtime";
@@ -158,12 +163,13 @@ function heartbeatInstructions(userId: string, settings: AgentSettings) {
 
 // ------------------------------------------------------------------ tool rules
 
-function gateFor(userId: string, settings: AgentSettings, autonomous: boolean, onAsk: (tool: string) => void): ToolGate {
+function gateFor(userId: string, settings: AgentSettings, autonomous: boolean, onAsk: (tool: string) => void, taskLevels: ToolLevels = {}): ToolGate {
+  const rules = effectiveRules(settings.toolRules, accountLevels(userId), taskLevels);
   return async ({ providerId, name, sourceName, readOnlyHint, args, ctx }) => {
     if (providerId === AGENT_PROVIDER_ID) return "run";
     if (!autonomous) return "provider";
     const readOnly = isReadOnlyCall(providerId, name, args, readOnlyHint);
-    if (decideAgentCall(settings.toolRules, providerId, sourceName, readOnly) === "allow") return "run";
+    if (decideAgentCall(rules, providerId, sourceName, readOnly) === "allow") return "run";
     onAsk(sourceName);
     const approval = await requestApproval(ctx, `agent:${providerId}:${sourceName}`, "always_ask", () => ctx.updateEvent({ arguments: { ...args, _mcpApproval: {
       connectionName: providerId.startsWith("mcp:") ? "MCP" : providerId, toolName: sourceName, policy: "always_ask",
@@ -359,6 +365,16 @@ async function startRun(run: AgentRun) {
   const { settings, userId } = profile;
   // Fails the run before anything is written when no model is usable by the agent.
   await agentModel(userId, settings.subagentModelId || settings.modelId);
+  // A task whose own tool list names a tool that is gone cannot do its work: say so at once instead of spending a run.
+  const missing = run.kind === "schedule" && run.scheduleId ? missingTools(userId, getAgentSchedule(userId, run.scheduleId)?.tools) : [];
+  if (missing.length) {
+    const reason = ko(settings) ? `이 작업에 필요한 도구가 삭제되어 실행하지 않았습니다: ${missing.join(", ")}. 설정 > 도구함에서 새 도구로 대체하거나 작업의 도구 목록을 고쳐 주세요.` : `Not run: a tool this task needs was removed (${missing.join(", ")}). Replace it in Settings > Toolbox, or change the task's tools.`;
+    updateAgentRun(run.id, { startedAt: nowIso() });
+    await finishRun(run, { status: "error", content: "", error: reason });
+    // finishRun posts the outcome itself for work that always reports.
+    if (run.report !== "always") await postToMain(userId, { content: `**${run.title}** · ${ko(settings) ? "실행 안 함" : "not run"}\n\n${reason}`, kind: "notice", runId: run.id });
+    return;
+  }
   const stamp = nowIso();
   const instructions = run.kind === "heartbeat" ? heartbeatInstructions(userId, settings) : run.instructions;
   // The time goes with the request, not the system prompt: a changing system prompt would restart the LMF session.
@@ -392,7 +408,17 @@ async function startRunJob(started: AgentRun, profile: AgentProfile, conversatio
   const schedule = run.kind === "schedule" && run.scheduleId ? getAgentSchedule(userId, run.scheduleId) : undefined;
   const preferredModel = schedule?.modelId || settings.subagentModelId || settings.modelId;
   const { model, aliasBaseModelId } = await agentModel(userId, preferredModel, schedule?.modelId || settings.subagentModelId ? undefined : settings.aliasBaseModelId);
-  const baseToolState = scheduleToolState(settings.toolState, schedule?.tools, BUILTIN_TOOL_PROVIDERS.map(item => item.id));
+  const connections = listMcpConnections(userId), computer = connections.find(item => item.kind === "vm" && item.enabled);
+  // A hand-picked list means exactly those tools: everything else the account has is switched off by name.
+  const baseToolState = scheduleToolState(settings.toolState, schedule?.tools, [...BUILTIN_TOOL_PROVIDERS.map(item => item.id), ...connections.map(item => mcpProviderId(item.id))]);
+  const taskLevels: ToolLevels = { ...schedule?.toolLevels };
+  // With a computer connected the browser runs there. A task that lists only the browser gets the computer's browser
+  // functions (not its shell or desktop), under the rules the person gave the browser.
+  if (computer && schedule?.tools?.includes("browser") && !schedule.tools.includes(mcpProviderId(computer.id)) && baseToolState) {
+    const id = mcpProviderId(computer.id), browser = effectiveRules(settings.toolRules, accountLevels(userId), taskLevels).browser;
+    baseToolState.providers[id] = { enabled: true, functions: [BROWSER_FUNCTIONS] };
+    taskLevels[id] = browser?.read === "ask" ? "ask" : browser?.write === "allow" ? "allow" : "ask_writes";
+  }
   // A scheduled run can always skip, finish or leave a note for the next run, whatever the tool switches say.
   const toolState: ToolState | undefined = schedule ? { version: 2, providers: { ...(baseToolState?.providers ?? {}), [SCHEDULED_TASKS_PROVIDER_ID]: { enabled: true } } } : baseToolState;
   const reasoningPresetId = schedule?.reasoningPresetId && model.reasoningPresets?.some(preset => preset.id === schedule.reasoningPresetId) ? schedule.reasoningPresetId : undefined;
@@ -401,7 +427,7 @@ async function startRunJob(started: AgentRun, profile: AgentProfile, conversatio
     gate: gateFor(userId, settings, true, tool => {
       updateAgentRun(run.id, { status: "waiting" }); markAgentChanged(userId);
       void postToMain(userId, { content: `**${run.title}** · ${ko(settings) ? "승인 필요" : "needs approval"}\n\n${ko(settings) ? `도구 사용 승인을 기다립니다: ${tool}. 작업 스레드에서 승인하거나 거절해 주세요.` : `Waiting for approval to use ${tool}. Approve or reject it in the task's thread.`}`, kind: "notice", runId: run.id, urgent: true });
-    }),
+    }, taskLevels),
     onSettled: result => {
       if (result.looped && attempt < LOOP_RETRIES) { markAgentChanged(userId); void startRunJob(run, readAgentProfile(userId) ?? profile, conversationId, branchId, history, attempt + 1).catch(error => void finishRun(run, { status: "error", content: "", error: error instanceof Error ? error.message : String(error) })); return; }
       const where = result.loop ? ` (${result.loop.segment}/${result.loop.kind} ×${result.loop.count}: “${result.loop.sample}”)` : "";

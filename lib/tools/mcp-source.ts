@@ -11,6 +11,9 @@ import { mcpManifest, toolRequirementsMet } from "./catalog";
 import { resolveProviderState } from "./state";
 import type { ToolProvider, ToolProviderSource, ToolSpec } from "./types";
 
+/** Names the computer's browser functions as a whole in a provider's `functions` allow-list. */
+export const BROWSER_FUNCTIONS = "@browser";
+
 /** The "user" tier: MCP servers an account registered for itself. One provider per connection. */
 
 const APPROVAL: Record<McpToolPolicy, ApprovalPolicy> = { always_allow: "allow", always_ask: "always_ask", session_ask: "session_ask", blocked: "blocked" };
@@ -56,7 +59,7 @@ function connectionProvider(connection: McpConnection, order: number): ToolProvi
         const name = mcpToolAlias(connection.id, spec.name);
         if (policy === "blocked" || bindings.has(name)) return [];
         browser.set(name, { name: spec.name, policy });
-        return [{ ...spec, name, sourceName: spec.name, description: `[MCP: ${connection.name}] ${spec.description}` }];
+        return [{ ...spec, name, sourceName: spec.name, ...(SECURE_INPUT_SPECS.some(item => item.name === spec.name) ? {} : { group: BROWSER_FUNCTIONS }), description: `[MCP: ${connection.name}] ${spec.description}` }];
       });
       for (const spec of [...listed.map(fullSpec), ...extra]) definitions.set(spec.name, spec);
       const all = [...definitions.values()];
@@ -69,13 +72,13 @@ function connectionProvider(connection: McpConnection, order: number): ToolProvi
         const read = toolsWithDetails(ctx.history(), namespace);
         const prefix = `${label} `;
         return [{
-          name: details, sourceName: DETAILS_TOOL, readOnly: true,
+          name: details, sourceName: DETAILS_TOOL, readOnly: true, group: BROWSER_FUNCTIONS,
           description: `${label} Tools named ${namespace}… whose description is a single line and whose arguments are not listed belong to ${connection.name}. Before calling any of them, call this with their names: it adds their full descriptions and argument schemas to your tool list. A name may end in * for a whole group (e.g. "browser_*").`,
           inputSchema: { type: "object", additionalProperties: false, required: ["names"], properties: { names: { type: "array", minItems: 1, maxItems: 20, items: { type: "string" }, description: "Tool names, as listed (with or without the mcp_… prefix); a trailing * matches every tool starting with the rest" } } },
         }, ...all.map(spec => alwaysFull(spec) || read.has(spec.sourceName ?? spec.name) ? spec : ({
           // Only the summary: the details function says how to get the rest, and a call without it is held back.
           // Repeating a label and a hint on dozens of entries cost as much as the summaries themselves.
-          name: spec.name, sourceName: spec.sourceName, readOnly: spec.readOnly,
+          name: spec.name, sourceName: spec.sourceName, readOnly: spec.readOnly, ...(spec.group ? { group: spec.group } : {}),
           description: summarize(spec.description.startsWith(prefix) ? spec.description.slice(prefix.length) : spec.description),
           inputSchema: { type: "object" },
         }))];

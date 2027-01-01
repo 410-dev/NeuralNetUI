@@ -558,4 +558,6 @@ export type PublicConfig = Omit<AppConfig, "connections"> & {
   userPolicies?: import("./policies").EffectivePolicies;
   mcpConnections: McpConnection[];
   mcpEntitlement: McpEntitlement;
+  /** The account's default level for each tool it set one for (Settings > Toolbox). */
+  toolLevels?: import("./tools/levels").ToolLevels;
 };

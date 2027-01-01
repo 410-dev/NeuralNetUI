@@ -7,6 +7,8 @@ import type { McpAuthType, McpConnection, McpEntitlement, McpToolInfo, McpToolPo
 import { useModalFocus } from "@/lib/use-modal-focus";
 import { SectionTitle } from "./section-title";
 import { SelectMenu } from "./select-menu";
+import { loadToolbox, ReplaceChoice, usedBy, useToolbox } from "./toolbox-settings";
+import type { Replacement } from "@/lib/toolbox";
 import { useMessageDialog } from "./message-dialog";
 import { readApiResponse } from "@/lib/client-response";
 import { MCP_OAUTH_CALLBACK_PATH, mcpOAuthPreset } from "@/lib/mcp-oauth-presets";
@@ -45,6 +47,7 @@ function McpConnectionDialog({ ko, initial, onClose, onSaved }: { ko: boolean; i
   const [saved, setSaved] = useState<McpConnection | undefined>(initial);
   const [draft, setDraft] = useState<McpDraft>(() => initial ? draftFrom(initial) : emptyDraft());
   const [notice, setNotice] = useState(""), [busy, setBusy] = useState(false), [testing, setTesting] = useState(false), [signingIn, setSigningIn] = useState(false);
+  const { toolbox } = useToolbox(ko), removed = saved ? [] : (toolbox?.removed ?? []).filter(item => item.kind !== "vm"), [choice, setChoice] = useState<Replacement | null>();
   const toolTimeoutSeconds = Number(draft.toolTimeoutSeconds);
   const timeoutValid = Number.isInteger(toolTimeoutSeconds) && toolTimeoutSeconds >= MIN_TOOL_TIMEOUT && toolTimeoutSeconds <= MAX_TOOL_TIMEOUT;
   // OAuth with a client signs in through NeuralNetUI; OAuth without one takes a pasted access token, as before.
@@ -52,7 +55,7 @@ function McpConnectionDialog({ ko, initial, onClose, onSaved }: { ko: boolean; i
   const oauthClient = draft.authType === "oauth" && draft.oauthMode === "client";
   const oauthSignIn = oauthAuto || oauthClient;
   const { oauthMode: _mode, oauthClientId, oauthClientSecret, oauthAuthorizationUrl, oauthTokenUrl, oauthScopes, ...base } = draft;
-  const payload = { ...base, credential: oauthSignIn ? "" : draft.credential.trim(), toolTimeoutSeconds,
+  const payload = { ...base, ...(!saved && choice ? { replaces: choice } : {}), credential: oauthSignIn ? "" : draft.credential.trim(), toolTimeoutSeconds,
     ...(oauthAuto ? { oauth: { mode: "auto" } } : {}),
     ...(oauthClient ? { oauth: { mode: "client", clientId: oauthClientId.trim(), clientSecret: oauthClientSecret.trim(), authorizationUrl: oauthAuthorizationUrl.trim(), tokenUrl: oauthTokenUrl.trim(), scopes: oauthScopes.split(/[\s,]+/).map(item => item.trim()).filter(Boolean) } } : {}) };
   const credentialNeeded = draft.authType !== "none" && !oauthSignIn && !draft.credential.trim() && !(draft.hasCredential && !saved?.oauth);
@@ -89,7 +92,7 @@ function McpConnectionDialog({ ko, initial, onClose, onSaved }: { ko: boolean; i
     } catch (error) { if (popup && !popup.closed) popup.close(); setNotice(error instanceof Error ? error.message : String(error)); }
     finally { setSigningIn(false); }
   }
-  const valid = Boolean(draft.name.trim() && draft.url.trim() && !credentialNeeded && timeoutValid && (!oauthClient || (draft.oauthClientId.trim() && draft.oauthAuthorizationUrl.trim() && draft.oauthTokenUrl.trim())));
+  const valid = Boolean((!removed.length || choice !== undefined) && draft.name.trim() && draft.url.trim() && !credentialNeeded && timeoutValid && (!oauthClient || (draft.oauthClientId.trim() && draft.oauthAuthorizationUrl.trim() && draft.oauthTokenUrl.trim())));
   async function test() {
     if (!valid) return;
     setTesting(true); setNotice("");
@@ -137,6 +140,7 @@ function McpConnectionDialog({ ko, initial, onClose, onSaved }: { ko: boolean; i
       <label className="field"><span>{ko?"도구 실행 타임아웃 (초)":"Tool timeout (seconds)"}</span><input required type="number" inputMode="numeric" min={MIN_TOOL_TIMEOUT} max={MAX_TOOL_TIMEOUT} step={1} value={draft.toolTimeoutSeconds} aria-invalid={!timeoutValid} onChange={event=>setDraft(current=>({...current,toolTimeoutSeconds:event.target.value}))}/><small>{ko?`도구 한 번 호출의 최대 대기 시간입니다. ${MIN_TOOL_TIMEOUT}~${MAX_TOOL_TIMEOUT}초, 기본값 ${DEFAULT_TOOL_TIMEOUT}초.`:`Maximum wait for a single tool call. ${MIN_TOOL_TIMEOUT}–${MAX_TOOL_TIMEOUT} seconds, default ${DEFAULT_TOOL_TIMEOUT}.`}</small></label>
       <div className="general-setting-card general-toggle-card"><div><strong>{ko?"이 연결 사용":"Use this connection"}</strong><small>{ko?"끄면 등록 정보는 유지되지만 채팅 도구에 나타나지 않습니다.":"When off, the record stays saved but is hidden from chat tools."}</small></div><button type="button" role="switch" aria-label={ko?"이 연결 사용":"Use this connection"} aria-checked={draft.enabled} className={`toggle ${draft.enabled?"on":""}`} onClick={()=>setDraft(current=>({...current,enabled:!current.enabled}))}><i/></button></div>
       {notice&&<p className="settings-notice" role="status">{notice}</p>}
+      <ReplaceChoice ko={ko} removed={removed} value={choice} onChange={setChoice}/>
       <footer className="mcp-dialog-actions"><button type="button" className="secondary-button" disabled={!valid||testing||busy} onClick={()=>void test()}>{testing?<LoaderCircle className="spin" size={15}/>:<PlugZap size={15}/>} {ko?"연결 테스트":"Test connection"}</button><button className="save-button" disabled={!valid||busy||testing}>{busy?<LoaderCircle className="spin" size={15}/>:<ShieldCheck size={15}/>} {initial?(ko?"변경 저장":"Save changes"):(ko?"등록":"Add connection")}</button></footer>
     </form>
   </div>,document.body);
@@ -146,7 +150,7 @@ export function McpSettings({ ko, connections: initialConnections, entitlement: 
   const [connections,setConnections]=useState(initialConnections),[entitlement,setEntitlement]=useState(initialEntitlement),[editing,setEditing]=useState<McpConnection|"new">(),[permissions,setPermissions]=useState<McpConnection>(),[notice,setNotice]=useState("");
   const {dialog,confirm}=useMessageDialog(ko);
   async function refresh(){const response=await fetch("/api/mcp-connections",{cache:"no-store"}),body=await readApiResponse<{connections:McpConnection[];entitlement:McpEntitlement}>(response,ko?"ko":"en");setConnections(body.connections);setEntitlement(body.entitlement);onChanged(body.connections,body.entitlement);}
-  async function remove(connection:McpConnection){if(!await confirm({tone:"danger",title:ko?"MCP 연결 삭제":"Delete MCP connection",message:ko?`${connection.name} 연결을 삭제할까요?`:`Delete ${connection.name}?`,detail:ko?"저장된 인증 정보도 함께 삭제되며 되돌릴 수 없습니다.":"Its saved credential will also be deleted. This cannot be undone.",confirmLabel:ko?"삭제":"Delete"}))return;const response=await fetch(`/api/mcp-connections/${connection.id}`,{method:"DELETE"});if(!response.ok){const body=await response.json().catch(()=>({}));setNotice(body.error||"Delete failed.");return;}await refresh();}
+  async function remove(connection:McpConnection){const names=usedBy((await loadToolbox(ko).catch(()=>undefined))?.connected.find(item=>item.id===`mcp:${connection.id}`)?.use??{agent:false,tasks:[]},ko);if(!await confirm({tone:"danger",title:ko?"MCP 연결 삭제":"Delete MCP connection",message:ko?`${connection.name} 연결을 삭제할까요?`:`Delete ${connection.name}?`,detail:`${ko?"저장된 인증 정보도 함께 삭제되며 되돌릴 수 없습니다.":"Its saved credential will also be deleted. This cannot be undone."}${names.length?` ${ko?"지금 쓰는 곳:":"In use by:"} ${names.join(", ")}`:""}`,confirmLabel:ko?"삭제":"Delete"}))return;const response=await fetch(`/api/mcp-connections/${connection.id}`,{method:"DELETE"});if(!response.ok){const body=await response.json().catch(()=>({}));setNotice(body.error||"Delete failed.");return;}await refresh();}
   const canAdd=entitlement.enabled&&entitlement.usedConnections<entitlement.maxConnections;
   // The account's computer has its own settings section (computer-settings.tsx).
   const userConnections=connections.filter(connection=>connection.kind!=="vm");

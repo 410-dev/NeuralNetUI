@@ -56,7 +56,7 @@ export async function resolveTools(request: ToolRequestContext, state: ToolState
     const specs = await provider.tools(ctx);
     const allowed = settings.functions ? new Set(settings.functions) : undefined;
     const instructions = (await provider.instructions?.(ctx))?.trim() || undefined;
-    return { provider, ctx, instructions, specs: allowed ? specs.filter(spec => allowed.has(spec.sourceName ?? spec.name)) : specs };
+    return { provider, ctx, instructions, specs: allowed ? specs.filter(spec => allowed.has(spec.sourceName ?? spec.name) || (spec.group !== undefined && allowed.has(spec.group))) : specs };
   }));
   const bindings = new Map<string, Binding>();
   const rejected: ResolvedTools["rejected"] = [];
@@ -86,6 +86,10 @@ export async function resolveTools(request: ToolRequestContext, state: ToolState
     async execute(name, args, call) {
       const binding = bindings.get(name);
       if (!binding) throw new Error(`Tool ${name} is not enabled.`);
+      // Without any of the arguments the tool needs, a call is a model's slip (seen live as bursts of empty calls): it
+      // does not run, and the model is told what is missing. Partly filled calls are left to the tool's own checks.
+      const required = Array.isArray(binding.spec.inputSchema?.required) ? binding.spec.inputSchema.required as string[] : [];
+      if (required.length && !Object.keys(args).length) return { result: { executed: false, error: `The call had no arguments and was not run. Required: ${required.join(", ")}.` } };
       const ctx: ToolCallContext = { ...binding.ctx, ...call, signal: call.signal ?? binding.ctx.signal };
       const run = async () => { const execution = await binding.provider.execute(name, args, ctx); redefine(binding.provider, execution.define); return execution; };
       const gated = binding.ctx.gate ? await binding.ctx.gate({ providerId: binding.provider.manifest.id, name, sourceName: binding.spec.sourceName ?? name, readOnlyHint: binding.spec.readOnly, args, ctx }) : "provider";

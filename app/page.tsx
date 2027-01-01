@@ -13,7 +13,7 @@ import { ImageLightbox } from "./image-lightbox";
 import { StorageUsageMeter } from "./storage-usage-meter";
 import { AccountBackupSettings, DataManagementSettings } from "./backup-settings";
 import { PlanSettings, WeightInput } from "./plan-settings";
-import { AgentControlPanel, AgentSettingsDialog, ScheduleDialog, WorkboardDialog, type AgentState } from "./agent-panel";
+import { AgentControlPanel, AgentSettingsDialog, WorkboardDialog, type AgentState } from "./agent-panel";
 import { ComputerDashboard } from "./computer-dashboard";
 import { ScheduledMessageMark, ScheduledTaskOpener, ScheduledTasksManager } from "./scheduled-tasks";
 import { ATTENTION, AgentTasksView, AgentThreadProvider, SuggestionEventCard, TaskNotice, ThreadChip, taskPhase, threadIndex, type AgentTaskView } from "./agent-tasks";
@@ -22,6 +22,7 @@ import { animateIn, animateOut, animateRemove, Collapse, usePresence, useSliding
 import { useMediaQuery, useMobileSubpages } from "./settings-subpages";
 import { McpSettings } from "./mcp-settings";
 import { ComputerSettings } from "./computer-settings";
+import { ToolboxSettings } from "./toolbox-settings";
 import { PolicySettings } from "./policy-settings";
 import { AccountSso, type SsoAccount } from "./account-sso";
 import { SsoButton } from "./sso-button";
@@ -112,7 +113,7 @@ import { moveItemById, moveItemsById, nudgeItemById } from "@/lib/ordered-list";
 import { duplicateConversation } from "@/lib/conversation-duplicate";
 import { branchesHoldingRevision, deleteMessageEverywhere, deleteMessageFromBranch, revisionGroupOf } from "@/lib/branch-deletion";
 
-type SettingsTab = "general" | "appearance" | "connection" | "computer" | "mcp" | "tools" | "models" | "reasoning" | "policies" | "users" | "plans" | "data" | "account";
+type SettingsTab = "general" | "appearance" | "connection" | "computer" | "mcp" | "toolbox" | "tools" | "models" | "reasoning" | "policies" | "users" | "plans" | "data" | "account";
 type AuthStatus = { setupRequired: boolean; authenticated: boolean; user: AccountInfo | null; loginAccent?: string; signup?: SignupMode; sso?: boolean };
 type MessageRevision = { messageId: string; branchId: string; updatedAt: string };
 type QueuedPrompt = {
@@ -637,8 +638,10 @@ export default function Home() {
     const environment = { role: config.account?.role, disabledTools: config.planDisabledToolIds, managedTools: config.managedTools };
     // The virtual computer does not depend on the plan's MCP allowance.
     const connections = config.mcpConnections.filter(connection => connection.enabled && (config.mcpEntitlement?.enabled || connection.kind === "vm"));
-    return [...BUILTIN_TOOL_PROVIDERS.filter(manifest => toolRequirementsMet(manifest, environment)), ...connections.map((connection, index) => mcpManifest(connection, index))];
-  }, [config.account?.role, config.mcpEntitlement?.enabled, config.mcpConnections, config.planDisabledToolIds, config.managedTools]);
+    // A tool this chat does not set follows the account's toolbox.
+    return [...BUILTIN_TOOL_PROVIDERS.filter(manifest => toolRequirementsMet(manifest, environment)), ...connections.map((connection, index) => mcpManifest(connection, index))]
+      .map(manifest => config.toolLevels?.[manifest.id] ? { ...manifest, defaultEnabled: config.toolLevels[manifest.id] !== "off" } : manifest);
+  }, [config.toolLevels, config.account?.role, config.mcpEntitlement?.enabled, config.mcpConnections, config.planDisabledToolIds, config.managedTools]);
   const pendingToolsRef = useRef<Record<string, unknown>>({});
   const toolSaveTimerRef = useRef<number | undefined>(undefined);
   /** Tool switches and options are account preferences: apply locally, then save the batched change. */
@@ -2153,8 +2156,7 @@ export default function Home() {
       {searching && <HistorySearch ko={locale === "ko"} onClose={() => setSearching(false)} onSelect={(id, branchId) => { setSearching(false); void loadConversation(id, true, false, branchId); }} />}
       {agentDialog && agentState?.settings && (agentDialog.kind === "settings"
         ? <AgentSettingsDialog ko={locale === "ko"} state={agentState} models={agentModels} onClose={() => setAgentDialog(null)} onSaved={() => { agentRevisionRef.current = undefined; agentSyncRef.current(); }} />
-        : agentDialog.kind === "schedule"
-            ? (() => { const schedule = [...(agentState.reminders || []), ...(agentState.recurring || [])].find(item => item.id === agentDialog.runId); return schedule ? <ScheduleDialog key={schedule.id} ko={locale === "ko"} schedule={schedule} state={agentState} models={agentModels} onClose={() => setAgentDialog(null)} onChanged={() => { agentRevisionRef.current = undefined; agentSyncRef.current(); }} /> : null; })()
+        : agentDialog.kind === "schedule" ? null
             : <WorkboardDialog ko={locale === "ko"} initialKind={agentDialog.kind} onClose={() => setAgentDialog(null)} onChanged={() => agentSyncRef.current()} />)}
       {schedulesOpen && <ScheduledTasksManager ko={locale === "ko"} onClose={() => setSchedulesOpen(null)} chats={histories} models={configuredVisibleModels} currentConversationId={conversation && !conversation.temporary && !agentOpen ? conversation.id : undefined} currentModelId={selectedModel?.id} focusId={schedulesOpen.focusId} focusConversationId={schedulesOpen.focusConversationId} onOpenConversation={id => void loadConversation(id)} onCountChange={active => setSchedulePulse(current => ({ ...current, activeTotal: active }))} />}
       {computerOpen && <ComputerDashboard ko={locale === "ko"} onClose={() => setComputerOpen(false)} onSettings={() => { setComputerOpen(false); setSettingsTab("computer"); setSettingsOpen(true); }} />}
@@ -3170,7 +3172,7 @@ function SettingsPanel({ initialTab, computerInvite: initialInvite, ssoResult, i
     { id: "general", icon: <Settings2 size={17}/>, label: c.general },
     { id: "appearance", icon: <Palette size={17}/>, label: c.appearance },
     ...(admin ? [{ id: "policies" as const, icon: <ScrollText size={17}/>, label: ko ? "정책" : "Policies" }, { id: "connection" as const, icon: <Server size={17}/>, label: c.connection }, { id: "tools" as const, icon: <Wrench size={17}/>, label: c.toolsSettings }]
-      : [{ id: "computer" as const, icon: <Monitor size={17}/>, label: ko ? "컴퓨터" : "Computer" }, { id: "mcp" as const, icon: <Cable size={17}/>, label: ko ? "MCP 연결" : "MCP connections" }]),
+      : [{ id: "computer" as const, icon: <Monitor size={17}/>, label: ko ? "컴퓨터" : "Computer" }, { id: "mcp" as const, icon: <Cable size={17}/>, label: ko ? "MCP 연결" : "MCP connections" }, { id: "toolbox" as const, icon: <Wrench size={17}/>, label: ko ? "도구함" : "Toolbox" }]),
     { id: "models", icon: <NeuralMark size={18}/>, label: c.models },
     { id: "reasoning", icon: <Lightbulb size={17}/>, label: c.reasoningLevel },
     ...(admin ? [{ id: "users" as const, icon: <Users size={17}/>, label: c.users }, { id: "plans" as const, icon: <Gauge size={17}/>, label: ko ? "플랜" : "Plans" }, { id: "data" as const, icon: <DatabaseBackup size={17}/>, label: ko ? "데이터 관리" : "Data" }]
@@ -3298,6 +3300,7 @@ ${c.detectFailedDetail}: ${failure.detail}` : ""}` });
           {tab==="connection"&&admin&&<ConnectionSettings c={c} draft={draft} setDraft={setDraft} onDetect={detect} detectingConnectionId={detectingConnectionId} statusNonce={statusNonce} initialServerStates={serverStates} onServerStates={setDraftServerStates}/>}
           {tab==="computer"&&<ComputerSettings ko={ko} connections={draft.mcpConnections} invite={computerInvite} onInviteDone={()=>setComputerInvite("")} onChanged={(connections,entitlement)=>{setDraft(current=>({...current,mcpConnections:connections,mcpEntitlement:entitlement}));onSaved({...initial,mcpConnections:connections,mcpEntitlement:entitlement});}}/>}
           {tab==="mcp"&&<McpSettings ko={draft.preferences.language==="ko"} connections={draft.mcpConnections} entitlement={draft.mcpEntitlement} onChanged={(connections,entitlement)=>{setDraft(current=>({...current,mcpConnections:connections,mcpEntitlement:entitlement}));onSaved({...initial,mcpConnections:connections,mcpEntitlement:entitlement});}}/>}
+          {tab==="toolbox"&&<ToolboxSettings ko={ko} disabledToolIds={draft.planDisabledToolIds} onLevels={toolLevels=>{setDraft(current=>({...current,toolLevels}));onSaved({...initial,toolLevels});}} onReplaced={async()=>{const response=await fetch("/api/config",{cache:"no-store"});if(response.ok){const next=await response.json();setDraft(current=>({...current,mcpConnections:next.mcpConnections}));onSaved(next);}}}/>}
           {tab==="tools"&&admin&&<><HarnessSettingsPanel draft={draft} setDraft={setDraft}/><div className="harness-settings"><BrowserHarnessSection draft={draft} setDraft={setDraft}/><YoutubeHarnessSection draft={draft} setDraft={setDraft}/></div><ToolsSettings c={c} draft={draft} setDraft={setDraft}/><StorageSettingsPanel draft={draft} setDraft={setDraft} superadmin={initial.account?.role==="superadmin"}/></>}
           {tab==="models"&&<ModelSettings c={c} draft={draft} availableModels={availableDraftModels} setDraft={setDraft} activeModelId={activeModelId} setActiveModelId={setActiveModelId} activeModel={activeModel} updateModel={updateModel} addAlias={addAlias} account={account} workspace={admin}/>}
           {tab==="reasoning"&&<ReasoningSettings c={c} draft={draft} availableModels={availableDraftModels} setDraft={setDraft} activeModelId={activeModelId} setActiveModelId={setActiveModelId} activeModel={activeModel} updateModel={updateModel} addPreset={addPreset} account={account}/>}

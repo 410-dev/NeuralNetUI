@@ -11,6 +11,8 @@ import { useSlidingThumb } from "./motion";
 import { SelectMenu } from "./select-menu";
 import { isNativeShell, nativePush } from "@/lib/native-bridge";
 import { BUILTIN_TOOL_PROVIDERS } from "@/lib/tools/catalog";
+import { levelRule, savedLevel, type ToolLevel } from "@/lib/tools/levels";
+import { builtinLevel, LevelSelect, useToolbox } from "./toolbox-settings";
 import { AGENT_UI_SKILL } from "@/lib/agent/policy";
 import type { ModelConfig } from "@/lib/types";
 import type { AgentTaskView } from "./agent-tasks";
@@ -235,11 +237,22 @@ export function AgentSettingsDialog({ ko, state, models, onClose, onSaved }: { k
   const providers = useMemo(() => agentToolProviders(mcp, ko), [mcp, ko]);
   const rule = (id: string) => value.toolRules[id] || {};
   // The agent's own tool switches: what its main chat and subagents may use. Separate from the chat's tool menu.
-  const toolOn = (id: string) => value.toolState?.providers?.[id]?.enabled === true;
   const setToolOn = (id: string, enabled: boolean) => setValue(current => ({ ...current, toolState: { version: 2, ...(current.toolState || {}), providers: { ...(current.toolState?.providers || {}), [id]: { ...(current.toolState?.providers?.[id] || {}), enabled } } } as ToolState }));
   // Recommended, so on until switched off (the server reads an unset switch the same way).
   const uiOn = value.toolState?.providers?.[AGENT_UI_SKILL]?.enabled !== false;
   const hasComputer = mcp.some(item => item.kind === "vm");
+  const { toolbox } = useToolbox(ko);
+  const defaultLevel = (id: string) => toolbox?.levels[id] ?? builtinLevel(id, id.startsWith("mcp:") ? mcp.find(item => `mcp:${item.id}` === id)?.kind ?? "user" : undefined);
+  /** The level set here; undefined follows the toolbox. */
+  const levelOf = (id: string) => savedLevel(value.toolState?.providers?.[id]?.enabled, value.toolRules[id], defaultLevel(id));
+  const setLevel = (id: string, level: ToolLevel | undefined) => setValue(current => {
+    const providers: Record<string, Record<string, unknown>> = { ...(current.toolState?.providers || {}) } as never, { enabled: _enabled, ...options } = providers[id] || {};
+    // Single-function exceptions and the tool's own options stay; only the level changes.
+    if (level) providers[id] = { ...options, enabled: level !== "off" }; else if (Object.keys(options).length) providers[id] = options; else delete providers[id];
+    const rules = { ...current.toolRules }, tools = rules[id]?.tools, next = { ...(level && level !== "off" ? levelRule(level) : {}), ...(tools ? { tools } : {}) };
+    if (Object.keys(next).length) rules[id] = next; else delete rules[id];
+    return { ...current, toolState: { version: 2, ...(current.toolState || {}), providers } as never, toolRules: rules };
+  });
   const setRule = (id: string, patch: AgentToolRule) => setValue(current => ({ ...current, toolRules: { ...current.toolRules, [id]: { ...current.toolRules[id], ...patch } } }));
   const save = async () => {
     setBusy(true); setError("");
@@ -311,12 +324,11 @@ export function AgentSettingsDialog({ ko, state, models, onClose, onSaved }: { k
     <label className="field"><span>{ko ? "도구 실행 제한 시간 (분)" : "Tool time limit (minutes)"}</span><input type="number" min={0} max={1440} value={value.toolTimeoutMinutes ?? 10} onChange={event => setValue({ ...value, toolTimeoutMinutes: Math.min(1440, Math.max(0, Math.round(Number(event.target.value) || 0))) })} /><small>{ko ? "에이전트의 도구 호출이 이 시간을 넘기면 취소하고, 모델은 결과 없이 이어서 작업합니다. 승인을 기다리는 시간은 넣지 않습니다. 0은 제한 없음입니다. 실행 중인 도구는 언제든 '도구 취소'로 직접 멈출 수 있습니다." : "An agent tool call running longer than this is cancelled and the model carries on without its result. Time waiting for approval does not count. 0 means no limit. You can also cancel a running tool any time."}</small></label>
     <div className="field"><span>{ko ? "이 기기 푸시 알림" : "Push notifications on this device"}</span><div className="agent-push-row"><button type="button" className="subtle-action" disabled={pushState === "unsupported" || pushState === "working"} onClick={() => void togglePush()}>{pushState === "working" ? <LoaderCircle size={14} className="spin" /> : pushState === "on" ? <BellOff size={14} /> : <Bell size={14} />}{pushState === "on" ? (ko ? "이 기기 알림 끄기" : "Turn off on this device") : (ko ? "이 기기에서 알림 받기" : "Notify this device")}</button>{pushDevices > 0 && <><button type="button" className="subtle-action" onClick={() => void testPush()}>{ko ? "테스트 알림 보내기" : "Send a test"}</button><button type="button" className="subtle-action" onClick={() => void testPush(true)}>{ko ? "긴급 알림 테스트" : "Test an urgent one"}</button></>}<small>{ko ? `등록된 기기 ${pushDevices}대 · 에이전트 화면을 보고 있지 않을 때만 보내고, 한 기기에서 확인하면 다른 기기 알림도 지웁니다.` : `${pushDevices} device(s) · sent only while you are not viewing the agent; seeing one clears the others.`}</small></div>{pushNotice && <p className={`agent-push-notice ${pushNotice.error ? "error" : ""}`} role="status">{pushNotice.text}</p>}</div>
     <div className="model-visibility-row"><div><strong>{ko ? "생성형 UI (A2UI Express)" : "Generative UI (A2UI Express)"} <em className="agent-recommended">{ko ? "권장" : "Recommended"}</em></strong><small>{ko ? "에이전트 채팅에서 카드·폼·목록 같은 UI를 그려 보여줍니다. 버튼을 누르면 그 결과가 다음 메시지로 에이전트에게 전달됩니다. 서브에이전트와 예약 작업에서는 쓰지 않습니다." : "The agent chat can show cards, forms and lists; pressing a button sends the result to the agent as your next message. Subagents and scheduled work never use it."}</small></div><button type="button" role="switch" aria-checked={uiOn} aria-label={ko ? "생성형 UI (A2UI Express)" : "Generative UI (A2UI Express)"} className={`toggle ${uiOn ? "on" : ""}`} onClick={() => setToolOn(AGENT_UI_SKILL, !uiOn)}><i /></button></div>
-    <div className="field agent-rules"><span>{ko ? "도구" : "Tools"}</span><small>{ko ? "스위치는 에이전트(메인 채팅과 서브에이전트)가 쓸 수 있는 도구입니다. 일반 채팅의 도구 메뉴와는 따로 저장됩니다. 읽기·쓰기는 사람이 없을 때(서브에이전트, 예약 작업, 에이전트가 스스로 시작한 응답) 승인 없이 쓸 수 있는 범위입니다. '물어보기'인 호출을 만나면 그 작업은 멈추고 알림을 보냅니다. MCP 도구는 서버가 읽기 전용이라고 밝힌 것만 읽기로 봅니다. 코드 실행은 가상 컴퓨터 MCP가 생기기 전까지 쓸 수 없습니다." : "Switches: the tools the agent (its main chat and subagents) may use, saved apart from the chat's tool menu. Read and Write: what it may do without asking when you are not there (subagents, scheduled work, replies it starts itself). A call set to Ask pauses that work and notifies you. MCP tools count as reads only when the server marks them read-only. Code execution stays off until a virtual computer MCP exists."}</small>
-      {providers.map(provider => { const current = rule(provider.id); const exceptions = Object.entries(current.tools || {}); return <div key={provider.id} className="agent-rule-row">
-        <div className="agent-rule-head"><strong>{(() => { const Icon = RULE_ICONS[provider.icon] || Wrench; return <Icon size={15} />; })()}{provider.name}</strong>
-          <button type="button" role="switch" aria-checked={toolOn(provider.id)} aria-label={ko ? `${provider.name} 사용` : `Use ${provider.name}`} className={`toggle small ${toolOn(provider.id) ? "on" : ""}`} onClick={() => setToolOn(provider.id, !toolOn(provider.id))}><i /></button></div>
-        {provider.id === "browser" && hasComputer && <small className="agent-rule-note">{ko ? "가상 컴퓨터가 등록되어 있으면 브라우저 도구는 가상 컴퓨터 도구로 제공됩니다. 가상 컴퓨터를 켜 주세요." : "With a virtual computer registered, the browser tools come with it: switch the virtual computer on."}</small>}
-        <span className="agent-rule-controls">{decisionSelect(current.read, "allow", read => setRule(provider.id, { read }), ko ? "읽기" : "Read")}{decisionSelect(current.write, "ask", write => setRule(provider.id, { write }), ko ? "쓰기" : "Write")}</span>
+    <div className="field agent-rules"><span>{ko ? "도구" : "Tools"}</span><small>{ko ? "에이전트의 메인 채팅과 서브에이전트, 예약 작업이 쓰는 도구와 권한입니다. '도구함 기본값'은 설정 > 도구함에서 정한 값을 따릅니다. '변경할 때 물어보기'는 읽기만 하는 호출은 바로 실행하고 나머지는 승인을 기다립니다. 사람이 없을 때 승인이 필요하면 그 작업은 멈추고 알림을 보냅니다. MCP 도구는 서버가 읽기 전용이라고 밝힌 것만 읽기로 봅니다." : "The tools and permissions of the agent's main chat, subagents and scheduled tasks. 'Toolbox default' follows Settings > Toolbox. 'Ask before changes' runs calls that only read and waits for approval on the rest. When nobody is there to approve, the task stops and notifies you. An MCP tool counts as reading only when its server says so."}</small>
+      {providers.map(provider => { const current = rule(provider.id); const exceptions = Object.entries(current.tools || {}); const Icon = RULE_ICONS[provider.icon] || Wrench; return <div key={provider.id} className="agent-rule-row">
+        <div className="agent-rule-head"><strong><Icon size={15} />{provider.name}</strong>
+          <LevelSelect ko={ko} label={ko ? `${provider.name} 권한` : `${provider.name} permission`} value={levelOf(provider.id)} inherited={defaultLevel(provider.id)} inheritedLabel={ko ? "도구함 기본값" : "Toolbox default"} onChange={level => setLevel(provider.id, level)} /></div>
+        {provider.id === "browser" && hasComputer && <small className="agent-rule-note">{ko ? "컴퓨터가 연결되어 있으면 브라우저 도구는 컴퓨터 도구로 제공됩니다. 컴퓨터를 켜 주세요." : "With a computer connected, the browser tools come with it: switch the computer on."}</small>}
         {exceptions.length > 0 && <ul className="agent-rule-exceptions">{exceptions.map(([name, decision]) => <li key={name}><code>{name}</code>{decisionSelect(decision, "ask", next => setRule(provider.id, { tools: { ...current.tools, [name]: next } }), "")}<button type="button" className="agent-panel-icon" aria-label={ko ? "예외 삭제" : "Remove exception"} onClick={() => { const tools = { ...current.tools }; delete tools[name]; setRule(provider.id, { tools }); }}><X size={12} /></button></li>)}</ul>}
         <ExceptionAdder ko={ko} onAdd={name => setRule(provider.id, { tools: { ...current.tools, [name]: "allow" } })} />
       </div>; })}
@@ -324,84 +336,6 @@ export function AgentSettingsDialog({ ko, state, models, onClose, onSaved }: { k
   </Dialog>;
 }
 
-const INTERVAL_UNITS = [1440, 60, 1] as const;
-const unitLabel = (unit: number, ko: boolean) => unit === 1440 ? (ko ? "일" : "days") : unit === 60 ? (ko ? "시간" : "hours") : (ko ? "분" : "minutes");
-
-/**
- * One scheduled reminder or recurring task, as the subagent that runs it will see it: name, instructions, timing,
- * and (under Advanced) the model, reasoning preset and tools its runs use instead of the agent settings.
- */
-export function ScheduleDialog({ ko, schedule, state, models, onClose, onChanged }: { ko: boolean; schedule: AgentScheduleView; state: AgentState; models: ModelConfig[]; onClose: () => void; onChanged: () => void }) {
-  const mcp = useMcpConnections();
-  const providers = useMemo(() => agentToolProviders(mcp, ko), [mcp, ko]);
-  const settings = state.settings;
-  const initialUnit = INTERVAL_UNITS.find(unit => (schedule.intervalMinutes || 60) % unit === 0) ?? 1;
-  const [title, setTitle] = useState(schedule.title);
-  const [instructions, setInstructions] = useState(schedule.instructions);
-  const [recurring, setRecurring] = useState(schedule.kind === "recurring");
-  const [unit, setUnit] = useState<number>(initialUnit);
-  const [every, setEvery] = useState(Math.max(1, Math.round((schedule.intervalMinutes || Math.max(60, state.access.minIntervalMinutes)) / initialUnit)));
-  const [at, setAt] = useState(isoLocal(schedule.nextRunAt));
-  const [advanced, setAdvanced] = useState(Boolean(schedule.modelId || schedule.reasoningPresetId || schedule.tools));
-  const [modelId, setModelId] = useState(schedule.modelId || "");
-  const [presetId, setPresetId] = useState(schedule.reasoningPresetId || "");
-  // undefined: follow the agent settings' tool switches.
-  const [tools, setTools] = useState<string[] | undefined>(schedule.tools);
-  const [busy, setBusy] = useState(false), [error, setError] = useState("");
-  const usable = models.filter(model => model.visible !== false && !model.imageGeneration);
-  const inheritedModelId = settings?.subagentModelId || settings?.modelId;
-  const effectiveModel = usable.find(model => model.id === (modelId || inheritedModelId));
-  const presets = effectiveModel?.reasoningPresets || [];
-  const agentToolOn = (id: string) => settings?.toolState?.providers?.[id]?.enabled === true;
-  const shownTools = tools ?? providers.filter(provider => agentToolOn(provider.id)).map(provider => provider.id);
-  const toggleTool = (id: string) => setTools(shownTools.includes(id) ? shownTools.filter(item => item !== id) : [...shownTools, id]);
-  const minutes = every * unit;
-  const tooShort = recurring && minutes < state.access.minIntervalMinutes;
-  const submit = async (patch: Record<string, unknown>) => {
-    setBusy(true); setError("");
-    try { await api("/api/agent/schedules", { method: "PATCH", body: JSON.stringify({ id: schedule.id, ...patch }) }); onChanged(); onClose(); }
-    catch (caught) { setError(caught instanceof Error ? caught.message : String(caught)); setBusy(false); }
-  };
-  const save = () => submit({
-    title, instructions, kind: recurring ? "recurring" : "once", ...(recurring ? { everyMinutes: minutes } : {}), ...(at ? { at: fromLocal(at) } : {}),
-    modelId: modelId || null, reasoningPresetId: presetId && presets.some(preset => preset.id === presetId) ? presetId : null, tools: tools ?? null,
-  });
-  const remove = async () => { setBusy(true); await api("/api/agent/schedules", { method: "DELETE", body: JSON.stringify({ id: schedule.id }) }).catch(() => undefined); onChanged(); onClose(); };
-  const modelName = (id?: string) => usable.find(model => model.id === id)?.name;
-  return <Dialog ko={ko} title={ko ? "작업 편집" : "Edit task"} subtitle={schedule.lastRunAt ? `${ko ? "마지막 실행" : "Last run"} ${when(schedule.lastRunAt, ko)}` : undefined} onClose={onClose} wide footer={<>
-    {error && <p className="settings-notice">{error}</p>}
-    <span className="agent-prompt-actions spread">
-      <button type="button" className="danger-button" disabled={busy} onClick={() => void remove()}><Trash2 size={13} />{ko ? "삭제" : "Delete"}</button>
-      <button type="button" className="secondary-button" disabled={busy} onClick={() => void submit({ enabled: !schedule.enabled })}>{schedule.enabled ? (ko ? "일시 중지" : "Pause") : (ko ? "다시 시작" : "Resume")}</button>
-      <button type="button" className="save-button" disabled={busy || !title.trim() || !instructions.trim() || tooShort || (!recurring && !at)} onClick={() => void save()}>{busy ? (ko ? "저장 중…" : "Saving…") : (ko ? "저장" : "Save")}</button>
-    </span>
-  </>}>
-    <div className="agent-schedule-editor">
-      <input className="agent-schedule-title" value={title} onChange={event => setTitle(event.target.value)} maxLength={200} aria-label={ko ? "작업 이름" : "Task name"} placeholder={ko ? "작업 이름" : "Task name"} />
-      <textarea className="agent-schedule-instructions" value={instructions} onChange={event => setInstructions(event.target.value)} maxLength={20_000} aria-label={ko ? "서브에이전트 지침" : "Subagent instructions"} placeholder={ko ? "서브에이전트가 실행할 때 받는 지침" : "What the subagent is told when it runs"} />
-      <div className="agent-schedule-group">
-        <div className="agent-schedule-row"><span>{ko ? "작업 반복" : "Repeat"}</span><button type="button" role="switch" aria-checked={recurring} aria-label={ko ? "작업 반복" : "Repeat"} className={`toggle small ${recurring ? "on" : ""}`} onClick={() => setRecurring(!recurring)}><i /></button></div>
-        {recurring && <div className="agent-schedule-row"><span>{ko ? "간격" : "Every"}</span><span className="agent-schedule-interval"><input type="number" min={1} value={every} onChange={event => setEvery(Math.max(1, Math.round(Number(event.target.value) || 1)))} aria-label={ko ? "간격" : "Interval"} /><SelectMenu compact label={ko ? "단위" : "Unit"} value={String(unit)} onChange={next => setUnit(Number(next))} options={INTERVAL_UNITS.map(item => ({ value: String(item), label: unitLabel(item, ko) }))} /></span></div>}
-        <div className="agent-schedule-row"><span>{recurring ? (ko ? "다음 실행" : "Next run") : (ko ? "실행 시각" : "Runs at")}</span><input type="datetime-local" value={at} onChange={event => setAt(event.target.value)} aria-label={recurring ? (ko ? "다음 실행" : "Next run") : (ko ? "실행 시각" : "Runs at")} /></div>
-      </div>
-      {tooShort && <small className="agent-prompt-warning">{ko ? `플랜이 허용하는 최소 간격은 ${state.access.minIntervalMinutes}분입니다.` : `Your plan allows at least ${state.access.minIntervalMinutes} minutes.`}</small>}
-      <button type="button" className="agent-schedule-advanced" aria-expanded={advanced} onClick={() => setAdvanced(!advanced)}>{ko ? "고급" : "Advanced"}<ChevronRight size={14} className={advanced ? "open" : ""} /></button>
-      {advanced && <>
-        <div className="agent-schedule-group">
-          <div className="agent-schedule-row"><span>{ko ? "시간대" : "Time zone"}</span><em>{settings?.timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone}</em></div>
-          <div className="agent-schedule-row"><span>{ko ? "실행 위치" : "Runs in"}</span><em>{recurring ? (ko ? "캐시가 살아 있으면 같은 채팅을 이어서 사용" : "The same chat while its cache lasts") : (ko ? "새 서브에이전트 채팅" : "A new subagent chat")}</em></div>
-          <div className="agent-schedule-row"><span>{ko ? "모델" : "Model"}</span><SelectMenu compact label={ko ? "모델" : "Model"} value={modelId} onChange={next => { setModelId(next); setPresetId(""); }} options={[{ value: "", label: `${ko ? "기본 모델" : "Default model"}${modelName(inheritedModelId) ? ` (${modelName(inheritedModelId)})` : ""}` }, ...usable.map(model => ({ value: model.id, label: model.name }))]} /></div>
-          <div className="agent-schedule-row"><span>{ko ? "추론 수준" : "Reasoning"}</span><SelectMenu compact label={ko ? "추론 수준" : "Reasoning"} disabled={!presets.length} value={presets.some(preset => preset.id === presetId) ? presetId : ""} onChange={setPresetId} options={[{ value: "", label: ko ? "모델 기본값" : "Model default" }, ...presets.map(preset => ({ value: preset.id, label: preset.name }))]} /></div>
-        </div>
-        <div className="agent-schedule-tools-head"><span>{ko ? "사용할 수 있는 도구" : "Tools"}</span>{tools ? <button type="button" className="subtle-action" onClick={() => setTools(undefined)}>{ko ? "에이전트 설정 따르기" : "Use agent settings"}</button> : <small>{ko ? "에이전트 설정을 따르는 중" : "Following agent settings"}</small>}</div>
-        <div className="agent-tool-grid" role="group" aria-label={ko ? "사용할 수 있는 도구" : "Tools"}>
-          {providers.map(provider => { const on = shownTools.includes(provider.id); const Icon = RULE_ICONS[provider.icon] || Wrench; return <button key={provider.id} type="button" aria-pressed={on} className={on ? "on" : ""} onClick={() => toggleTool(provider.id)}><Icon size={16} /><span>{provider.name}</span></button>; })}
-        </div>
-        <small className="agent-prompt-note">{ko ? "알림·워크보드·예약 같은 에이전트 기본 도구는 항상 켜져 있습니다. 승인 규칙(읽기·쓰기)은 에이전트 설정을 그대로 따릅니다." : "The agent's own tools (notifications, workboard, wakeups) are always on. Approval rules (read and write) follow the agent settings."}</small>
-      </>}
-    </div>
-  </Dialog>;
-}
 
 type AgentPromptKind = "instructions" | "mainPrompt" | "subagentTemplate";
 const AGENT_PROMPTS: AgentPromptKind[] = ["instructions", "mainPrompt", "subagentTemplate"];

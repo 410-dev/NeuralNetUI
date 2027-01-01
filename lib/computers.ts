@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { db } from "./database.ts";
+import { checkReplacement, rememberRemoved, replaceTool } from "./toolbox.ts";
 import type { ComputerLink } from "./computer-link.ts";
 
 /**
@@ -71,16 +72,17 @@ export function computerFetch(userId: string): typeof fetch {
 // ---- setup codes
 
 /** A one-time code for an install command. `forOther`: the computer is for someone else, who gets a link to it. */
-export function createSetup(userId: string, forOther: boolean) {
+export function createSetup(userId: string, forOther: boolean, replaces?: unknown) {
+  const replacement = forOther ? undefined : checkReplacement(userId, replaces, "vm");
   db.prepare("DELETE FROM computer_setups WHERE expires_at <= ?").run(now());
   if (!forOther && ownedComputers(userId).length) throw new ComputerError("이미 연결된 컴퓨터가 있습니다. 새 컴퓨터를 쓰려면 먼저 연결을 해제해 주세요.", 409);
   db.prepare("DELETE FROM computer_setups WHERE user_id = ? AND id NOT IN (SELECT id FROM computer_setups WHERE user_id = ? ORDER BY created_at DESC LIMIT ?)").run(userId, userId, MAX_SETUPS - 1);
   const id = randomUUID(), letters = randomLetters(12), expiresAt = inMinutes(SETUP_MINUTES);
-  db.prepare("INSERT INTO computer_setups(id, code_hash, user_id, for_other, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)").run(id, sha256(letters), userId, forOther ? 1 : 0, now(), expiresAt);
+  db.prepare("INSERT INTO computer_setups(id, code_hash, user_id, for_other, created_at, expires_at, replacement) VALUES (?, ?, ?, ?, ?, ?, ?)").run(id, sha256(letters), userId, forOther ? 1 : 0, now(), expiresAt, replacement ? JSON.stringify(replacement) : null);
   return { id, code: letters.replace(/(.{4})(?=.)/g, "$1-"), expiresAt };
 }
 
-type SetupRow = { id: string; user_id: string; for_other: number; stage: string | null; expires_at: string };
+type SetupRow = { id: string; user_id: string; for_other: number; stage: string | null; expires_at: string; replacement?: string | null };
 const setupByCode = (code: unknown) => db.prepare("SELECT * FROM computer_setups WHERE code_hash = ? AND expires_at > ?").get(sha256(normalCode(code)), now()) as SetupRow | undefined;
 export const listSetups = (userId: string) => (db.prepare("SELECT id, stage, for_other, expires_at FROM computer_setups WHERE user_id = ? AND expires_at > ?").all(userId, now()) as SetupRow[]).map(row => ({ id: row.id, stage: row.stage || undefined, forOther: row.for_other === 1, expiresAt: row.expires_at }));
 
@@ -107,7 +109,7 @@ export function joinComputer(input: { code?: unknown; name?: unknown; kind?: unk
     db.prepare("DELETE FROM computer_setups WHERE id = ?").run(setup.id);
     const id = `pc-${randomLetters(10).toLowerCase()}`, secret = randomBytes(32).toString("base64url");
     db.prepare("INSERT INTO computers(id, user_id, created_by, name, kind, secret_hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)").run(id, setup.for_other ? null : setup.user_id, setup.user_id, cleanName(input.name, id), kind, sha256(secret), now());
-    if (!setup.for_other) ensureConnection(id);
+    if (!setup.for_other) takePlace(setup.user_id, ensureConnection(id)!, setup.replacement ? JSON.parse(setup.replacement) : undefined);
     return { id, token: `${id}.${secret}`, ...(setup.for_other ? { invite: renewInvite(setup.user_id, id) } : {}) };
   })();
 }
@@ -136,12 +138,18 @@ export function inviteInfo(invite: unknown) {
   if (!row) throw new ComputerError("이 연결 링크는 만료되었거나 이미 사용되었습니다. 링크를 보낸 사람에게 새 링크를 요청해 주세요.", 404);
   return { id: row.id, name: row.name, kind: row.kind, online: computerOnline(row.id), info: parseInfo(row.info) };
 }
-export function acceptInvite(userId: string, invite: unknown) {
+/** A replacement chosen earlier is dropped when that tool is gone by now; the computer still connects. */
+function takePlace(userId: string, connectionId: string, replaces: unknown) {
+  let replacement;
+  try { replacement = checkReplacement(userId, replaces, "vm"); } catch { return; }
+  if (replacement) replaceTool(userId, connectionId, replacement);
+}
+export function acceptInvite(userId: string, invite: unknown, replaces?: unknown) {
   return db.transaction(() => {
     const { id } = inviteInfo(invite);
     if (ownedComputers(userId).length) throw new ComputerError("이미 연결된 컴퓨터가 있습니다. 새 컴퓨터를 쓰려면 먼저 연결을 해제해 주세요.", 409);
     db.prepare("UPDATE computers SET user_id = ?, invite_hash = NULL, invite_expires_at = NULL WHERE id = ?").run(userId, id);
-    ensureConnection(id);
+    takePlace(userId, ensureConnection(id)!, replaces);
     return id;
   })();
 }
@@ -203,6 +211,7 @@ export function removeComputer(userId: string, id: string) {
   const row = db.prepare("SELECT * FROM computers WHERE id = ? AND (user_id = ? OR (user_id IS NULL AND created_by = ?))").get(id, userId, userId) as ComputerRow | undefined;
   if (!row) throw new ComputerError("컴퓨터를 찾을 수 없습니다.", 404);
   db.transaction(() => {
+    if (row.connection_id && row.user_id) rememberRemoved(row.user_id, row.connection_id);
     if (row.connection_id) db.prepare("DELETE FROM mcp_connections WHERE id = ? AND kind = 'vm'").run(row.connection_id);
     db.prepare("DELETE FROM computers WHERE id = ?").run(id);
   })();

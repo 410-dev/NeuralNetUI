@@ -9,12 +9,14 @@ import type { ConversationSummary, ModelConfig } from "@/lib/types";
 import { Collapse, useSlidingThumb, useSwapAnimation } from "./motion";
 import { SelectMenu } from "./select-menu";
 import { useMessageDialog } from "./message-dialog";
+import { TaskToolsField } from "./toolbox-settings";
+import type { ToolLevels } from "@/lib/tools/levels";
 
 /** A scheduled task as GET /api/schedules returns it. */
 export type ScheduleView = {
   id: string; kind: "once" | "recurring"; title: string; instructions: string; nextRunAt?: string; enabled: boolean; lastRunAt?: string; createdAt: string; updatedAt: string;
   target?: "agent" | "chat"; conversationId?: string; sourceConversationId?: string; mode?: "prompt" | "wake"; rule?: ScheduleRule; timeZone?: string;
-  runCondition?: string; stopCondition?: string; endsAt?: string; maxRuns?: number; runCount?: number; notify?: boolean; memo?: string; modelId?: string; reasoningPresetId?: string;
+  runCondition?: string; stopCondition?: string; endsAt?: string; maxRuns?: number; runCount?: number; notify?: boolean; memo?: string; modelId?: string; reasoningPresetId?: string; tools?: string[]; toolLevels?: ToolLevels;
   lastStatus?: "running" | "completed" | "skipped" | "failed" | "stopped" | "deferred"; lastError?: string; endReason?: "done" | "max_runs" | "ends_at" | "condition" | "chat_deleted" | "failed";
   nextRuns?: string[]; conversationTitle?: string; conversationMissing?: boolean;
 };
@@ -90,19 +92,19 @@ function TargetIcon({ target, size = 16 }: { target: Target; size?: number }) {
 type Draft = {
   title: string; instructions: string; target: Target; conversationId: string; mode: "prompt" | "wake"; timing: Timing;
   at: string; every: number; unit: number; windowOn: boolean; from: string; until: string; days: number[]; times: string[]; monthDays: number[]; cron: string;
-  timeZone: string; runCondition: string; stopCondition: string; endsAt: string; maxRuns: string; notify: boolean; pinModel: boolean; modelId: string; reasoningPresetId: string;
+  timeZone: string; runCondition: string; stopCondition: string; endsAt: string; maxRuns: string; notify: boolean; pinModel: boolean; modelId: string; reasoningPresetId: string; tools?: string[]; toolLevels: ToolLevels;
 };
 const UNITS = [1, 60, 1440];
 
 function blankDraft(conversationId: string | undefined): Draft {
-  return { title: "", instructions: "", target: conversationId ? "chat" : "new_chat", conversationId: conversationId || "", mode: "prompt", timing: "calendar", at: "", every: 1, unit: 60, windowOn: false, from: "09:00", until: "18:00", days: [], times: ["09:00"], monthDays: [1], cron: "0 9 * * 1-5", timeZone: browserZone(), runCondition: "", stopCondition: "", endsAt: "", maxRuns: "", notify: true, pinModel: false, modelId: "", reasoningPresetId: "" };
+  return { title: "", instructions: "", toolLevels: {}, target: conversationId ? "chat" : "new_chat", conversationId: conversationId || "", mode: "prompt", timing: "calendar", at: "", every: 1, unit: 60, windowOn: false, from: "09:00", until: "18:00", days: [], times: ["09:00"], monthDays: [1], cron: "0 9 * * 1-5", timeZone: browserZone(), runCondition: "", stopCondition: "", endsAt: "", maxRuns: "", notify: true, pinModel: false, modelId: "", reasoningPresetId: "" };
 }
 
 function draftOf(task: ScheduleView): Draft {
   const base = blankDraft(task.conversationId);
   const rule = task.kind === "recurring" ? task.rule : undefined;
   const draft: Draft = { ...base, title: task.title, instructions: task.instructions, target: targetOf(task), conversationId: task.conversationId || "", mode: task.mode || "prompt", timeZone: task.timeZone || base.timeZone,
-    runCondition: task.runCondition || "", stopCondition: task.stopCondition || "", endsAt: localInput(task.endsAt), maxRuns: task.maxRuns ? String(task.maxRuns) : "", notify: task.notify !== false, pinModel: Boolean(task.modelId), modelId: task.modelId || "", reasoningPresetId: task.reasoningPresetId || "",
+    runCondition: task.runCondition || "", stopCondition: task.stopCondition || "", endsAt: localInput(task.endsAt), maxRuns: task.maxRuns ? String(task.maxRuns) : "", notify: task.notify !== false, pinModel: Boolean(task.modelId), tools: task.tools, toolLevels: task.toolLevels || {}, modelId: task.modelId || "", reasoningPresetId: task.reasoningPresetId || "",
     timing: !rule ? "once" : rule.type === "interval" ? "interval" : rule.type === "cron" ? "cron" : rule.monthDays?.length ? "monthly" : "calendar", at: !rule ? localInput(task.nextRunAt) : "" };
   if (rule?.type === "interval") { const unit = [...UNITS].reverse().find(item => rule.minutes % item === 0) ?? 1; Object.assign(draft, { every: rule.minutes / unit, unit, windowOn: Boolean(rule.window), from: rule.window?.start || base.from, until: rule.window?.end || base.until, days: rule.days || [] }); }
   if (rule?.type === "calendar") Object.assign(draft, { times: rule.times, days: rule.days || [], monthDays: rule.monthDays?.length ? rule.monthDays : base.monthDays });
@@ -131,6 +133,7 @@ function bodyOf(draft: Draft) {
     title: draft.title.trim(), instructions: draft.instructions.trim(), target: draft.target === "agent" ? "agent" : "chat", conversationId: draft.target === "chat" ? draft.conversationId || null : null, mode: draft.mode,
     timeZone: draft.timeZone, runCondition: draft.runCondition.trim() || null, stopCondition: draft.stopCondition.trim() || null, endsAt: fromLocalInput(draft.endsAt) ?? null,
     maxRuns: draft.maxRuns.trim() ? Math.max(1, Math.round(Number(draft.maxRuns))) : null, notify: draft.notify,
+    ...(draft.target === "agent" ? { tools: draft.tools ?? null, toolLevels: draft.toolLevels } : {}),
     modelId: draft.pinModel ? draft.modelId || null : null, reasoningPresetId: draft.pinModel ? draft.reasoningPresetId || null : null,
   };
 }
@@ -282,6 +285,8 @@ function Editor({ ko, task, chats, models, minInterval, currentConversationId, c
           {presets.length > 0 && <Field label={ko ? "추론 수준" : "Reasoning"}><SelectMenu label={ko ? "추론 수준" : "Reasoning"} value={draft.reasoningPresetId} onChange={value => set("reasoningPresetId", value)} options={[{ value: "", label: ko ? "모델 기본값" : "Model default" }, ...presets.map(preset => ({ value: preset.id, label: preset.name }))]} /></Field>}
         </div>}
       </div>
+
+      {draft.target === "agent" && <div className="sched-group"><TaskToolsField ko={ko} tools={draft.tools} levels={draft.toolLevels} onChange={(tools, toolLevels) => setDraft(current => ({ ...current, tools, toolLevels }))} /></div>}
 
       <div className="sched-group">
         <Field label={ko ? "언제" : "When"}><Segmented label={ko ? "반복 방식" : "Repeat"} value={draft.timing} onChange={value => set("timing", value)} options={timingOptions} /></Field>

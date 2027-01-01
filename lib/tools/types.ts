@@ -17,6 +17,8 @@ export interface ToolSpec {
   sourceName?: string;
   /** The tool says it only reads (MCP `readOnlyHint`). Missing means unknown. */
   readOnly?: boolean;
+  /** A set within the provider that an allow-list can name as a whole (`functions: ["@browser"]`). */
+  group?: string;
 }
 
 /**

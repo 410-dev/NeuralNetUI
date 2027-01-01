@@ -62,6 +62,7 @@ export function scheduleInputFromBody(body: Record<string, unknown>): AgentSched
     ...("modelId" in body ? { modelId: nullableText(body.modelId) } : {}),
     ...("reasoningPresetId" in body ? { reasoningPresetId: nullableText(body.reasoningPresetId) } : {}),
     ...("memo" in body ? { memo: nullableText(body.memo) } : {}),
+    ...(body.toolLevels === null || (body.toolLevels && typeof body.toolLevels === "object") ? { toolLevels: body.toolLevels as AgentScheduleInput["toolLevels"] } : {}),
     ...(body.tools === null ? { tools: null } : Array.isArray(body.tools) ? { tools: body.tools.filter((item): item is string => typeof item === "string") } : {}),
   };
 }

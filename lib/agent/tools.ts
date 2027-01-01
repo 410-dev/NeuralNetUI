@@ -94,7 +94,9 @@ export function agentToolSource(handlers: AgentToolHandlers): ToolProviderSource
           if (name === "spawn_subagent") return { result: await handlers.spawnSubagent(userId, { title: String(args.title || ""), instructions: String(args.instructions || "") }) };
           if (name === "report_failure") {
             if (!agent.runId) return { result: { error: "Only a subagent can report a failed task." } };
-            handlers.reportFailure(userId, { runId: agent.runId, reason: String(args.reason || "").trim().slice(0, 2000) || "No reason given." });
+            const reason = String(args.reason || "").trim().slice(0, 2000);
+            if (!reason) return { result: { recorded: false, error: "Give the reason: which tool or step is missing. The task is not marked as failed." } };
+            handlers.reportFailure(userId, { runId: agent.runId, reason });
             return { result: { recorded: true, note: "The task is marked failed. End your reply now with one short line; do not try another method." } };
           }
           if (name === "suggest_action") {

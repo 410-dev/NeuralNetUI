@@ -1008,6 +1008,26 @@ function openDatabase() {
       CREATE INDEX IF NOT EXISTS computer_calls_connection_idx ON computer_calls(connection_id, id);`);
     connection.prepare("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)").run(49, new Date().toISOString());
   })();
+  // The account's toolbox (lib/toolbox.ts): default levels and the places of removed tools. Only a new table and new
+  // nullable columns. Checked by its own number, since later migrations may have been recorded first.
+  if (!connection.prepare("SELECT 1 FROM schema_migrations WHERE version = 50").get()) connection.transaction(() => {
+    connection.exec(`
+      CREATE TABLE IF NOT EXISTS toolbox_entries (
+        user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        tool_id TEXT NOT NULL,
+        kind TEXT,
+        name TEXT,
+        address TEXT,
+        level TEXT,
+        policies TEXT,
+        removed_at TEXT,
+        PRIMARY KEY (user_id, tool_id)
+      );`);
+    const add = (table: string, name: string, type: string) => { if (!(connection.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).some(column => column.name === name)) connection.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type};`); };
+    add("agent_schedules", "tool_levels", "TEXT");
+    add("computer_setups", "replacement", "TEXT");
+    connection.prepare("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)").run(50, new Date().toISOString());
+  })();
   return connection;
 }
 

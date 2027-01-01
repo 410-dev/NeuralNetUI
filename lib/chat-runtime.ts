@@ -1,3 +1,5 @@
+import { accountLevels } from "./toolbox";
+import { withAccountSwitches } from "./tools/levels";
 import { progressEvent } from "./inference-progress";
 import { HIDDEN_MODEL_ERROR, modelHiddenFor } from "./hidden-models";
 import { readRoleTurns, wrapUserTurn, type RoleTurns } from "./role-turns";
@@ -790,7 +792,8 @@ async function run(job: ChatJob) {
     };
     // Every provider the request switched on and the server allows, fixed for the whole reply. A scheduled run has no
     // browser to answer questions, report a location or run code in.
-    const requestedState = job.agent ? agentToolState(job.agent.toolState ?? requestToolState(job.input.tools), job.agent.autonomous, job.agent.mode) : job.scheduled ? scheduledToolState(requestToolState(job.input.tools)) : requestToolState(job.input.tools);
+    const levels = accountLevels(job.userId);
+    const requestedState = job.agent ? agentToolState(withAccountSwitches(job.agent.toolState ?? requestToolState(job.input.tools), levels), job.agent.autonomous, job.agent.mode) : job.scheduled ? scheduledToolState(withAccountSwitches(requestToolState(job.input.tools), levels)) : withAccountSwitches(requestToolState(job.input.tools), levels);
     toolRequest.toolState = requestedState;
     const resolvedTools = await resolveTools(toolRequest, requestedState, job.agent ? [...toolSources(), ...job.agent.sources] : toolSources());
     for (const dropped of resolvedTools.rejected) console.warn(`Tool ${dropped.name} from ${dropped.provider} was not offered: ${dropped.reason}.`);
@@ -1188,7 +1191,8 @@ const overheadCache = new Map<string, { at: number; value: { toolDefinitionToken
 export async function estimateRequestOverhead(userId: string, userRole: UserRole, input: { modelId: string; aliasBaseModelId?: string; tools?: unknown; conversationId?: string; clientContext?: StartChatJobInput["clientContext"]; agent?: { systemPrompt: string; toolState?: ToolState; sources: ToolProviderSource[] } }) {
   const config = await readConfig();
   const { model } = runtimeModel(config, { modelId: input.modelId, aliasBaseModelId: input.aliasBaseModelId }, userId);
-  const state = input.agent ? agentToolState(input.agent.toolState ?? requestToolState(input.tools), false) : requestToolState(input.tools);
+  const levels = accountLevels(userId);
+  const state = input.agent ? agentToolState(withAccountSwitches(input.agent.toolState ?? requestToolState(input.tools), levels), false) : withAccountSwitches(requestToolState(input.tools), levels);
   const conversation = input.conversationId ? await readConversation(input.conversationId, userId).catch(() => undefined) : undefined;
   const history = (conversation?.branches || []).flatMap(branch => branch.messages).flatMap(message => message.toolEvents || []);
   // The chat's tool calls are in the key: definitions read on demand join the list.

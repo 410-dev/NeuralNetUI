@@ -8,6 +8,7 @@ import { Client, StreamableHTTPClientTransport, type AuthProvider, type Tool } f
 import { z } from "zod";
 import { AuthError } from "./auth";
 import { db } from "./database";
+import { checkReplacement, rememberRemoved, replaceTool } from "./toolbox";
 import type { McpAuthType, McpConnection, McpEntitlement, McpToolInfo, McpToolPolicy } from "./types";
 import type { ModelContentPart } from "./document-processing";
 import { classifyMcpAddress, describeMcpFailure, mcpStorageLink, mcpToolAlias, type McpStorageLink } from "./mcp-utils";
@@ -122,10 +123,14 @@ export function createMcpConnection(userId: string, input: unknown): McpConnecti
   const oauth = value.authType === "oauth" && value.oauth ? oauthRecord(value.oauth, value.url) : undefined;
   // An OAuth client signs in after saving; a connection without one takes a pasted token or key.
   if (value.authType !== "none" && !oauth && !value.credential.trim()) throw new AuthError("선택한 인증 방식의 토큰 또는 API 키를 입력해 주세요.", 400);
-  const id = randomUUID(), stamp = new Date().toISOString();
+  const replacement = checkReplacement(userId, (input as { replaces?: unknown }).replaces, value.kind);
+  let id: string = randomUUID(); const stamp = new Date().toISOString();
   try {
+    db.transaction(() => {
     db.prepare("INSERT INTO mcp_connections(id,user_id,name,description,url,auth_type,credential,enabled,tool_timeout_seconds,kind,oauth,tool_definitions,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
       .run(id, userId, value.name, value.description, value.url, value.authType, value.authType === "none" || oauth ? "" : value.credential.trim(), value.enabled ? 1 : 0, value.toolTimeoutSeconds ?? (value.kind === "vm" ? VM_TOOL_TIMEOUT_SECONDS : DEFAULT_MCP_TOOL_TIMEOUT_SECONDS), value.kind, oauth?.oauth ?? null, value.toolDefinitions ?? defaultToolDefinitions(value.url, value.kind), stamp, stamp);
+    if (replacement) id = replaceTool(userId, id, replacement);
+    })();
   } catch (error) {
     if (String(error).includes("UNIQUE")) throw new AuthError("같은 이름의 MCP 연결이 이미 있습니다.", 409);
     throw error;
@@ -154,7 +159,7 @@ export function updateMcpConnection(userId: string, id: string, input: unknown):
 export function deleteMcpConnection(userId: string, id: string) {
   const computer = db.prepare("SELECT id FROM computers WHERE connection_id=? AND user_id=?").get(id, userId) as { id: string } | undefined;
   if (computer) return removeComputer(userId, computer.id);
-  const result = db.prepare("DELETE FROM mcp_connections WHERE id=? AND user_id=?").run(id, userId);
+  const result = db.transaction(() => { rememberRemoved(userId, id); return db.prepare("DELETE FROM mcp_connections WHERE id=? AND user_id=?").run(id, userId); })();
   if (!result.changes) throw new AuthError("MCP 연결을 찾을 수 없습니다.", 404);
 }
 

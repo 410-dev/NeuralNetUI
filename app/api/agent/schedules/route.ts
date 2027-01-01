@@ -1,5 +1,5 @@
 import { authErrorResponse, requireUser } from "@/lib/auth";
-import { addAgentSchedule, listAgentSchedules, removeAgentSchedule, updateAgentSchedule } from "@/lib/agent/store";
+import { addAgentSchedule, listAgentSchedules, removeAgentSchedule, updateAgentSchedule, type AgentScheduleInput } from "@/lib/agent/store";
 import { agentAccess, markAgentChanged, releaseScheduleSessions } from "@/lib/agent/runtime";
 
 export const runtime = "nodejs";
@@ -10,6 +10,7 @@ const input = (body: Record<string, unknown>) => ({ title: typeof body.title ===
   kind: body.kind === "once" || body.kind === "recurring" ? body.kind as "once" | "recurring" : undefined,
   modelId: typeof body.modelId === "string" || body.modelId === null ? body.modelId as string | null : undefined,
   reasoningPresetId: typeof body.reasoningPresetId === "string" || body.reasoningPresetId === null ? body.reasoningPresetId as string | null : undefined,
+  toolLevels: body.toolLevels === null || (body.toolLevels && typeof body.toolLevels === "object") ? body.toolLevels as AgentScheduleInput["toolLevels"] : undefined,
   tools: body.tools === null ? null : Array.isArray(body.tools) ? body.tools.filter((item): item is string => typeof item === "string") : undefined });
 
 /** Scheduled wakeups and recurring work (notify-wakeup), which the person can also manage. */
