@@ -1,78 +1,134 @@
-/* The drive explorer, the folder chooser and the chat's folder chip. */
-.drive-layer { z-index: 220; }
+/* The drive view, the folder chooser and the chat's folder chip. */
 .drive-top-layer { z-index: 290; }
-.drive-dialog { width: min(920px, 100%); height: min(88dvh, 860px); max-height: none; overflow: hidden; gap: 12px; }
-.drive-dialog > header { align-items: flex-start; }
-.drive-dialog > header p, .folder-dialog > header p { margin: 5px 0 0; color: var(--dim); font-size: 12px; line-height: 1.5; }
-.drive-bar { display: flex; align-items: center; gap: 8px; }
-.drive-bar .select-menu { flex: 0 0 auto; }
-.drive-bar .storage-action-button { flex: 0 0 auto; width: auto; min-height: 36px; white-space: nowrap; }
-.drive-search { flex: 1 1 180px; min-width: 0; display: flex; align-items: center; gap: 8px; height: 36px; padding: 0 14px; border: 1px solid var(--border); border-radius: var(--radius-pill); background: #101013; color: var(--dim); transition: border-color .16s; }
-.drive-search:focus-within { border-color: rgb(var(--accent-bright-rgb) / .55); }
-.harness-dialog .drive-search input { min-width: 0; padding: 0; border: 0; background: transparent; color: var(--text); font-size: 13px; outline: none; }
-.drive-path { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 32px; }
-.drive-path nav { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; overflow-x: auto; scrollbar-width: none; }
+.folder-dialog > header p { margin: 5px 0 0; color: var(--dim); font-size: 12px; line-height: 1.5; }
+
+/* The view lies over the chat, which keeps its layout, scroll position and running work but cannot be seen or focused. */
+.chat-surface.drive-open > :not(.drive-view) { visibility: hidden; }
+/* Under the phone's menu button (24), which is the way out of here. */
+.drive-view { position: absolute; z-index: 22; inset: 0; display: flex; flex-direction: column; gap: 12px; padding: 14px 18px 12px 22px; border-radius: inherit; background: #0c0c0f; animation: drive-in .28s var(--ease-out) backwards; }
+@keyframes drive-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+
+.drive-path { flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 38px; }
+.drive-path nav { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; margin-left: -12px; overflow-x: auto; scrollbar-width: none; }
 .drive-path nav > span { flex: 0 0 auto; display: flex; align-items: center; color: var(--dim); }
-.drive-path nav button { flex: 0 0 auto; display: flex; align-items: center; gap: 6px; max-width: 200px; height: 30px; padding: 0 10px; border-radius: var(--radius-pill); background: transparent; color: var(--muted); font-size: 13px; transition: background .16s, color .16s, box-shadow .16s; }
+.drive-path nav button { flex: 0 0 auto; display: flex; align-items: center; max-width: 280px; height: 36px; padding: 0 12px; border-radius: var(--radius-pill); background: transparent; color: var(--muted); font-size: 19px; transition: background .16s, color .16s, box-shadow .16s; }
 .drive-path nav button > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .drive-path nav button:hover { background: rgba(255,255,255,.07); color: var(--text); }
-.drive-path nav button[aria-current] { color: var(--text); font-weight: 600; }
-.drive-use { flex: 0 0 auto; display: flex; align-items: center; gap: 6px; height: 30px; padding: 0 12px; border: 1px solid var(--border); border-radius: var(--radius-pill); background: transparent; color: var(--muted); font-size: 12px; transition: background .16s, color .16s; }
+.drive-path nav button[aria-current] { color: var(--text); }
+.drive-use { flex: 0 0 auto; display: flex; align-items: center; gap: 7px; height: 34px; padding: 0 14px; border: 1px solid var(--border); border-radius: var(--radius-pill); background: transparent; color: var(--muted); font-size: 12px; transition: background .16s, color .16s; }
 .drive-use:hover { background: rgba(255,255,255,.07); color: var(--text); }
-.drive-path nav button.drop, .drive-row.drop { background: rgb(var(--accent-rgb) / .22); box-shadow: inset 0 0 0 1.5px rgb(var(--accent-bright-rgb) / .8); color: var(--text); }
+.drive-path nav button.drop, .drive-item.drop { background: rgb(var(--accent-rgb) / .22); box-shadow: inset 0 0 0 1.5px rgb(var(--accent-bright-rgb) / .8); color: var(--text); }
+
+.drive-bar { flex: 0 0 auto; display: flex; align-items: center; gap: 8px; }
+.drive-search { flex: 1 1 auto; max-width: 560px; min-width: 0; margin-right: auto; display: flex; align-items: center; gap: 9px; height: 38px; padding: 0 8px 0 15px; border: 1px solid var(--border); border-radius: var(--radius-pill); background: rgba(255,255,255,.035); color: var(--dim); transition: border-color .16s, background .16s; }
+.drive-search:focus-within { border-color: rgb(var(--accent-bright-rgb) / .55); background: #101013; }
+.drive-search input { flex: 1 1 auto; min-width: 0; padding: 0; border: 0; background: transparent; color: var(--text); font: inherit; font-size: 13px; outline: none; }
+.drive-search button { flex: 0 0 26px; height: 26px; display: grid; place-items: center; border-radius: var(--radius-pill); background: transparent; color: var(--muted); }
+.drive-search button:hover { background: rgba(255,255,255,.09); color: var(--text); }
+.drive-sort { flex: 0 0 auto; }
+/* In the list, the column headings sort. */
+.drive-sort.list { display: none; }
+.drive-sort .select-trigger { min-height: 36px; }
+.drive-views { flex: 0 0 auto; display: flex; gap: 2px; padding: 2px; border: 1px solid var(--border); border-radius: var(--radius-pill); }
+.drive-views button { width: 36px; height: 32px; display: grid; place-items: center; border-radius: var(--radius-pill); background: transparent; color: var(--dim); transition: background .18s, color .18s; }
+.drive-views button:hover { color: var(--text); }
+.drive-views button[aria-pressed="true"] { background: rgb(var(--accent-rgb) / .28); color: var(--text); }
+.drive-action { flex: 0 0 auto; min-height: 38px; font-size: 12px; }
+
+.drive-list { position: relative; flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; margin: 0 -8px; padding: 0 8px 12px; border-radius: var(--radius-card); box-shadow: inset 0 0 0 1.5px transparent; transition: box-shadow .16s, background .16s; }
+.drive-list.drop { box-shadow: inset 0 0 0 1.5px rgb(var(--accent-bright-rgb) / .8); background: rgb(var(--accent-rgb) / .08); }
+.drive-items { animation: drive-in .24s var(--ease-out) backwards; transition: opacity .16s; }
+.drive-list.loading > .drive-items { opacity: .6; }
+.drive-items ul { margin: 0; padding: 0; list-style: none; }
+.drive-items h3 { margin: 10px 4px 9px; color: var(--muted); font-size: 12.5px; font-weight: 500; }
+.drive-items ul + h3 { margin-top: 22px; }
+
+/* ---- an item, in both views */
+.drive-item { position: relative; transition: background .16s, box-shadow .16s, border-color .16s; }
+.drive-item .circle-check { flex: 0 0 auto; width: 22px; height: 22px; opacity: 0; transition: opacity .16s, background .16s; }
+.drive-item:has(:focus-visible) .circle-check, .drive-item .circle-check.selected, .drive-view:has(.drive-selection.open) .drive-item .circle-check { opacity: 1; }
+.drive-open { cursor: pointer; color: inherit; text-align: left; outline: none; }
+.drive-item:has(.drive-open:focus-visible) { box-shadow: inset 0 0 0 2px var(--accent-bright); }
+.drive-mark { display: grid; place-items: center; overflow: hidden; color: var(--muted); }
+.drive-item.folder .drive-mark { color: var(--accent-bright); }
+.drive-mark img { width: 100%; height: 100%; object-fit: cover; animation: drive-fade .2s ease-out backwards; }
+@keyframes drive-fade { from { opacity: 0; } }
+.drive-name { min-width: 0; }
+.drive-name > span { min-width: 0; display: grid; gap: 2px; }
+.drive-name strong, .drive-name small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.drive-name strong { font-size: 13.5px; font-weight: 500; }
+.drive-name small { color: var(--dim); font-size: 11.5px; }
+.drive-more { flex: 0 0 auto; width: 34px; height: 34px; display: grid; place-items: center; border-radius: var(--radius-pill); background: transparent; color: var(--dim); transition: background .16s, color .16s; }
+.drive-more:hover, .drive-more[aria-expanded="true"] { background: rgba(255,255,255,.1); color: var(--text); }
+
+@media (hover: hover) { .drive-item:hover .circle-check { opacity: 1; } .drive-tiles .drive-item:hover .drive-mark { opacity: 0; } }
+
+/* ---- grid: folders as tiles, then files as cards */
+.drive-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(218px, 1fr)); gap: 10px; }
+.drive-tiles .drive-item { display: flex; align-items: center; min-height: 54px; padding: 0 6px 0 4px; border-radius: var(--radius-sm); background: rgba(255,255,255,.05); }
+.drive-tiles .drive-item:hover { background: rgba(255,255,255,.085); }
+.drive-tiles .drive-open { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 11px; padding: 8px 4px 8px 12px; }
+/* The mark and its check share one place. */
+.drive-tiles .circle-check { position: absolute; z-index: 1; left: 13px; }
+.drive-tiles .drive-mark { flex: 0 0 24px; height: 24px; transition: opacity .16s; }
+.drive-tiles .drive-item:has(:focus-visible) .drive-mark, .drive-tiles .drive-item.selected .drive-mark, .drive-view:has(.drive-selection.open) .drive-tiles .drive-mark { opacity: 0; }
+.drive-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(218px, 1fr)); gap: 12px; }
+.drive-cards .drive-item { min-width: 0; padding: 6px; border-radius: var(--radius-card); background: rgba(255,255,255,.05); }
+.drive-cards .drive-item:hover { background: rgba(255,255,255,.085); }
+.drive-cards .circle-check { position: absolute; z-index: 1; top: 14px; left: 14px; width: 24px; height: 24px; }
+.drive-cards .drive-open { display: flex; flex-direction: column; }
+.drive-cards .drive-mark { aspect-ratio: 4 / 3; border-radius: var(--radius-sm); background: #101013; color: var(--dim); }
+.drive-cards .drive-name { display: flex; align-items: center; gap: 10px; min-height: 50px; padding: 6px 36px 4px 8px; }
+.drive-cards .drive-name > svg { flex: 0 0 auto; color: var(--accent-bright); }
+.drive-cards .drive-more { position: absolute; right: 7px; bottom: 13px; }
+.drive-tiles .drive-item.selected, .drive-cards .drive-item.selected { background: rgb(var(--accent-rgb) / .24); }
+
+/* ---- list: name, date and size */
+.drive-columns { position: sticky; z-index: 3; top: 0; display: grid; grid-template-columns: minmax(0, 1fr) 150px 110px; align-items: center; gap: 12px; margin: 0 -8px 2px; padding: 0 50px 0 46px; border-bottom: 1px solid var(--border); background: #0c0c0f; }
+.drive-columns button { justify-self: start; display: flex; align-items: center; gap: 5px; height: 36px; margin-left: -10px; padding: 0 10px; border-radius: var(--radius-pill); background: transparent; color: var(--dim); font-size: 12px; transition: color .16s, background .16s; }
+.drive-columns button:hover { background: rgba(255,255,255,.06); color: var(--text); }
+.drive-columns button.active { color: var(--text); }
+.drive-items.list .drive-item { display: flex; align-items: center; padding: 0 8px 0 10px; border-radius: var(--radius-sm); }
+.drive-items.list .drive-item + .drive-item { margin-top: 1px; }
+.drive-items.list .drive-item:hover { background: rgba(255,255,255,.05); }
+.drive-items.list .drive-item.selected { background: rgb(var(--accent-rgb) / .2); }
+.drive-items.list .drive-open { flex: 1 1 auto; min-width: 0; display: grid; grid-template-columns: 34px minmax(0, 1fr) 150px 110px; align-items: center; column-gap: 12px; min-height: 48px; padding: 5px 0 5px 6px; }
+.drive-items.list .drive-mark { width: 34px; height: 34px; border-radius: var(--radius-media); background: rgba(255,255,255,.055); }
+.drive-date, .drive-size { color: var(--muted); font-size: 12.5px; white-space: nowrap; }
+.drive-compact { display: none; }
+
+.drive-empty { display: grid; justify-items: center; gap: 12px; padding: 16vh 20px 40px; color: var(--dim); text-align: center; animation: drive-in .24s var(--ease-out) backwards; }
+.drive-empty p { margin: 0; font-size: 13.5px; }
+.drive-rest { display: block; margin: 16px auto 4px; }
+.drive-drop-hint { position: sticky; z-index: 4; bottom: 10px; width: max-content; margin: 0 auto; display: flex; align-items: center; gap: 7px; padding: 9px 15px; border-radius: var(--radius-pill); background: var(--accent); color: white; font-size: 12.5px; pointer-events: none; animation: drive-in .18s var(--ease-out) backwards; }
 
 /* The selection's actions take the place of the storage meter, so nothing moves. */
-.drive-bottom { display: grid; align-items: center; min-height: 38px; }
+.drive-bottom { flex: 0 0 auto; display: grid; align-items: center; min-height: 38px; }
 .drive-bottom > * { grid-area: 1 / 1; min-width: 0; transition: opacity .18s, transform .22s var(--ease-out); }
+.drive-foot { display: flex; align-items: center; gap: 12px; color: var(--dim); font-size: 12px; white-space: nowrap; }
+.drive-foot > svg { flex: 0 0 auto; }
+.drive-foot > .storage-usage-line { flex: 0 1 320px; min-width: 0; margin-right: auto; }
+.drive-foot button { display: flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px; border-radius: var(--radius-pill); background: transparent; color: var(--muted); font-size: 12px; transition: background .16s, color .16s; }
+.drive-foot button:hover { background: rgba(255,255,255,.07); color: var(--text); }
 .drive-foot.covered { opacity: 0; }
 .drive-selection { z-index: 1; opacity: 0; transform: translateY(8px); pointer-events: none; }
 .drive-selection.open { opacity: 1; transform: none; pointer-events: auto; }
-.drive-selection > div { display: flex; align-items: center; gap: 4px; padding: 0 6px 0 14px; border-radius: var(--radius-pill); background: rgb(var(--accent-rgb) / .16); }
+.drive-selection > div { display: flex; align-items: center; gap: 4px; padding: 0 6px 0 16px; border-radius: var(--radius-pill); background: rgb(var(--accent-rgb) / .2); }
 .drive-selection strong { margin-right: auto; font-size: 12.5px; white-space: nowrap; }
-.drive-selection button { display: flex; align-items: center; gap: 5px; height: 30px; margin: 4px 0; padding: 0 10px; border-radius: var(--radius-pill); background: transparent; color: var(--text); font-size: 12px; white-space: nowrap; transition: background .16s; }
+.drive-selection button { display: flex; align-items: center; gap: 5px; height: 30px; margin: 4px 0; padding: 0 11px; border-radius: var(--radius-pill); background: transparent; color: var(--text); font-size: 12px; white-space: nowrap; transition: background .16s; }
 .drive-selection button:hover { background: rgba(255,255,255,.1); }
 .drive-selection button.danger { color: var(--danger-text); }
-.drive-notice { position: absolute; z-index: 2; left: 50%; bottom: 78px; transform: translateX(-50%); max-width: min(560px, calc(100% - 48px)); display: flex; align-items: center; gap: 8px; margin: 0; padding: 9px 8px 9px 16px; border: 1px solid var(--border-strong); border-radius: var(--radius-md); background: #2a2a32; box-shadow: var(--shadow); font-size: 12.5px; line-height: 1.5; animation: drive-notice-in .22s var(--ease-out) both; }
+.drive-notice { position: absolute; z-index: 6; left: 50%; bottom: 64px; transform: translateX(-50%); max-width: min(560px, calc(100% - 48px)); display: flex; align-items: center; gap: 8px; margin: 0; padding: 9px 8px 9px 16px; border: 1px solid var(--border-strong); border-radius: var(--radius-md); background: #2a2a32; box-shadow: var(--shadow); font-size: 12.5px; line-height: 1.5; animation: drive-notice-in .22s var(--ease-out) backwards; }
 .drive-notice span { max-height: 96px; overflow-y: auto; overflow-wrap: anywhere; }
 .drive-notice button { flex: 0 0 26px; height: 26px; display: grid; place-items: center; border-radius: var(--radius-pill); background: transparent; color: var(--muted); }
 .drive-notice button:hover { background: rgba(255,255,255,.1); color: var(--text); }
 @keyframes drive-notice-in { from { opacity: 0; transform: translate(-50%, 8px); } to { opacity: 1; transform: translateX(-50%); } }
 
-.drive-list { position: relative; flex: 1 1 auto; min-height: 120px; overflow-y: auto; overscroll-behavior: contain; padding: 4px; border: 1px solid var(--border); border-radius: var(--radius-card); background: rgba(255,255,255,.02); transition: border-color .16s, background .16s; }
-.drive-list.drop { border-color: rgb(var(--accent-bright-rgb) / .8); background: rgb(var(--accent-rgb) / .08); }
-.drive-list > ul { margin: 0; padding: 0; list-style: none; animation: drive-in .24s var(--ease-out) both; transition: opacity .16s; }
-.drive-list.loading > ul { opacity: .6; }
-@keyframes drive-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
-.drive-row { display: flex; align-items: center; gap: 4px; padding: 0 6px 0 10px; border-radius: var(--radius-sm); transition: background .16s, box-shadow .16s; }
-.drive-row + .drive-row { margin-top: 2px; }
-.drive-row:hover { background: rgba(255,255,255,.05); }
-.drive-row.selected { background: rgb(var(--accent-rgb) / .14); }
-.drive-row .circle-check { flex: 0 0 auto; width: 20px; height: 20px; opacity: .45; transition: opacity .16s, background .16s; }
-.drive-row:hover .circle-check, .drive-row .circle-check:focus-visible, .drive-row .circle-check.selected { opacity: 1; }
-.drive-open { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 12px; padding: 7px 8px; background: transparent; color: inherit; text-align: left; }
-.drive-mark { flex: 0 0 34px; height: 34px; display: grid; place-items: center; overflow: hidden; border-radius: var(--radius-media); background: rgba(255,255,255,.055); color: var(--muted); }
-.drive-row.folder .drive-mark { color: var(--accent-bright); }
-.drive-mark img { width: 100%; height: 100%; object-fit: cover; }
-.drive-name { min-width: 0; display: grid; gap: 2px; }
-.drive-name strong, .drive-name small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.drive-name strong { font-size: 13.5px; font-weight: 500; }
-.drive-name small { color: var(--dim); font-size: 11.5px; }
-.drive-name small i { font-style: normal; }
-.drive-more { flex: 0 0 auto; width: 34px; height: 34px; display: grid; place-items: center; border-radius: var(--radius-pill); background: transparent; color: var(--dim); transition: background .16s, color .16s; }
-.drive-more:hover, .drive-more[aria-expanded="true"] { background: rgba(255,255,255,.09); color: var(--text); }
-.drive-empty { display: grid; justify-items: center; gap: 10px; padding: 64px 20px; color: var(--dim); text-align: center; }
-.drive-empty p { margin: 0; font-size: 13px; }
-.drive-rest { display: block; margin: 10px auto; }
-.drive-drop-hint { position: sticky; bottom: 10px; width: max-content; margin: 0 auto; display: flex; align-items: center; gap: 7px; padding: 9px 15px; border-radius: var(--radius-pill); background: var(--accent); color: white; font-size: 12.5px; pointer-events: none; animation: drive-in .18s var(--ease-out) both; }
-.drive-foot { display: flex; align-items: center; gap: 12px; color: var(--dim); font-size: 12px; white-space: nowrap; }
-.drive-foot > :nth-child(2) { flex: 1 1 auto; min-width: 0; }
-.drive-foot button { display: flex; align-items: center; gap: 6px; height: 30px; padding: 0 11px; border-radius: var(--radius-pill); background: transparent; color: var(--muted); font-size: 12px; transition: background .16s, color .16s; }
-.drive-foot button:hover { background: rgba(255,255,255,.07); color: var(--text); }
 .drive-ghost { position: fixed; top: -200px; left: 0; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 9px 15px; border-radius: var(--radius-xs); background: #2b2b33; color: white; font-size: 13px; }
-.drive-menu { position: fixed; z-index: 5; min-width: 184px; display: grid; gap: 2px; padding: 6px; border: 1px solid var(--border-strong); border-radius: var(--radius-md); background: #202026; box-shadow: var(--shadow); animation: drive-menu-in .16s var(--ease-out) both; transform-origin: top right; }
+.drive-menu { position: fixed; z-index: 60; min-width: 190px; display: grid; gap: 2px; padding: 6px; border: 1px solid var(--border-strong); border-radius: var(--radius-md); background: #202026; box-shadow: var(--shadow); animation: drive-menu-in .16s var(--ease-out) backwards; transform-origin: top; }
 @keyframes drive-menu-in { from { opacity: 0; transform: scale(.95) translateY(-4px); } to { opacity: 1; transform: none; } }
-.drive-menu > * { display: flex; align-items: center; gap: 10px; height: 36px; padding: 0 12px; border-radius: var(--radius-xs); background: transparent; color: var(--text); font-size: 13px; text-decoration: none; transition: background .14s; }
-.drive-menu > :hover, .drive-menu > :focus-visible { background: rgba(255,255,255,.08); }
+.drive-menu > * { display: flex; align-items: center; gap: 10px; height: 36px; padding: 0 12px; border-radius: var(--radius-xs); background: transparent; color: var(--text); font-size: 13px; text-decoration: none; outline: none; transition: background .14s; }
+.drive-menu > :hover, .drive-menu > :focus, .drive-menu > :focus-visible { outline: none; background: rgba(255,255,255,.08); }
 .drive-menu .danger { color: var(--danger-text); }
 
 .folder-dialog { width: min(480px, 100%); gap: 14px; }
@@ -118,21 +174,41 @@
 .chat-folder-chip span { max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chat-folder-chip.missing { background: var(--danger-wash); color: var(--danger-text); }
 
+/* A narrow main area: the actions keep their icons, then the list folds its columns into one line. */
+@media (max-width: 1080px) { .drive-action span { display: none; } .drive-action { width: 38px; padding: 0; } }
+@media (max-width: 800px) {
+  /* Room for the menu button at the top left. */
+  .drive-view { gap: 10px; padding: 8px 10px calc(8px + env(safe-area-inset-bottom)) 12px; }
+  .drive-path { padding-left: 46px; }
+  .drive-path nav button { max-width: 190px; padding: 0 9px; font-size: 17px; }
+  .drive-use { width: 36px; justify-content: center; padding: 0; }
+  .drive-use span { display: none; }
+  .drive-columns { display: none; }
+  .drive-sort.list { display: block; }
+  .drive-items.list .drive-open { grid-template-columns: 38px minmax(0, 1fr); min-height: 56px; }
+  .drive-items.list .drive-mark { width: 38px; height: 38px; }
+  .drive-date, .drive-size, .drive-items.list .drive-name small:not(.drive-compact) { display: none; }
+  .drive-compact { display: block; }
+  .drive-item { padding-left: 6px; }
+}
 @media (max-width: 620px) {
-  .drive-layer { padding: 0; }
-  .drive-dialog { width: 100%; height: 100dvh; border: 0; border-radius: 0; padding: 16px 12px calc(12px + env(safe-area-inset-bottom)); }
   .drive-bar { flex-wrap: wrap; }
-  .drive-search { flex-basis: 100%; height: 40px; }
-  .drive-bar .select-menu { flex: 1 1 auto; }
-  .drive-open { padding: 10px 6px; gap: 10px; }
-  .drive-row { padding-left: 8px; }
-  .drive-row .circle-check { opacity: .7; width: 24px; height: 24px; }
-  .drive-more { width: 40px; height: 40px; }
+  .drive-search { flex-basis: 100%; max-width: none; height: 42px; }
+  .drive-sort { margin-right: auto; }
+  .drive-tiles, .drive-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .drive-tiles .drive-item { padding-right: 0; }
+  .drive-tiles .drive-open { gap: 9px; padding-left: 10px; }
+  .drive-tiles .circle-check { left: 10px; }
+  .drive-tiles .drive-more, .drive-cards .drive-more { width: 36px; height: 40px; }
+  .drive-cards .drive-name { gap: 0; padding-left: 6px; }
+  .drive-cards .drive-name > svg { display: none; }
+  .drive-cards .drive-more { right: 2px; bottom: 9px; }
   .drive-menu > * { height: 42px; }
-  .drive-name small i { display: none; }
   .drive-selection button { padding: 0 8px; }
   .folder-tree-name, .folder-tree-fold, .folder-tree-row > i { height: 42px; }
   .folder-access { align-self: stretch; grid-auto-flow: column; }
   .chat-folder-chip span { max-width: 72px; }
 }
-@media (prefers-reduced-motion: reduce) { .drive-list > ul, .drive-menu, .drive-drop-hint, .folder-tree ul, .chat-folder-chip, .drive-notice { animation: none; } .drive-bottom > * { transition: none; } }
+/* Nothing hovers on a touch screen: an item is selected from its menu, and then every check shows. */
+@media (hover: none) { .drive-view:not(:has(.drive-selection.open)) .drive-items.list .circle-check { display: none; } }
+@media (prefers-reduced-motion: reduce) { .drive-view, .drive-items, .drive-empty, .drive-mark img, .drive-menu, .drive-drop-hint, .folder-tree ul, .chat-folder-chip, .drive-notice { animation: none; } .drive-bottom > *, .drive-item, .drive-item * { transition: none; } }
