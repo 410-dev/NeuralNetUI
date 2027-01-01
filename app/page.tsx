@@ -50,6 +50,7 @@ import { ContextView } from "./context-view";
 import { clearFunctionSelections, DEFAULT_TOOL_STATE, enabledProviderCount, normalizeToolState, resolveProviderState, setProviderEnabled, setProviderFunctions, setProviderOption, type ToolState } from "@/lib/tools/state";
 import { SectionTitle } from "./section-title";
 import { SelectMenu, usePopoverPresence } from "./select-menu";
+import { SidebarNav, SidebarPinnedCard } from "./sidebar-nav";
 import { NeuralMark } from "./neural-mark";
 import { ACCENT_PALETTES, accentColorOf, accentVariables, DEFAULT_APPEARANCE, DEFAULT_LOGIN_APPEARANCE, defaultReasoningNote, normalizeHexColor, reasoningNote, REASONING_NOTE_KEYS } from "@/lib/appearance";
 import { capabilitySummary, driverCapabilities } from "@/lib/driver-capabilities";
@@ -2090,12 +2091,13 @@ export default function Home() {
             <button className="sidebar-toggle" title={collapsed ? (locale === "ko" ? "사이드바 펼치기" : "Expand sidebar") : (locale === "ko" ? "사이드바 접기" : "Collapse sidebar")} aria-label={collapsed ? (locale === "ko" ? "사이드바 펼치기" : "Expand sidebar") : (locale === "ko" ? "사이드바 접기" : "Collapse sidebar")} onClick={() => { setCollapsed(!collapsed); localStorage.setItem("neural-sidebar-collapsed", String(!collapsed)); }}>{collapsed ? <PanelLeftOpen size={18} /> : <PanelLeftClose size={18} />}</button>
             <button className="sidebar-close" title={locale === "ko" ? "메뉴 닫기" : "Close menu"} aria-label={locale === "ko" ? "메뉴 닫기" : "Close menu"} onClick={() => setMobileOpen(false)}><X size={18} /></button>
           </div>
-          <div className="new-chat-halo"><button className="pill-button primary-nav" title={c.newChat} aria-label={c.newChat} onClick={() => newChat()}><MessageSquarePlus size={19} /> <span>{c.newChat}</span></button></div>
-          <button className="pill-button" title={c.search} aria-label={c.search} onClick={() => setSearching(true)}><Search size={18} /> <span>{c.search}</span></button>
-          <button className="pill-button" title={c.storageManager} aria-label={c.storageManager} onClick={() => { setStorageOpen(true); setMobileOpen(false); }}><HardDrive size={18} /> <span>{c.storageManager}</span></button>
-          <button className={`pill-button ${agentOpen ? "active" : ""}`} title={c.agent} aria-label={c.agent} aria-pressed={agentOpen} onClick={() => { openAgent(); setMobileOpen(false); }}><Bot size={18} /> <span>{c.agent}</span></button>
-          <button className={`pill-button schedules-nav ${schedulesOpen ? "active" : ""}`} title={locale === "ko" ? "예약 작업" : "Scheduled tasks"} aria-label={locale === "ko" ? "예약 작업" : "Scheduled tasks"} onClick={() => { setSchedulesOpen({}); setMobileOpen(false); }}><AlarmClock size={18} /> <span>{locale === "ko" ? "예약 작업" : "Scheduled tasks"}</span>{schedulePulse.activeTotal > 0 && <em className="nav-count">{schedulePulse.activeTotal}</em>}</button>
-          {computer && <button className={`pill-button computer-nav ${computerOpen ? "active" : ""}`} title={locale === "ko" ? "컴퓨터" : "Computer"} aria-label={locale === "ko" ? "컴퓨터" : "Computer"} onClick={() => { setComputerOpen(true); setMobileOpen(false); }}><Monitor size={18} /> <span>{locale === "ko" ? "컴퓨터" : "Computer"}</span>{computer.online !== undefined && <i className={`computer-dot nav-dot ${computer.online ? "on" : ""}`} role="img" aria-label={computer.online ? (locale === "ko" ? "연결됨" : "Connected") : (locale === "ko" ? "꺼져 있음" : "Offline")} />}</button>}
+          <SidebarNav ko={locale === "ko"} pinned={appearance.sidebarPinned} newChat={{ label: c.newChat, onOpen: () => newChat() }} entries={{
+            search: { onOpen: () => setSearching(true) },
+            agent: { active: agentOpen, attention: agentAttention > 0, onOpen: () => { openAgent(); setMobileOpen(false); } },
+            schedules: { active: Boolean(schedulesOpen), badge: schedulePulse.activeTotal, onOpen: () => { setSchedulesOpen({}); setMobileOpen(false); } },
+            computer: computer ? { active: computerOpen, online: computer.online, onOpen: () => { setComputerOpen(true); setMobileOpen(false); } } : undefined,
+            storage: { active: storageOpen, onOpen: () => { setStorageOpen(true); setMobileOpen(false); } },
+          }} />
           <div className="history-heading"><p className="section-label">{c.histories}</p><div>{config.userPolicies?.allowChatExport !== false && (conversation || histories.length > 0) && <button onClick={() => setExportOpen(true)} title={conversation ? c.exportChat : c.exportAllChats} aria-label={conversation ? c.exportChat : c.exportAllChats}><Download size={15} /></button>}{histories.length > 0 && <button onClick={() => void deleteAllHistories()} title={c.deleteAllChats} aria-label={c.deleteAllChats}><Trash2 size={15} /></button>}</div></div>
           <div className="history-list">
             {visibleHistory.map((item, index) => <HistoryRow key={item.id} item={item} active={item.id === conversation?.id} afterPinned={!item.pinnedAt && index > 0 && Boolean(visibleHistory[index - 1].pinnedAt)} revealed={revealedHistoryId === item.id} onReveal={(value) => setRevealedHistoryId(value ? item.id : "")} c={c} locale={locale} onOpen={() => loadConversation(item.id)} onPin={() => void toggleHistoryPin(item)} onRename={() => setRenameTarget(item)} onDelete={() => void deleteHistory(item.id)} />)}
@@ -3433,6 +3435,9 @@ function AppearanceSettings({ c, draft, setDraft, admin }: { c: CopySet; draft: 
         </details>;
       })}
     </div>
+    </div><div className="subpage-group" data-subpage={locale === "ko" ? "사이드바" : "Sidebar"} data-subpage-desc={locale === "ko" ? "사이드바에 고정할 항목과 순서" : "Pinned items and their order"}>
+    {/* The drive is offered once its view is connected to the sidebar. */}
+    <SidebarPinnedCard ko={locale === "ko"} value={appearance.sidebarPinned} unavailable={["drive"]} onChange={sidebarPinned => patch({ sidebarPinned })} />
     </div><div className="subpage-group" data-subpage={locale === "ko" ? "응답 표시" : "Responses"} data-subpage-desc={locale === "ko" ? "도구 기록 줄 바꿈, 추론 설명, 생각 시간, 진행률, 스트리밍 표시" : "Tool record wrapping, reasoning notes, thinking time, progress, streaming"}>
     <div className="general-setting-card general-toggle-card"><div><strong>{c.wrapToolLines}</strong><small>{c.wrapToolLinesHelp}</small></div><button type="button" role="switch" aria-checked={appearance.wrapToolLines === true} aria-label={c.wrapToolLines} className={`toggle ${appearance.wrapToolLines === true ? "on" : ""}`} onClick={() => patch({ wrapToolLines: appearance.wrapToolLines !== true })}><i /></button></div>
     <div className="general-setting-card">

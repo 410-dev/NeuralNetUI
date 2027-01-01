@@ -178,7 +178,7 @@ try {
   assert.notEqual(ring.width, "0px");
 
   // ---- 7. A search dialog opens with the keyboard in its field, not on Close. ----
-  await page.locator(".pill-button", { hasText: "검색" }).first().click();
+  await page.locator(".search-nav").first().click();
   await page.locator(".harness-dialog input").first().waitFor();
   await delay(200);
   const focused = await page.evaluate(() => {
@@ -193,7 +193,7 @@ try {
   await page.locator(".harness-dialog").waitFor({ state: "detached" });
 
   // ---- 8. Nothing-here states speak with one voice. ----
-  await page.locator(".pill-button", { hasText: "검색" }).first().click();
+  await page.locator(".search-nav").first().click();
   await page.locator(".harness-dialog input").first().fill("존재하지않는검색어입니다");
   await page.locator(".harness-dialog p[role=status]").first().waitFor();
   await page.keyboard.press("Escape");
@@ -205,7 +205,7 @@ try {
     const shots = path.resolve(process.env.BETA14_SHOTS);
     await mkdir(shots, { recursive: true });
     await page.screenshot({ path: path.join(shots, "01-thread.png") });
-    await page.locator(".pill-button", { hasText: "검색" }).first().click();
+    await page.locator(".search-nav").first().click();
     await page.locator(".harness-dialog input").first().waitFor();
     await page.screenshot({ path: path.join(shots, "02-search-dialog.png") });
     await page.keyboard.press("Escape");

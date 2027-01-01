@@ -1,4 +1,5 @@
 import { normalizeGreetings } from "./greetings.ts";
+import { DEFAULT_SIDEBAR_PINNED, normalizeSidebarPinned } from "./sidebar-nav.ts";
 import type { AppearancePreferences, AccentPaletteId, LoginAppearance, Locale } from "./types.ts";
 
 /** Named accent choices. The custom entry carries no colour of its own; the saved hex supplies it. */
@@ -23,6 +24,7 @@ export const DEFAULT_APPEARANCE: AppearancePreferences = {
   chatBackgroundGlow: true,
   lmfShowAllWindows: false,
   wrapToolLines: false,
+  sidebarPinned: DEFAULT_SIDEBAR_PINNED,
   reasoningNotes: {},
   greetings: {},
 };
@@ -151,6 +153,7 @@ export function normalizeAppearance(input: Partial<AppearancePreferences> | unde
     chatBackgroundGlow: input?.chatBackgroundGlow !== false,
     lmfShowAllWindows: input?.lmfShowAllWindows === true,
     wrapToolLines: input?.wrapToolLines === true,
+    sidebarPinned: normalizeSidebarPinned(input?.sidebarPinned),
     reasoningNotes: normalizeReasoningNotes(input?.reasoningNotes),
     greetings: normalizeGreetings(input?.greetings),
   };

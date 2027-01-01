@@ -2,6 +2,7 @@ import type { ToolState } from "./tools/state.ts";
 import type { PersonalSampling, SamplingParams } from "./sampling-params.ts";
 import type { GreetingOverrides } from "./greetings.ts";
 import type { RepetitionSettings } from "./repetition.ts";
+import type { SidebarNavId } from "./sidebar-nav.ts";
 
 export type ReasoningKind = "builtin" | "custom";
 export type SystemPromptMode = "replace" | "prepend" | "append";
@@ -36,6 +37,8 @@ export interface AppearancePreferences {
   lmfShowAllWindows: boolean;
   /** Tool records in a chat wrap long lines instead of scrolling sideways; each record can still be switched on its own. */
   wrapToolLines: boolean;
+  /** Sidebar rows that stay in view, in order; the others are under More. New chat is always there. */
+  sidebarPinned: SidebarNavId[];
   /** Per-effort description overrides. An absent key falls back to the built-in wording. */
   reasoningNotes: Record<string, string>;
   greetings: GreetingOverrides;
