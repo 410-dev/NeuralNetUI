@@ -16,7 +16,7 @@ import { choicePrefix } from "@/lib/agent/choice";
 import { animateRemove, useSlidingThumb } from "./motion";
 import type {
   ConnectionConfig, Conversation, ConversationSummary, ModelConfig, PublicConfig, ReasoningPreset, StoredAttachment,
-  StoredMessage, StorageFile, AppearancePreferences, ArtifactDocument,
+  StoredMessage, StorageFile, AppearancePreferences, ArtifactDocument, Locale,
 } from "@/lib/types";
 import { setUserPolicies } from "@/lib/client-policies";
 import { DEFAULT_POLICIES } from "@/lib/policies";
@@ -40,6 +40,7 @@ import {
 } from "@/lib/tools/state";
 import { usePopoverPresence } from "./select-menu";
 import { SidebarNav } from "./sidebar-nav";
+import "./chat-page.css";
 import { accentColorOf, accentVariables, DEFAULT_APPEARANCE, DEFAULT_LOGIN_APPEARANCE } from "@/lib/appearance";
 import { replaceAssistantContent } from "@/lib/transcript";
 import { greetingFor, timeBandFor } from "@/lib/greetings";
@@ -86,6 +87,7 @@ import { type AuthStatus, AuthScreen } from "./auth-screen";
 import { ExportDialog } from "./export-dialog";
 import { SettingsPanel, ChatDataSettings } from "./settings-panel";
 
+const browserLocale = (): Locale => typeof window !== "undefined" && /^ko\b/i.test(navigator.language) ? "ko" : "en";
 const NO_REVISIONS: MessageRevision[] = [];
 const emptyConfig: PublicConfig = {
   connections: [{ id: "openai-default", name: "OpenAI API", driver: "openai", baseUrl: "http://localhost:8888/v1", apiKey: "", hasApiKey: false, models: [] }],
@@ -183,7 +185,8 @@ export default function Home() {
   const [draftAttachments, setDraftAttachments] = useState<StoredAttachment[]>([]);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
-  const locale = config.preferences.language || "en";
+  // Before an account is known, and on the sign-in screen, the browser says which language to use.
+  const locale: Locale = config.account ? config.preferences.language || "en" : browserLocale();
   const c = copyFor(locale);
   // What this branch sends to the model: summary, dropped details and context-view edits.
   const [contextState, setContextState] = useState<{ key: string; state: ContextState }>();
@@ -1615,7 +1618,7 @@ export default function Home() {
   const remoteMedia = useMemo(() => ({ auto: appearance.autoLoadMedia === true, ko: locale === "ko" }), [appearance.autoLoadMedia, locale]);
 
   if (!auth) return <div className="auth-shell"><LoaderCircle className="spin" size={28} /></div>;
-  if (!auth.authenticated) return <AuthScreen setup={auth.setupRequired} signup={auth.signup || "blocked"} sso={auth.sso === true} result={ssoResult} back={computerInvite ? `/#computer=${computerInvite}` : undefined} onAuthenticated={async () => {
+  if (!auth.authenticated) return <AuthScreen locale={locale} setup={auth.setupRequired} signup={auth.signup || "blocked"} sso={auth.sso === true} result={ssoResult} back={computerInvite ? `/#computer=${computerInvite}` : undefined} onAuthenticated={async () => {
     const next = await readApiResponse<AuthStatus>(await fetch("/api/auth/status", { cache: "no-store" }));
     // What is still in memory belongs to the account whose session ended.
     if (config.account && next.user?.id !== config.account.id) { window.location.replace("/"); return; }

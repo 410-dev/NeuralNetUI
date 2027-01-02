@@ -138,6 +138,9 @@ export function Composer(props: { hideTools?: boolean; lmfCache?: { expiresAt: n
   const personalLabel = locale === "ko" ? "개인화" : "Personalization", flyoutTitle = shownFlyout === "personal" ? personalLabel : shownFlyout === "tools" ? c.tools : c.skills;
   useEffect(() => { if (!addMenuOpen) setMenuFlyout(null); }, [addMenuOpen]);
   const hoverFlyout = (event: React.PointerEvent, value: MenuFlyout | null) => { if (event.pointerType === "mouse") setMenuFlyout(value); };
+  // Hovering has opened it already, so a mouse click never closes it; a tap or a key (detail 0) opens and closes.
+  const lastPointerRef = useRef("");
+  const clickFlyout = (event: React.MouseEvent, value: MenuFlyout) => setMenuFlyout(current => current === value && !(event.detail > 0 && lastPointerRef.current === "mouse") ? null : value);
   const[toolGroups,setToolGroups]=useState<Record<string,boolean>>({internet:true,awareness:true,agent:true,interaction:true,workspace:true,mcp:true});
   const toggleToolGroup=(key:string)=>setToolGroups(current=>({...current,[key]:!current[key]}));
   useEffect(() => {
@@ -178,7 +181,7 @@ export function Composer(props: { hideTools?: boolean; lmfCache?: { expiresAt: n
       {attachments.length > 0 && <div className="draft-attachments">{attachments.map((attachment) => <div className={`draft-image ${attachment.mimeType.startsWith("image/") ? "" : "pdf"}`} key={attachment.id}>{attachment.thumbnailUrl ? <img src={attachment.thumbnailUrl} alt={attachment.name} loading="lazy" decoding="async" /> : <span><FileText size={23} /><small>{attachment.name}</small></span>}<button type="button" title={c.removeImage} onClick={event => animateOut(event.currentTarget.parentElement, () => onRemoveAttachment(attachment))}><X size={13} /></button></div>)}</div>}
       {uploadingImages && <div className="uploading-images"><LoaderCircle size={14} />{c.uploadingImages}</div>}
       <div className="composer-lead" ref={leadRef}>
-        <div className="add-menu-wrap" ref={addMenuRef}>
+        <div className="add-menu-wrap" ref={addMenuRef} onPointerDownCapture={event => { lastPointerRef.current = event.pointerType; }}>
           <button type="button" className={`icon-button ${addMenuOpen ? "active" : ""}`} title={c.addMenu} onClick={() => setAddMenuOpen((value) => !value)}><Plus size={20} /></button>
           {addMenuMounted && <div className={`popover add-menu-popover ${addMenuClosing ? "closing" : ""}`}>
             <button type="button" className="add-menu-action" onPointerEnter={event => hoverFlyout(event, null)} onClick={() => { fileRef.current?.click(); setAddMenuOpen(false); }} disabled={attachmentControlsDisabled || uploadingImages || attachments.length >= maxAttachments}><ImagePlus size={17} /><span><strong>{c.attachImages}</strong></span></button>
@@ -186,9 +189,9 @@ export function Composer(props: { hideTools?: boolean; lmfCache?: { expiresAt: n
             {/* The agent's tools are set in its own settings, not from the chat's menu. */}
             {!props.hideTools && <>
               <hr className="add-menu-divider" />
-              <button type="button" className={`add-menu-action add-menu-branch ${menuFlyout === "personal" ? "open" : ""}`} aria-expanded={menuFlyout === "personal"} onPointerEnter={event => hoverFlyout(event, "personal")} onClick={() => setMenuFlyout(current => current === "personal" ? null : "personal")}><UserRoundCog size={17} /><span><strong>{personalLabel}</strong></span><ChevronRight size={15} /></button>
-              <button type="button" className={`add-menu-action add-menu-branch ${menuFlyout === "tools" ? "open" : ""}`} aria-expanded={menuFlyout === "tools"} onPointerEnter={event => hoverFlyout(event, "tools")} onClick={() => setMenuFlyout(current => current === "tools" ? null : "tools")}><Wrench size={17} /><span><strong>{c.tools}</strong></span>{activeToolCount > 0 && <em>{activeToolCount}</em>}<ChevronRight size={15} /></button>
-              <button type="button" className={`add-menu-action add-menu-branch ${menuFlyout === "skills" ? "open" : ""}`} aria-expanded={menuFlyout === "skills"} onPointerEnter={event => hoverFlyout(event, "skills")} onClick={() => setMenuFlyout(current => current === "skills" ? null : "skills")}><Sparkles size={17} /><span><strong>{c.skills}</strong></span>{activeSkillCount > 0 && <em>{activeSkillCount}</em>}<ChevronRight size={15} /></button>
+              <button type="button" className={`add-menu-action add-menu-branch ${menuFlyout === "personal" ? "open" : ""}`} aria-expanded={menuFlyout === "personal"} onPointerEnter={event => hoverFlyout(event, "personal")} onClick={event => clickFlyout(event, "personal")}><UserRoundCog size={17} /><span><strong>{personalLabel}</strong></span><ChevronRight size={15} /></button>
+              <button type="button" className={`add-menu-action add-menu-branch ${menuFlyout === "tools" ? "open" : ""}`} aria-expanded={menuFlyout === "tools"} onPointerEnter={event => hoverFlyout(event, "tools")} onClick={event => clickFlyout(event, "tools")}><Wrench size={17} /><span><strong>{c.tools}</strong></span>{activeToolCount > 0 && <em>{activeToolCount}</em>}<ChevronRight size={15} /></button>
+              <button type="button" className={`add-menu-action add-menu-branch ${menuFlyout === "skills" ? "open" : ""}`} aria-expanded={menuFlyout === "skills"} onPointerEnter={event => hoverFlyout(event, "skills")} onClick={event => clickFlyout(event, "skills")}><Sparkles size={17} /><span><strong>{c.skills}</strong></span>{activeSkillCount > 0 && <em>{activeSkillCount}</em>}<ChevronRight size={15} /></button>
             </>}
           </div>}
           {addMenuMounted && !props.hideTools && shownFlyout && <div key={shownFlyout} className={`popover add-menu-popover add-menu-flyout ${addMenuClosing || flyout.closing ? "closing" : ""}`} role="group" aria-label={flyoutTitle}>
@@ -258,13 +261,17 @@ function ToolProviderEntry({ manifest, c, locale }: { manifest: ToolProviderMani
   const { state, setEnabled, setOption, setFunctions, pickFolder, setFolder } = useContext(ToolMenuContext);
   const { enabled, options, functions: selectedNames, folder } = resolveProviderState(state, manifest);
   const connectionId = manifest.origin === "user" && manifest.id.startsWith("mcp:") ? manifest.id.slice(4) : undefined;
-  const [open, setOpen] = useState(false), [remote, setRemote] = useState<McpToolInfo[]>(), [loading, setLoading] = useState(false), [error, setError] = useState("");
+  const [open, setOpen] = useState(false), [remote, setRemote] = useState<McpToolInfo[]>(), [loading, setLoading] = useState(false), [error, setError] = useState(""), [attempt, setAttempt] = useState(0);
   useEffect(() => {
-    if (!open || !connectionId || remote || loading) return;
-    setLoading(true);
-    void fetch(`/api/mcp-connections/${connectionId}/tools`, { cache: "no-store" }).then(async response => { const body = await readApiResponse<{ tools: McpToolInfo[] }>(response, locale); setRemote(body.tools); })
-      .catch(caught => setError(caught instanceof Error ? caught.message : String(caught))).finally(() => setLoading(false));
-  }, [open, connectionId, remote, loading]);
+    // Asked once per unfolding: a server that does not answer is asked again by the button or the next unfolding.
+    if (!open || !connectionId || remote) return;
+    const controller = new AbortController();
+    setLoading(true); setError("");
+    void fetch(`/api/mcp-connections/${connectionId}/tools`, { cache: "no-store", signal: controller.signal }).then(response => readApiResponse<{ tools: McpToolInfo[] }>(response, locale))
+      .then(body => { if (!controller.signal.aborted) { setRemote(body.tools); setLoading(false); } })
+      .catch(caught => { if (!controller.signal.aborted) { setError(caught instanceof Error ? caught.message : String(caught)); setLoading(false); } });
+    return () => { controller.abort(); setLoading(false); };
+  }, [open, connectionId, remote, attempt, locale]);
   const listed = connectionId
     ? (remote || []).map(tool => ({ name: tool.name, title: tool.name, description: tool.policy === "blocked" ? (locale === "ko" ? "설정에서 차단됨" : "Blocked in settings") : tool.description || "MCP", blocked: tool.policy === "blocked" }))
     : manifest.functions.map(fn => ({ name: fn.name, title: fn.label[locale], description: fn.description[locale], blocked: false }));
@@ -290,7 +297,7 @@ function ToolProviderEntry({ manifest, c, locale }: { manifest: ToolProviderMani
       {(manifest.options || []).flatMap(field => field.kind === "integer" && (!field.pairedWith || folder?.access === "write") ? [field] : []).map(field =>
         <div className="tool-option-row" key={field.key}><span><strong>{field.pairedWith ? (locale === "ko" ? "새 파일 한도" : "New file limit") : field.label[locale]}</strong><small>{field.min}–{field.max}</small></span><OptionNumber field={field} value={Number(options[field.key])} locale={locale} onChange={value => setOption(manifest, field.key, value)} /><span /></div>)}
       {loading && <p><LoaderCircle className="spin" size={14} />{locale === "ko" ? "도구를 불러오는 중" : "Loading tools"}</p>}
-      {error && <p className="error">{error}</p>}
+      {error && <p className="error">{error} <button type="button" className="subtle-action" onClick={() => setAttempt(value => value + 1)}><RefreshCw size={13} />{locale === "ko" ? "다시 시도" : "Retry"}</button></p>}
       {listed.map(item => {
         const active = enabled && !item.blocked && selected.includes(item.name);
         return <div className="mcp-session-tool" key={item.name}><span><strong>{functionSwitches ? item.title : item.name}</strong><small>{item.description}</small></span>

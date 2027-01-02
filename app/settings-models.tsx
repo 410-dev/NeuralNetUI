@@ -26,7 +26,8 @@ import { aliasBaseModel } from "@/lib/alias-base-model";
 import { InferenceParamsDialog, type InferenceParamsResult } from "@/app/inference-params-dialog";
 import { systemPromptEditable } from "@/lib/system-prompt";
 import { moveItemById, moveItemsById } from "@/lib/ordered-list";
-import type { CopySet } from "./chat-copy";
+import { readApiResponse } from "@/lib/client-response";
+import { localeOf, type CopySet } from "./chat-copy";
 import { formatTokens, EmptyState } from "./chat-parts";
 
 /** On a phone a settings list and its editor take turns on screen; choosing an item opens its editor. */
@@ -41,9 +42,9 @@ const HIDE_HIDDEN_MODELS_KEY = "neural:settings:hide-hidden-models";
  * The model list of the model and reasoning settings: grouped by connection, models switched off for the main
  * interface struck through, and a switch that leaves them out of the list.
  */
-export function ModelColumn({ c, models, connections, items, label, active, onChange, showIdentifiers = false, onMove, action, dimmedIds }: { dimmedIds?: Set<string>; c: CopySet; models?: ModelConfig[]; connections?: PublicConfig["connections"]; items?: ColumnItem[]; label?: string; active: string; onChange: (id: string) => void; showIdentifiers?: boolean; onMove?: (sourceIds: string[], targetId: string) => void; action?: React.ReactNode }) {
+export function ModelColumn({ c, models, connections, items, label, active, onChange, showIdentifiers = false, onMove, canMove = () => true, action, dimmedIds }: { dimmedIds?: Set<string>; /** Rows that can be dragged and dropped on; all of them by default. */ canMove?: (id: string) => boolean; c: CopySet; models?: ModelConfig[]; connections?: PublicConfig["connections"]; items?: ColumnItem[]; label?: string; active: string; onChange: (id: string) => void; showIdentifiers?: boolean; onMove?: (sourceIds: string[], targetId: string) => void; action?: React.ReactNode }) {
   const openDetail = useContext(SettingsDetailContext);
-  const ko = c.customAlias === "커스텀 별칭";
+  const ko = localeOf(c) === "ko";
   const [hideHidden, setHideHidden] = useState(() => typeof window !== "undefined" && window.localStorage.getItem(HIDE_HIDDEN_MODELS_KEY) === "1");
   const rows: ColumnItem[] = items || (models || []).map((model) => ({ id: model.id, name: model.name, detail: showIdentifiers ? model.sourceModel : undefined, icon: model.isAlias ? <Pencil size={14} /> : <NeuralMark size={17} />, hidden: model.visible === false, dimmed: dimmedIds?.has(model.id),
     // Aliases stand apart from connections: their recommended base may sit on any server, or on none at all.
@@ -79,7 +80,7 @@ export function ModelColumn({ c, models, connections, items, label, active, onCh
     onChange(id);
   }
   const toggle = () => setHideHidden(value => { const next = !value; try { window.localStorage.setItem(HIDE_HIDDEN_MODELS_KEY, next ? "1" : "0"); } catch { /* private mode */ } return next; });
-  const row = (item: ColumnItem) => <button key={item.id} draggable={Boolean(onMove)} className={`${item.id === active ? "active" : ""} ${selected.has(item.id) ? "selected" : ""} ${item.hidden ? "struck" : item.dimmed ? "dimmed" : ""}`} aria-pressed={onMove && selected.size ? selected.has(item.id) : undefined} title={item.hidden ? (ko ? "메인 인터페이스에 표시하지 않는 모델" : "Not shown in the main interface") : undefined} onClick={(event) => clickRow(event, item.id)} onDragStart={(event) => { const ids = selected.has(item.id) ? shown.map(row => row.id).filter(id => selected.has(id)) : [item.id]; if (!selected.has(item.id)) setSelection([]); event.dataTransfer.effectAllowed = "move"; event.dataTransfer.setData("text/plain", JSON.stringify(ids)); }} onDragOver={(event) => { if (onMove) { event.preventDefault(); event.dataTransfer.dropEffect = "move"; } }} onDrop={(event) => { if (!onMove) return; event.preventDefault(); let ids: unknown; try { ids = JSON.parse(event.dataTransfer.getData("text/plain")); } catch { return; } if (Array.isArray(ids) && ids.every(id => typeof id === "string")) onMove(ids, item.id); }}><span className="model-type-icon">{item.icon}{item.status && <i className={`server-status-dot ${item.status}`} role="img" aria-label={item.statusLabel} title={item.statusLabel} />}</span><span><strong>{item.name}</strong>{item.detail && <small>{item.detail}</small>}</span></button>;
+  const row = (item: ColumnItem) => <button key={item.id} draggable={Boolean(onMove) && canMove(item.id)} className={`${item.id === active ? "active" : ""} ${selected.has(item.id) ? "selected" : ""} ${item.hidden ? "struck" : item.dimmed ? "dimmed" : ""}`} aria-pressed={onMove && selected.size ? selected.has(item.id) : undefined} title={item.hidden ? (ko ? "메인 인터페이스에 표시하지 않는 모델" : "Not shown in the main interface") : undefined} onClick={(event) => clickRow(event, item.id)} onDragStart={(event) => { const ids = selected.has(item.id) ? shown.map(row => row.id).filter(id => selected.has(id) && canMove(id)) : [item.id]; if (!selected.has(item.id)) setSelection([]); event.dataTransfer.effectAllowed = "move"; event.dataTransfer.setData("text/plain", JSON.stringify(ids)); }} onDragOver={(event) => { if (onMove && canMove(item.id)) { event.preventDefault(); event.dataTransfer.dropEffect = "move"; } }} onDrop={(event) => { if (!onMove || !canMove(item.id)) return; event.preventDefault(); let ids: unknown; try { ids = JSON.parse(event.dataTransfer.getData("text/plain")); } catch { return; } if (Array.isArray(ids) && ids.every(id => typeof id === "string")) onMove(ids, item.id); }}><span className="model-type-icon">{item.icon}{item.status && <i className={`server-status-dot ${item.status}`} role="img" aria-label={item.statusLabel} title={item.statusLabel} />}</span><span><strong>{item.name}</strong>{item.detail && <small>{item.detail}</small>}</span></button>;
   // Phones only: the pencil at the end of each row opens that item's editor on its own screen.
   // The row and its pencil share one grid row (the pencil sits over the row's right end), so the row's highlight
   // runs under the pencil. `line` is the row's grid line inside its list or group (a group's heading takes line 1).
@@ -88,6 +89,13 @@ export function ModelColumn({ c, models, connections, items, label, active, onCh
   return <aside className="model-column"><div className="model-column-head"><span>{label || c.models}</span>{action}</div>
     {hiddenCount > 0 && <div className="model-column-filter"><span>{ko ? `가린 모델 안보이기 (${hiddenCount})` : `Hide hidden models (${hiddenCount})`}</span><button type="button" role="switch" aria-checked={hideHidden} aria-label={ko ? "가린 모델 안보이기" : "Hide hidden models"} className={`toggle small ${hideHidden ? "on" : ""}`} onClick={toggle}><i /></button></div>}
     <div className="model-column-list">{groups.map((group, index) => group.name ? <section key={`${group.name}-${index}`} className="model-column-group"><h5>{group.name}<small>{group.rows.length}</small></h5>{group.rows.map((item, index) => rowWithEdit(item, index + 2))}</section> : group.rows.map((item, index) => rowWithEdit(item, index + 1)))}</div></aside>;
+}
+
+/** Moves models within the draft; a single one stays selected. */
+function moveModels(sourceIds: string[], targetId: string, setDraft: React.Dispatch<React.SetStateAction<PublicConfig>>, select: (id: string) => void) {
+  if (!sourceIds.length) return;
+  setDraft(current => ({ ...current, models: moveItemsById(current.models, sourceIds, targetId) }));
+  if (sourceIds.length === 1) select(sourceIds[0]);
 }
 
 export function ModelSettings({ c, draft, availableModels, setDraft, activeModelId, setActiveModelId, activeModel, updateModel, addAlias, account, workspace }: ModelEditorProps & { workspace: boolean; c: CopySet; availableModels: ModelConfig[]; setDraft: React.Dispatch<React.SetStateAction<PublicConfig>>; updateModel: (patch: Partial<ModelConfig>) => void; addAlias: () => void; account?: AccountInfo }) {
@@ -144,8 +152,11 @@ export function ModelSettings({ c, draft, availableModels, setDraft, activeModel
   const advertisedContext = advertisedContextWindowTokens(activeModel, draft.models);
   const inheritedContext = activeModel?.isAlias && activeModel.contextWindowTokens === undefined ? effectiveContext : undefined;
   const activeShownIndex = shownModels.findIndex((model) => model.id === activeModelId);
-  function moveModel(sourceIds: string[], targetId: string) { setDraft((current) => ({ ...current, models: moveItemsById(current.models, sourceIds, targetId) })); if (sourceIds.length === 1) setActiveModelId(sourceIds[0]); }
-  function nudgeModel(offset: -1 | 1) { const target = shownModels[activeShownIndex + offset]; if (activeModel && target) moveModel([activeModel.id], target.id); }
+  // Served models are in the order the administrators gave them; anyone else orders only their own custom models.
+  const movable = (id: string) => privileged || editableModels.some(model => model.id === id);
+  const neighbour = (offset: -1 | 1) => activeModel && movable(activeModel.id) ? (offset < 0 ? shownModels.slice(0, Math.max(0, activeShownIndex)).reverse() : shownModels.slice(activeShownIndex + 1)).find(model => movable(model.id)) : undefined;
+  const moveModel = (sourceIds: string[], targetId: string) => moveModels(sourceIds.filter(movable), targetId, setDraft, setActiveModelId);
+  const nudgeModel = (offset: -1 | 1) => { const target = neighbour(offset); if (activeModel && target) moveModel([activeModel.id], target.id); };
   function setContextWindow(value: string) {
     const parsed = value.trim() ? Number(value) : undefined;
     updateModel({ contextWindowTokens: parsed && Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : undefined });
@@ -157,7 +168,7 @@ export function ModelSettings({ c, draft, availableModels, setDraft, activeModel
   return <div className="settings-section wide">
     <SectionTitle icon={<NeuralMark size={21} />} title={c.modelsTitle} description={c.modelsDesc} />
     <div className="split-model-editor">
-      <ModelColumn c={c} models={shownModels} dimmedIds={hiddenForMe} connections={draft.connections} active={activeModelId} onChange={setActiveModelId} showIdentifiers={draft.preferences.showModelIdentifiers !== false} onMove={moveModel} action={<OrderActions c={c} onAdd={addAlias} addLabel={c.newAlias} onUp={() => nudgeModel(-1)} onDown={() => nudgeModel(1)} disableUp={activeShownIndex <= 0} disableDown={activeShownIndex < 0 || activeShownIndex === shownModels.length - 1} />} />
+      <ModelColumn c={c} models={shownModels} dimmedIds={hiddenForMe} connections={draft.connections} active={activeModelId} onChange={setActiveModelId} showIdentifiers={draft.preferences.showModelIdentifiers !== false} onMove={moveModel} canMove={movable} action={<OrderActions c={c} onAdd={addAlias} addLabel={c.newAlias} onUp={() => nudgeModel(-1)} onDown={() => nudgeModel(1)} disableUp={!neighbour(-1)} disableDown={!neighbour(1)} />} />
       <div className="model-editor-pane">{activeModel && shownModels.some((model) => model.id === activeModel.id) && !canEditModel ? <div className="editor-card">
         {hideRow}
         <div className="type-badge">{activeModel.isAlias ? c.customAlias : c.servedModel}</div>
@@ -198,7 +209,7 @@ function LmfRouteNames({ ko, connectionId, names, onChange }: { ko: boolean; con
   useEffect(() => {
     const controller = new AbortController(); setError("");
     fetch(`/api/lmf/route-entries?connectionId=${encodeURIComponent(connectionId)}`, { signal: controller.signal, cache: "no-store" })
-      .then(async (response) => { const body = await response.json().catch(() => ({})); if (!response.ok) throw new Error(body.error || "Unable to read the routing order."); setEntries(body.entries || []); })
+      .then(async (response) => { setEntries((await readApiResponse<{ entries?: NonNullable<typeof entries> }>(response, ko ? "ko" : "en")).entries || []); })
       .catch((caught) => { if (!controller.signal.aborted) { setEntries([]); setError(caught instanceof Error ? caught.message : String(caught)); } });
     return () => controller.abort();
   }, [connectionId, revision]);
@@ -251,7 +262,7 @@ export function ReasoningSettings({ c, draft, availableModels, setDraft, activeM
     }) }));
     if (activeModel && ids.has(activeModel.id)) setActivePresetId("");
   }
-  function moveModel(sourceIds: string[], targetId: string) { setDraft((current) => ({ ...current, models: moveItemsById(current.models, sourceIds, targetId) })); if (sourceIds.length === 1) setActiveModelId(sourceIds[0]); }
+  const moveModel = (sourceIds: string[], targetId: string) => moveModels(sourceIds, targetId, setDraft, setActiveModelId);
   function nudgeModel(offset: -1 | 1) { const target = visibleModels[activeModelIndex + offset]; if (activeModel && target) moveModel([activeModel.id], target.id); }
   function movePreset(sourceId: string, targetId: string) { if (!activeModel) return; updateModel({ reasoningPresets: moveItemById(activeModel.reasoningPresets, sourceId, targetId) }); setActivePresetId(sourceId); }
   function nudgePreset(offset: -1 | 1) {

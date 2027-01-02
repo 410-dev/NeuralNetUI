@@ -89,8 +89,10 @@ export function AppearanceSettings({ c, draft, setDraft, admin }: { c: CopySet; 
     </div>
     </div><div className="subpage-group" data-subpage={locale === "ko" ? "사이드바" : "Sidebar"} data-subpage-desc={locale === "ko" ? "사이드바에 고정할 항목과 순서" : "Pinned items and their order"}>
     <SidebarPinnedCard ko={locale === "ko"} value={appearance.sidebarPinned} onChange={sidebarPinned => patch({ sidebarPinned })} />
-    </div><div className="subpage-group" data-subpage={locale === "ko" ? "응답 표시" : "Responses"} data-subpage-desc={locale === "ko" ? "도구 기록 줄 바꿈, 추론 설명, 생각 시간, 진행률, 스트리밍 표시" : "Tool record wrapping, reasoning notes, thinking time, progress, streaming"}>
+    </div><div className="subpage-group" data-subpage={locale === "ko" ? "응답 표시" : "Responses"} data-subpage-desc={locale === "ko" ? "도구 기록 줄 바꿈, 외부 이미지, 추론 설명, 생각 시간, 진행률, 스트리밍 표시" : "Tool record wrapping, external images, reasoning notes, thinking time, progress, streaming"}>
     <div className="general-setting-card general-toggle-card"><div><strong>{c.wrapToolLines}</strong><small>{c.wrapToolLinesHelp}</small></div><button type="button" role="switch" aria-checked={appearance.wrapToolLines === true} aria-label={c.wrapToolLines} className={`toggle ${appearance.wrapToolLines === true ? "on" : ""}`} onClick={() => patch({ wrapToolLines: appearance.wrapToolLines !== true })}><i /></button></div>
+    <div className="general-setting-card general-toggle-card"><div><strong>{c.autoLoadMedia}</strong><small>{c.autoLoadMediaDesc}</small></div>
+      <button type="button" role="switch" aria-checked={appearance.autoLoadMedia === true} aria-label={c.autoLoadMedia} className={`toggle ${appearance.autoLoadMedia === true ? "on" : ""}`} onClick={() => patch({ autoLoadMedia: appearance.autoLoadMedia !== true })}><i /></button></div>
     <div className="general-setting-card">
       <div><strong>{c.reasoningNotesTitle}</strong><small>{c.reasoningNotesHelp}</small></div>
       <div className="reasoning-notes-head">

@@ -5,7 +5,9 @@ import { Download, FileJson, FileText, LoaderCircle, X } from "lucide-react";
 import { useState } from "react";
 import { createPortal } from "react-dom";
 import { useModalTransition } from "@/lib/use-modal-focus";
-import type { CopySet } from "./chat-copy";
+import { readApiResponse } from "@/lib/client-response";
+import { withoutReasoning } from "@/lib/transcript";
+import { localeOf, type CopySet } from "./chat-copy";
 
 export function ExportDialog({ c, conversation, initialIncludeReasoning, onClose, onPreference }: { c: CopySet; conversation?: Conversation; initialIncludeReasoning: boolean; onClose: () => void; onPreference: (value: boolean) => void }) {
   const { ref, close, closing } = useModalTransition(onClose);
@@ -22,7 +24,7 @@ export function ExportDialog({ c, conversation, initialIncludeReasoning, onClose
     setBusy(true); setNotice("");
     try {
       const response = await fetch(`/api/conversations?download=archive&reasoning=${includeReasoning ? "1" : "0"}`, { cache: "no-store" });
-      if (!response.ok) { const body = await response.json().catch(() => ({})); throw new Error(body.error || c.exportAllFailed); }
+      if (!response.ok) await readApiResponse(response, localeOf(c));
       save(await response.blob(), "application/zip", `neuralnetui-chats-${new Date().toISOString().slice(0, 10)}.zip`);
       onPreference(includeReasoning); close();
     } catch (error) { setNotice(error instanceof Error ? error.message : c.exportAllFailed); }
@@ -33,7 +35,8 @@ export function ExportDialog({ c, conversation, initialIncludeReasoning, onClose
     const active = conversation.branches.find((branch) => branch.id === conversation.activeBranchId) || conversation.branches[0];
     let content: string; let type: string; let extension: string;
     if (format === "json") {
-      const exported = { ...conversation, branches: conversation.branches.map((branch) => ({ ...branch, messages: branch.messages.map((message) => includeReasoning ? message : (({ reasoning: _, ...rest }) => rest)(message)) })) };
+      const { scheduledSeq: _seq, revision: _revision, ...saved } = conversation;
+      const exported = { ...saved, branches: conversation.branches.map((branch) => ({ ...branch, messages: branch.messages.map((message) => includeReasoning ? message : withoutReasoning(message)) })) };
       content = JSON.stringify(exported, null, 2); type = "application/json"; extension = "json";
     } else {
       content = `# ${conversation.title}\n\nBranch: ${active.name}\n\n` + active.messages.map((message) => `${message.role === "user" ? "## User" : "## Assistant"}\n\n${includeReasoning && message.reasoning ? `> Reasoning\n> ${message.reasoning.replaceAll("\n", "\n> ")}\n\n` : ""}${message.content}`).join("\n\n---\n\n");

@@ -29,7 +29,8 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { createPortal } from "react-dom";
 import { APP_RELEASE_NAME } from "@/lib/version";
 import { parseModelSettings, serializeModelSettings } from "@/lib/model-settings";
-import { useModalTransition } from "@/lib/use-modal-focus";
+import { ClientResponseError, readApiResponse } from "@/lib/client-response";
+import { MODAL_TRANSITION_MS, useModalFocus } from "@/lib/use-modal-focus";
 import { resolveConnectionModels, reconcileConnectionEdits } from "@/lib/connection-drivers";
 import { connectedModels, type ServerState } from "@/lib/model-availability";
 import { refreshSamplingDefaults } from "@/lib/sampling-params";
@@ -49,7 +50,6 @@ export function ChatDataSettings({ c, ko, count, onDownload, onDelete }: { c: Co
 }
 
 export function SettingsPanel({ chatData, initialTab, computerInvite: initialInvite, ssoResult, initial, serverStates, onClose, onSaved, onLogout, onAccentPreview }: { chatData?: React.ReactNode; initialTab?: SettingsTab; computerInvite: string; ssoResult: string; initial: PublicConfig; serverStates: Record<string, ServerState>; onClose: () => void; onSaved: (config: PublicConfig) => void; onLogout: () => Promise<void>; onAccentPreview: (hex: string) => void }) {
-  const { ref: modalRef, close: closeSettings, closing } = useModalTransition(onClose);
   const administrator = initial.account?.role === "admin" || initial.account?.role === "superadmin";
   // Off: an administrator sees and changes their own settings, as anyone else does. On: the workspace's defaults and
   // enforced values, and the pages that manage it.
@@ -58,7 +58,7 @@ export function SettingsPanel({ chatData, initialTab, computerInvite: initialInv
   const account = initial.account && administrator && !globalMode ? { ...initial.account, role: "user" as const } : initial.account;
   const initialConnectedModels = ((connected) => initial.models.filter(model => model.isAlias || connected.has(model)))(new Set(connectedModels(initial.models, initial.connections, serverStates)));
   const firstEditableModel = initialConnectedModels.find((model) => !model.isAlias || model.ownerId === initial.account?.id) || initialConnectedModels[0];
-  const [draft, setDraft] = useState<PublicConfig>(structuredClone(initial)); const [tab, setTab] = useState<SettingsTab>(initialInvite ? "computer" : ssoResult ? "account" : initialTab || "general"); const [activeModelId, setActiveModelId] = useState(firstEditableModel?.id || ""); const [saving, setSaving] = useState(false); const [detectingConnectionId, setDetectingConnectionId] = useState(""); const [notice, setNotice] = useState(""); const [statusNonce, setStatusNonce] = useState(0);
+  const [draft, setDraft] = useState<PublicConfig>(() => structuredClone(initial)); const [tab, setTab] = useState<SettingsTab>(initialInvite ? "computer" : ssoResult ? "account" : initialTab || "general"); const [activeModelId, setActiveModelId] = useState(firstEditableModel?.id || ""); const [saving, setSaving] = useState(false); const [detectingConnectionId, setDetectingConnectionId] = useState(""); const [notice, setNotice] = useState(""); const [statusNonce, setStatusNonce] = useState(0);
   const [draftServerStates, setDraftServerStates] = useState(serverStates);
   useEffect(() => setDraftServerStates(serverStates), [serverStates]);
   // Phones show the section list first, then one section, then (in list-and-editor sections) one item's editor.
@@ -78,8 +78,21 @@ export function SettingsPanel({ chatData, initialTab, computerInvite: initialInv
   const c = copyFor(draft.preferences.language || "en");
   const { dialog: detectDialog, notify: notifyDetect, confirm: confirmSwitch } = useMessageDialog(draft.preferences.language === "ko");
   // The footer only offers a save while something actually differs from the saved configuration.
-  const [saved, setSaved] = useState(() => JSON.stringify(initial));
-  const dirty = JSON.stringify(draft) !== saved;
+  const [saved, setSaved] = useState(initial);
+  const dirty = useMemo(() => draft !== saved && JSON.stringify(draft) !== JSON.stringify(saved), [draft, saved]);
+  const start = (body: PublicConfig) => { setSaved(body); setDraft(structuredClone(body)); };
+  /** What a tab has stored by itself: the same in the draft and in what it is compared with. */
+  const storedElsewhere = (change: Partial<PublicConfig>) => { setDraft(current => ({ ...current, ...change })); setSaved(current => ({ ...current, ...change })); };
+  const askToDiscard = (question: string, confirmLabel: string) => confirmSwitch({ title: ko ? "저장하지 않은 변경" : "Unsaved changes", message: question, confirmLabel });
+  const [closing, setClosing] = useState(false);
+  function close() {
+    if (closing) return;
+    setClosing(true); window.setTimeout(onClose, window.matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : MODAL_TRANSITION_MS);
+  }
+  async function closeSettings() {
+    if (!dirty || await askToDiscard(ko ? "저장하지 않은 변경 사항을 버리고 설정을 닫을까요?" : "Close the settings and discard the changes you have not saved?", ko ? "버리고 닫기" : "Discard and close")) close();
+  }
+  const modalRef = useModalFocus(() => void closeSettings());
   const draftAppearance = draft.preferences.appearance || DEFAULT_APPEARANCE;
   useEffect(() => { onAccentPreview(accentColorOf(draftAppearance)); }, [draftAppearance.accentPalette, draftAppearance.accentColor]);
   useEffect(() => {
@@ -100,27 +113,43 @@ export function SettingsPanel({ chatData, initialTab, computerInvite: initialInv
   useEffect(() => { if (ssoResult && administrator && ssoResultPlace(ssoResult) === "policies") void switchMode("policies"); }, []);
   async function switchMode(open?: SettingsTab) {
     const next = !globalMode;
-    if (dirty && !await confirmSwitch({ title: ko ? "저장하지 않은 변경" : "Unsaved changes", message: ko ? "저장하지 않은 변경 사항을 버리고 전환할까요?" : "Switch and discard the changes you have not saved?", confirmLabel: ko ? "버리고 전환" : "Discard and switch" })) return;
+    if (dirty && !await askToDiscard(ko ? "저장하지 않은 변경 사항을 버리고 전환할까요?" : "Switch and discard the changes you have not saved?", ko ? "버리고 전환" : "Discard and switch")) return;
     setSwitching(true); setNotice("");
     try {
-      const response = await fetch(`/api/config?scope=${next ? "global" : "personal"}`, { cache: "no-store" }), body = await response.json();
-      if (!response.ok) throw new Error(body.error);
-      setDraft(body); setSaved(JSON.stringify(body)); setGlobalMode(next);
+      start(await readConfig(next)); setGlobalMode(next);
       const shared: SettingsTab[] = ["general", "appearance", "models", "reasoning"];
       if (open) { setTab(open); setMobileSection(true); } else if (!shared.includes(tab)) { setTab("general"); setMobileSection(false); }
       setMobileDetail(false); setMobileSub(null); contentRef.current?.scrollTo({ top: 0 });
     } catch (error) { setNotice(error instanceof Error ? error.message : String(error)); } finally { setSwitching(false); }
   }
-  const scopeQuery = `?scope=${admin ? "global" : "personal"}`;
+  const readConfig = async (global: boolean) => readApiResponse<PublicConfig>(await fetch(`/api/config?scope=${global ? "global" : "personal"}`, { cache: "no-store" }), ko ? "ko" : "en");
+  /** Other pages here change the workspace too (a deleted account, a restored backup): an untouched copy follows them. */
+  async function refreshGlobal() {
+    const body = await readConfig(true).catch(() => undefined);
+    if (body && untouched.current) start(body);
+  }
+  const untouched = useRef(true); untouched.current = admin && !dirty && !saving;
+  /** Sends a configuration for the mode the panel is in. Custom models are deleted only when they are named. */
+  async function put(next: PublicConfig, removedModelIds: string[]) {
+    const body = admin ? { ...next, removedModelIds } : { profile: next.profile, preferences: next.preferences, models: next.models, removedModelIds };
+    return readApiResponse<PublicConfig>(await fetch(`/api/config?scope=${admin ? "global" : "personal"}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }), ko ? "ko" : "en");
+  }
+  async function saveFailed(error: unknown, fallback: string) {
+    setNotice(error instanceof Error ? error.message : fallback);
+    if (!(error instanceof ClientResponseError) || error.code !== "stale") return;
+    if (!await confirmSwitch({ tone: "warning", title: ko ? "그 사이에 설정이 바뀌었습니다" : "The settings have changed meanwhile", message: ko ? "다른 관리자나 다른 화면에서 전역 설정을 바꿨습니다. 최신 설정을 불러오면 저장하지 않은 변경 사항은 사라집니다." : "Another administrator or another page changed the global settings. Loading the latest ones discards the changes you have not saved.", confirmLabel: ko ? "최신 설정 불러오기" : "Load the latest settings" })) return;
+    try { start(await readConfig(true)); setNotice(""); } catch (reason) { setNotice(reason instanceof Error ? reason.message : fallback); }
+  }
   /** After a global save the app itself goes on with this account's own view of the new workspace values. */
   async function applied(body: PublicConfig) {
-    setDraft(body); setSaved(JSON.stringify(body));
+    start(body);
     if (!admin) { onSaved(body); return; }
     const own = await fetch("/api/config", { cache: "no-store" }).then(response => response.ok ? response.json() : undefined).catch(() => undefined);
     if (own) onSaved(own);
   }
   const currentSection = sections.find(section => section.id === tab);
   function openSection(id: SettingsTab) {
+    if (admin && !dirty && id !== tab) void refreshGlobal();
     if (id === "reasoning") openReasoning(); else setTab(id);
     setMobileSection(true); setMobileDetail(false); setMobileSub(null);
     contentRef.current?.scrollTo({ top: 0 });
@@ -150,15 +179,23 @@ export function SettingsPanel({ chatData, initialTab, computerInvite: initialInv
     const connections = reconcileConnectionEdits(current.connections, models);
     return { ...current, connections, models: resolveConnectionModels(connections as ConnectionConfig[], models.filter(model => model.isAlias), models.map(model => model.id)) };
   }); }
-  async function save() { setSaving(true); setNotice(""); try { const response = await fetch(`/api/config${scopeQuery}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(draft) }); const body = await response.json(); if (!response.ok) throw new Error(body.error); await applied(body); setNotice(c.saved); } catch (error) { setNotice(error instanceof Error ? error.message : "Save failed."); } finally { setSaving(false); } }
+  async function save() {
+    setSaving(true); setNotice("");
+    try {
+      const kept = new Set(draft.models.map(model => model.id));
+      await applied(await put(draft, saved.models.filter(model => model.isAlias && !kept.has(model.id)).map(model => model.id)));
+      setNotice(c.saved);
+    } catch (error) { await saveFailed(error, c.saveFailed); }
+    finally { setSaving(false); }
+  }
   async function detect(connectionId: string) {
     const target = draft.connections.find((connection) => connection.id === connectionId); if (!target) return;
     setDetectingConnectionId(connectionId); setNotice("");
     try {
       const response = await fetch("/api/models/detect", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(target) });
       // A failure arrives as a classified code; an unreadable reply from this app itself is reported the same way.
-      const body = await response.json().catch(() => undefined) as { models?: ModelConfig[]; error?: string; code?: unknown; status?: number } | undefined;
-      if (!response.ok || !Array.isArray(body?.models)) throw { code: isConnectionFailureCode(body?.code) ? body.code : response.ok ? "invalid-json" : "unexpected", status: body?.status, detail: body?.error || `HTTP ${response.status}` };
+      const body = await response.json().catch(() => undefined) as { models?: ModelConfig[]; error?: string; code?: unknown; status?: number; keyWithheld?: boolean } | undefined;
+      if (!response.ok || !Array.isArray(body?.models)) throw { code: isConnectionFailureCode(body?.code) ? body.code : response.ok ? "invalid-json" : "unexpected", status: body?.status, keyWithheld: body?.keyWithheld, detail: body?.error || `HTTP ${response.status}` };
       const aliases = draft.models.filter((model) => model.isAlias);
       const detected: ModelConfig[] = body!.models!.map((model: ModelConfig) => {
         const baseIdentifier = model.sourceModel.split(":")[0];
@@ -169,9 +206,9 @@ export function SettingsPanel({ chatData, initialTab, computerInvite: initialInv
       setActiveModelId(detected[0]?.id || aliases[0]?.id || "");
       setNotice(`${detected.length}${c.detectSaved}`);
     } catch (error) {
-      const failure = error && typeof error === "object" && "code" in error ? error as { code: Parameters<typeof describeConnectionFailure>[0]; status?: number; detail?: string } : { code: "unreachable" as const, detail: error instanceof Error ? error.message : String(error) };
+      const failure = error && typeof error === "object" && "code" in error ? error as { code: Parameters<typeof describeConnectionFailure>[0]; status?: number; keyWithheld?: boolean; detail?: string } : { code: "unreachable" as const, keyWithheld: false, detail: error instanceof Error ? error.message : String(error) };
       setNotice(c.detectFailedNotice);
-      void notifyDetect({ tone: "danger", title: c.detectFailedTitle, message: describeConnectionFailure(failure.code, draft.preferences.language === "ko" ? "ko" : "en"), detail: `${target.name} · ${target.baseUrl}${failure.detail ? `
+      void notifyDetect({ tone: "danger", title: c.detectFailedTitle, message: [describeConnectionFailure(failure.code, ko ? "ko" : "en"), failure.keyWithheld ? c.keyWithheld : ""].filter(Boolean).join(" "), detail: `${target.name} · ${target.baseUrl}${failure.detail ? `
 ${c.detectFailedDetail}: ${failure.detail}` : ""}` });
     } finally { setDetectingConnectionId(""); setStatusNonce((value) => value + 1); }
   }
@@ -192,33 +229,33 @@ ${c.detectFailedDetail}: ${failure.detail}` : ""}` });
       catch { throw new Error(c.invalidModelSettings); }
       const importedModels = imported.models.map((model) => model.isAlias ? model : { ...model, connectionId: draft.models.find((current) => !current.isAlias && (current.id === model.id || current.sourceModel === model.sourceModel))?.connectionId });
       const next: PublicConfig = { ...draft, models: importedModels, preferences: { ...draft.preferences, defaultModelId: imported.defaults.modelId, defaultReasoningPresetId: imported.defaults.reasoningPresetId } };
-      const response = await fetch(`/api/config${scopeQuery}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(next) });
-      const body = await response.json(); if (!response.ok) throw new Error(body.error || c.invalidModelSettings);
+      // The file adds and replaces custom models; ones it does not have are not deleted by it.
+      const body = await put(next, []);
       await applied(body);
-      const visible = body.models.filter((model: ModelConfig) => model.visible !== false);
-      setActiveModelId(visible.find((model: ModelConfig) => model.id === body.preferences.defaultModelId)?.id || visible[0]?.id || "");
+      const visible = body.models.filter(model => model.visible !== false);
+      setActiveModelId(visible.find(model => model.id === body.preferences.defaultModelId)?.id || visible[0]?.id || "");
       setNotice(c.importedModelSettings);
-    } catch (error) { setNotice(error instanceof Error ? error.message : c.invalidModelSettings); }
+    } catch (error) { await saveFailed(error, c.invalidModelSettings); }
     finally { setSaving(false); }
   }
   return createPortal(<div ref={modalRef} tabIndex={-1} className={`settings-layer ${closing ? "modal-closing" : ""}`} role="dialog" aria-modal="true" aria-label={c.settings}>
-    <button tabIndex={-1} className="settings-backdrop" onClick={() => closeSettings()} aria-label={c.cancel}/>
+    <button tabIndex={-1} className="settings-backdrop" onClick={() => void closeSettings()} aria-label={c.cancel}/>
     <section style={admin ? { "--scope-default": `"${ko ? "기본값" : "Default"}"`, "--scope-forced": `"${ko ? "모두에게 강제" : "For everyone"}"` } as React.CSSProperties : undefined} className={`settings-panel ${admin ? "global-mode" : ""} ${mobileSection ? "mobile-section" : "mobile-root"} ${mobileDetail ? "mobile-detail" : ""} ${dirty ? "dirty" : ""}`}>
-      <header><button className="settings-back" onClick={mobileBack} aria-label={mobileDetail || mobileSub !== null ? currentSection?.label : ko ? "설정 목록" : "All settings"}><ChevronLeft size={22}/></button><div><span>{admin ? (ko ? "전역 설정 · 모든 사용자" : "Global · every account") : c.workspace}</span><h2><b className="settings-title-root">{admin ? (ko ? "전역 설정" : "Global settings") : c.settings}</b><b key={mobileTitle} className="settings-title-section">{mobileTitle}</b></h2></div><button aria-label={c.cancel} onClick={() => closeSettings()}><X size={20}/></button></header>
+      <header><button className="settings-back" onClick={mobileBack} aria-label={mobileDetail || mobileSub !== null ? currentSection?.label : ko ? "설정 목록" : "All settings"}><ChevronLeft size={22}/></button><div><span>{admin ? (ko ? "전역 설정 · 모든 사용자" : "Global · every account") : c.workspace}</span><h2><b className="settings-title-root">{admin ? (ko ? "전역 설정" : "Global settings") : c.settings}</b><b key={mobileTitle} className="settings-title-section">{mobileTitle}</b></h2></div><button aria-label={c.cancel} onClick={() => void closeSettings()}><X size={20}/></button></header>
       <SettingsDetailContext.Provider value={openDetail}>
       <div className="settings-body">
         <nav aria-label={c.settings} ref={navRef}>
           {sections.map(section => <button key={section.id} className={tab===section.id?"active":""} onClick={()=>openSection(section.id)}><span className="settings-nav-icon">{section.icon}</span><span className="settings-nav-label">{section.label}</span><ChevronRight size={17} className="settings-nav-chevron" aria-hidden="true"/></button>)}
         </nav>
-        <div className={`settings-content ${subpages.length ? mobileSub === null ? "subpage-menu-open" : "subpage-open" : ""}`} ref={contentRef}>
+        <div className={`settings-content ${subpages.length ? mobileSub === null ? "subpage-menu-open" : "subpage-open" : ""}`} ref={contentRef} inert={saving}>
           {admin && ["general","appearance","policies","connection","tools","models","reasoning"].includes(tab) && <p className="scope-banner" data-subpage-keep><Globe size={15}/>{["general","appearance"].includes(tab) ? (ko ? "‘기본값’은 사용자가 그 설정을 직접 바꾸기 전까지 적용되고, ‘모두에게 강제’는 사용자가 바꿀 수 없습니다. 내 계정의 설정은 바뀌지 않습니다." : "A default applies until someone changes that setting themselves; a value for everyone cannot be changed by them. Your own account's settings stay as they are.") : (ko ? "이 화면의 설정은 모든 사용자에게 적용됩니다." : "What you set here applies to every account.")}</p>}
           {tab==="general"&&<GeneralSettings c={c} draft={draft} setDraft={setDraft} admin={admin} onExport={exportSettings} onImport={importSettings} importing={saving}/>}
           {tab==="appearance"&&<AppearanceSettings c={c} draft={draft} setDraft={setDraft} admin={admin}/>}
           {tab==="policies"&&admin&&<PolicySettings ko={ko} draft={draft} setDraft={setDraft} ssoResult={ssoResult}/>}
           {tab==="connection"&&admin&&<ConnectionSettings c={c} draft={draft} setDraft={setDraft} onDetect={detect} detectingConnectionId={detectingConnectionId} statusNonce={statusNonce} initialServerStates={serverStates} onServerStates={setDraftServerStates}/>}
-          {tab==="computer"&&<ComputerSettings ko={ko} connections={draft.mcpConnections} invite={computerInvite} onInviteDone={()=>setComputerInvite("")} onChanged={(connections,entitlement)=>{setDraft(current=>({...current,mcpConnections:connections,mcpEntitlement:entitlement}));onSaved({...initial,mcpConnections:connections,mcpEntitlement:entitlement});}}/>}
-          {tab==="mcp"&&<McpSettings ko={draft.preferences.language==="ko"} connections={draft.mcpConnections} entitlement={draft.mcpEntitlement} onChanged={(connections,entitlement)=>{setDraft(current=>({...current,mcpConnections:connections,mcpEntitlement:entitlement}));onSaved({...initial,mcpConnections:connections,mcpEntitlement:entitlement});}}/>}
-          {tab==="toolbox"&&<ToolboxSettings ko={ko} disabledToolIds={draft.planDisabledToolIds} onLevels={toolLevels=>{setDraft(current=>({...current,toolLevels}));onSaved({...initial,toolLevels});}} onReplaced={async()=>{const response=await fetch("/api/config",{cache:"no-store"});if(response.ok){const next=await response.json();setDraft(current=>({...current,mcpConnections:next.mcpConnections}));onSaved(next);}}}/>}
+          {tab==="computer"&&<ComputerSettings ko={ko} connections={draft.mcpConnections} invite={computerInvite} onInviteDone={()=>setComputerInvite("")} onChanged={(connections,entitlement)=>{storedElsewhere({mcpConnections:connections,mcpEntitlement:entitlement});onSaved({...initial,mcpConnections:connections,mcpEntitlement:entitlement});}}/>}
+          {tab==="mcp"&&<McpSettings ko={draft.preferences.language==="ko"} connections={draft.mcpConnections} entitlement={draft.mcpEntitlement} onChanged={(connections,entitlement)=>{storedElsewhere({mcpConnections:connections,mcpEntitlement:entitlement});onSaved({...initial,mcpConnections:connections,mcpEntitlement:entitlement});}}/>}
+          {tab==="toolbox"&&<ToolboxSettings ko={ko} disabledToolIds={draft.planDisabledToolIds} onLevels={toolLevels=>{storedElsewhere({toolLevels});onSaved({...initial,toolLevels});}} onReplaced={async()=>{const response=await fetch("/api/config",{cache:"no-store"});if(response.ok){const next=await response.json();storedElsewhere({mcpConnections:next.mcpConnections});onSaved(next);}}}/>}
           {tab==="tools"&&admin&&<><HarnessSettingsPanel draft={draft} setDraft={setDraft}/><div className="harness-settings"><BrowserHarnessSection draft={draft} setDraft={setDraft}/><YoutubeHarnessSection draft={draft} setDraft={setDraft}/></div><ToolsSettings c={c} draft={draft} setDraft={setDraft}/><StorageSettingsPanel draft={draft} setDraft={setDraft} superadmin={initial.account?.role==="superadmin"}/></>}
           {tab==="models"&&<ModelSettings c={c} draft={draft} availableModels={availableDraftModels} setDraft={setDraft} activeModelId={activeModelId} setActiveModelId={setActiveModelId} activeModel={activeModel} updateModel={updateModel} addAlias={addAlias} account={account} workspace={admin}/>}
           {tab==="reasoning"&&<ReasoningSettings c={c} draft={draft} availableModels={availableDraftModels} setDraft={setDraft} activeModelId={activeModelId} setActiveModelId={setActiveModelId} activeModel={activeModel} updateModel={updateModel} addPreset={addPreset} account={account}/>}
@@ -227,7 +264,7 @@ ${c.detectFailedDetail}: ${failure.detail}` : ""}` });
         </div>
       </div>
       </SettingsDetailContext.Provider>
-      <footer><span>{notice}</span><div>{administrator && <button type="button" role="switch" aria-checked={globalMode} className="scope-switch" disabled={switching || saving} onClick={() => void switchMode()}><Globe size={15}/><span>{ko ? "전역 설정 모드" : "Global settings"}</span><b className={`toggle ${globalMode ? "on" : ""}`}><i /></b></button>}<button className="secondary-button" onClick={() => closeSettings()}>{dirty?c.cancel:c.close}</button>{!["users","plans","data","mcp","computer"].includes(tab)&&<button className="save-button" onClick={save} disabled={saving||!dirty}>{saving?c.saving:c.saveChanges}</button>}</div></footer>
+      <footer><span>{notice}</span><div>{administrator && <button type="button" role="switch" aria-checked={globalMode} className="scope-switch" disabled={switching || saving} onClick={() => void switchMode()}><Globe size={15}/><span>{ko ? "전역 설정 모드" : "Global settings"}</span><b className={`toggle ${globalMode ? "on" : ""}`}><i /></b></button>}<button className="secondary-button" onClick={() => void closeSettings()}>{dirty?c.cancel:c.close}</button>{!["users","plans","data","mcp","computer"].includes(tab)&&<button className="save-button" onClick={save} disabled={saving||!dirty}>{saving?c.saving:c.saveChanges}</button>}</div></footer>
     </section>{detectDialog}
   </div>,document.body);
 }

@@ -8,6 +8,7 @@ import { authErrorResponse, requireUser } from "@/lib/auth";
 import { readConfig } from "@/lib/config";
 import { policiesFor } from "@/lib/policies";
 import { disposeConversationTools } from "@/lib/tools";
+import { withoutReasoning } from "@/lib/transcript";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -27,7 +28,7 @@ async function conversationArchive(userId: string, includeReasoning: boolean) {
     for (const { id, file } of chats) {
       const conversation = await readConversation(id, userId);
       if (!conversation) continue;
-      yield json(file, includeReasoning ? conversation : { ...conversation, branches: conversation.branches.map((branch) => ({ ...branch, messages: branch.messages.map(({ reasoning: _reasoning, ...message }) => message) })) });
+      yield json(file, includeReasoning ? conversation : { ...conversation, branches: conversation.branches.map((branch) => ({ ...branch, messages: branch.messages.map(withoutReasoning) })) });
     }
   })());
 }
