@@ -42,6 +42,7 @@ Configuration (environment variables override the JSON config file given with --
 """
 import argparse
 import base64
+import grp
 import hashlib
 import hmac
 import http.client
@@ -49,12 +50,14 @@ import ipaddress
 import json
 import os
 import platform
+import pwd
 import queue
 import random
 import re
 import secrets
 import shlex
 import shutil
+import select
 import signal
 import socket
 import ssl
@@ -70,7 +73,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"]
 MAX_OUTPUT = 100_000
 SYSTEM = platform.system()  # "Linux" or "Darwin"
@@ -132,7 +135,60 @@ USER_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 def system_tool(name):
     """A system binary even when /usr/sbin is not on PATH (services often run with a short PATH)."""
     return shutil.which(name) or next((p for p in (f"/usr/sbin/{name}", f"/sbin/{name}", f"/usr/bin/{name}", f"/bin/{name}") if os.path.exists(p)), None)
+
+
 _workspace_lock = threading.Lock()
+# What commands and browsers get from this server's environment. Everything else stays here: in a container it holds the
+# Cloudflare Tunnel token and the access key, and a command can print or send whatever it can read.
+SHARED_ENV = re.compile(r"^(PATH|LANG|LANGUAGE|LC_[A-Z]+|TZ|TERM|COLORTERM|SHELL|TMPDIR|DISPLAY|WAYLAND_DISPLAY|XAUTHORITY|XDG_[A-Z_]+|DBUS_SESSION_BUS_ADDRESS|AT_SPI_BUS_ADDRESS"
+                        r"|SSL_CERT_(FILE|DIR)|(HTTP|HTTPS|NO|ALL|http|https|no|all)_(PROXY|proxy)|__CF_USER_TEXT_ENCODING)$")
+
+
+def base_env():
+    return {k: v for k, v in os.environ.items() if SHARED_ENV.match(k)}
+
+
+def separate_accounts():
+    """Whether each caller gets a Linux account. NNUI_VM_ACCOUNTS=0 keeps workspaces as folders even as root (e.g. when testing on a shared machine)."""
+    return IS_ROOT and SYSTEM == "Linux" and not CONFIG.shared_user and os.environ.get("NNUI_VM_ACCOUNTS", "1") != "0"
+
+
+ACCOUNT_NAME = re.compile(r"^nnui-[0-9a-f]{12}$")
+
+
+def ensure_account(account, home=None):
+    """Makes a workspace's Linux account if it is missing. Recreating a container loses the account list but keeps /home:
+    the account then gets the number that owns its home again, not the next free one, which may be another caller's."""
+    if subprocess.run([system_tool("id") or "id", "-u", account], capture_output=True).returncode == 0: return True
+    home = home or f"/home/{account}"
+    argv = [system_tool("useradd") or "useradd", "-s", "/bin/bash", "-c", "NeuralNetUI workspace"]
+    try: owner = os.lstat(home)
+    except OSError: argv += ["-m"]
+    else:
+        argv += ["-M", "-d", home]
+        # A number that is root's or already taken is not this caller's: then a new one, and the home is handed over below.
+        if owner.st_uid and not number_taken(pwd.getpwuid, owner.st_uid): argv += ["-u", str(owner.st_uid)]
+        if owner.st_gid and not number_taken(grp.getgrgid, owner.st_gid):
+            subprocess.run([system_tool("groupadd") or "groupadd", "-g", str(owner.st_gid), account], capture_output=True)
+            argv += ["-g", str(owner.st_gid)]
+    created = subprocess.run(argv + [account], capture_output=True, text=True)
+    if created.returncode != 0:
+        log("could not create workspace account:", created.stderr.strip()); return False
+    if "-M" in argv and "-u" not in argv: subprocess.run(["chown", "-hR", f"{account}:", home], capture_output=True)
+    return True
+
+
+def number_taken(lookup, number):
+    try: lookup(number); return True
+    except KeyError: return False
+
+
+def restore_accounts(base="/home"):
+    """At start, before anyone new can take a number: the accounts of every workspace whose home is here."""
+    if not separate_accounts() or not system_tool("useradd") or not os.path.isdir(base): return
+    for name in sorted(os.listdir(base)):
+        home = os.path.join(base, name)
+        if ACCOUNT_NAME.match(name) and os.path.isdir(home) and not os.path.islink(home): ensure_account(name, home)
 
 
 class Workspace:
@@ -157,15 +213,9 @@ class Workspace:
             self.state = os.path.join(CONFIG.home, "state", digest)
             os.makedirs(self.state, mode=0o700, exist_ok=True)
             return
-        # NNUI_VM_ACCOUNTS=0 keeps workspaces as folders even as root (e.g. when testing on a shared machine).
-        if IS_ROOT and SYSTEM == "Linux" and useradd and runuser and os.environ.get("NNUI_VM_ACCOUNTS", "1") != "0":
+        if separate_accounts() and useradd and runuser:
             account = f"nnui-{digest}"
-            with _workspace_lock:
-                exists = subprocess.run([system_tool("id") or "id", "-u", account], capture_output=True).returncode == 0
-                if not exists:
-                    created = subprocess.run([useradd, "-m", "-s", "/bin/bash", "-c", "NeuralNetUI workspace", account], capture_output=True, text=True)
-                    exists = created.returncode == 0
-                    if not exists: log("could not create workspace account:", created.stderr.strip())
+            with _workspace_lock: exists = ensure_account(account)
             if exists:
                 self.account, self.runuser = account, runuser
                 self.home = os.path.expanduser(f"~{account}")
@@ -183,7 +233,7 @@ class Workspace:
         return [shell, "-lc", script]
 
     def env(self):
-        env = {k: v for k, v in os.environ.items() if not k.startswith("NNUI_VM_")}
+        env = base_env()
         env["HOME"] = self.home
         if self.account:
             env["USER"] = env["LOGNAME"] = self.account
@@ -196,10 +246,6 @@ class Workspace:
         if target != home and not target.startswith(home + os.sep):
             raise PermissionError(f"Paths must stay inside the workspace ({self.home}).")
         return target
-
-    def own(self, path):
-        if self.account:
-            shutil.chown(path, user=self.account, group=self.account)
 
 
 _workspaces = {}
@@ -216,6 +262,109 @@ def workspace_for(caller):
     with _workspace_lock:
         _workspaces[caller] = created
     return created
+
+
+# ------------------------------------------------------------------------------------------------ files of a workspace
+
+# A workspace's account decides what its home holds, links included, and can change that at any moment. So this server,
+# which may run as root, never opens, writes or deletes anything in there itself: it starts the program below as the
+# account, which can reach exactly what the account can. Where there are no accounts it runs the same way, as we do.
+WORKER = r"""
+import json, os, shutil, stat, sys, tempfile
+op, args = sys.argv[1], sys.argv[2:]
+LIMIT = 32 << 20
+
+def plain(path):
+    # Opening a pipe or device somebody put there would wait for ever.
+    handle = os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb")
+    if stat.S_ISREG(os.fstat(handle.fileno()).st_mode): return handle
+    handle.close(); raise FileNotFoundError("No such file.")
+
+def cookies(folder):
+    try:
+        with plain(os.path.join(folder, "cookies.json")) as handle: return handle.read(LIMIT).decode("utf-8", "replace")
+    except OSError: return "[]"
+
+def remove(path):
+    if os.path.islink(path) or os.path.isfile(path): os.unlink(path)
+    else: shutil.rmtree(path, ignore_errors=True)
+
+def folder(path):
+    os.makedirs(path, mode=0o700, exist_ok=True)
+
+def save(target, source, size):
+    # Next to its destination first, so the old file stays whole until the new one has arrived completely.
+    place = os.path.dirname(target); os.makedirs(place, exist_ok=True)
+    try: mode = stat.S_IMODE(os.stat(target).st_mode)
+    except OSError: mask = os.umask(0); os.umask(mask); mode = 0o666 & ~mask
+    if os.path.isdir(target): raise IsADirectoryError(f"{target} is a folder.")
+    handle, name = tempfile.mkstemp(prefix=".nnui-", dir=place)
+    try:
+        left = size
+        with os.fdopen(handle, "wb") as out:
+            while left is None or left > 0:
+                chunk = source.read(65536 if left is None else min(65536, left))
+                if not chunk: break
+                out.write(chunk)
+                if left is not None: left -= len(chunk)
+        if left: raise EOFError("The file did not arrive completely; nothing was changed.")
+        os.chmod(name, mode); os.replace(name, target)
+    except BaseException:
+        os.unlink(name); raise
+
+try:
+    if op == "begin":      # account profile -> working folder of a session; prints its cookies
+        account, session = args
+        remove(session); folder(os.path.dirname(session))
+        if os.path.isdir(account): shutil.copytree(account, session, symlinks=True)
+        else: folder(session)
+        os.chmod(session, 0o700); print(cookies(session))
+    elif op == "cookies": print(json.dumps([cookies(path) for path in args]))
+    elif op == "keep":     # a folder's cookies from stdin
+        folder(args[0]); os.chmod(args[0], 0o700); save(os.path.join(args[0], "cookies.json"), sys.stdin.buffer, None)
+    elif op == "storage":  # localStorage of a session -> account profile
+        source = os.path.join(args[0], "localStorage")
+        if os.path.isdir(source): shutil.copytree(source, os.path.join(args[1], "localStorage"), symlinks=True, dirs_exist_ok=True)
+    elif op == "remove":
+        for path in args: remove(path)
+    elif op == "tidy":     # everything but the account profile; prints how much went
+        names = [name for name in os.listdir(args[0]) if name != "account"] if os.path.isdir(args[0]) else []
+        for name in names: remove(os.path.join(args[0], name))
+        print(len(names))
+    elif op == "receive": save(args[0], sys.stdin.buffer, int(args[1]))
+    elif op == "send":
+        with plain(args[0]) as handle:
+            sys.stdout.buffer.write(b"%d\n" % os.fstat(handle.fileno()).st_size); sys.stdout.buffer.flush()
+            shutil.copyfileobj(handle, sys.stdout.buffer, 65536)
+except Exception as error:
+    print(json.dumps({"kind": type(error).__name__, "message": str(error)}), file=sys.stderr); sys.exit(1)
+"""
+
+
+class WorkspaceError(RuntimeError):
+    """A file operation the workspace's account could not do; `kind` is the Python error it met."""
+    def __init__(self, kind, message):
+        super().__init__(message); self.kind = kind
+
+
+def worker(ws, op, *args):
+    """Starts one operation as the workspace's account, with pipes for its data."""
+    argv = [sys.executable or shutil.which("python3") or "python3", "-I", "-c", WORKER, op, *args]
+    if ws.account: argv = [ws.runuser, "-u", ws.account, "--", *argv]
+    return subprocess.Popen(argv, cwd="/", env=ws.env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+
+def worker_failure(err):
+    try: problem = json.loads(err.decode("utf-8", "replace").strip().splitlines()[-1]); return WorkspaceError(problem["kind"], problem["message"])
+    except (ValueError, IndexError, KeyError, TypeError): return WorkspaceError("RuntimeError", err.decode("utf-8", "replace").strip()[-500:] or "The file operation failed.")
+
+
+def work(ws, op, *args, data=b""):
+    """One operation from start to end; returns what it printed."""
+    proc = worker(ws, op, *args)
+    out, err = proc.communicate(data)
+    if proc.returncode != 0: raise worker_failure(err)
+    return out
 
 
 # ------------------------------------------------------------------------------------------------ GUI
@@ -341,29 +490,80 @@ def clip(text):
     return text if len(text) <= MAX_OUTPUT else text[:MAX_OUTPUT // 2] + f"\n[... {len(text) - MAX_OUTPUT} characters cut ...]\n" + text[-MAX_OUTPUT // 2:]
 
 
-def shell_run(ws, command, cwd=None, timeout=120, progress=None):
+class Output:
+    """A pipe's output as it arrives: its beginning and its end are kept, the middle of a very long one is only counted.
+    It keeps emptying the pipe after the script ended, since a program left in the background may still write to it."""
+
+    KEEP = 4 * MAX_OUTPUT  # bytes at each end; a character takes up to four
+
+    def __init__(self, pipe):
+        self.pipe, self.head, self.tail, self.size = pipe, bytearray(), bytearray(), 0
+        self.touched, self.taken = time.monotonic(), False
+        self.lock = threading.Lock()
+        self.thread = threading.Thread(target=self.read, daemon=True); self.thread.start()
+
+    def read(self):
+        with self.pipe:
+            while True:
+                chunk = os.read(self.pipe.fileno(), 65536)
+                if not chunk: return
+                with self.lock:
+                    self.touched = time.monotonic()
+                    if self.taken: continue
+                    self.size += len(chunk)
+                    room = self.KEEP - len(self.head)
+                    if room > 0: self.head += chunk[:room]; chunk = chunk[room:]
+                    self.tail += chunk
+                    if len(self.tail) > 2 * self.KEEP: del self.tail[:-self.KEEP]
+
+    def settled(self, ended):
+        """True at the end of the pipe, or when nothing came for a moment after the script ended (something it left in the
+        background holds the pipe open)."""
+        return not self.thread.is_alive() or time.monotonic() - max(self.touched, ended) > 0.3
+
+    def take(self):
+        with self.lock:
+            self.taken = True
+            if len(self.head) + len(self.tail) == self.size: return clip((self.head + self.tail).decode("utf-8", "replace"))
+            head, tail = self.head.decode("utf-8", "replace")[:MAX_OUTPUT // 2], self.tail[-self.KEEP:].decode("utf-8", "replace")[-(MAX_OUTPUT // 2):]
+            return f"{head}\n[... about {self.size - len(head.encode()) - len(tail.encode())} bytes cut ...]\n{tail}"
+
+
+def end_group(proc):
+    """Ends a script and everything it started, except what moved to a session of its own."""
+    def send(sig):
+        try: os.killpg(proc.pid, sig)
+        except (ProcessLookupError, PermissionError): pass
+    send(signal.SIGTERM)
+    try: proc.wait(timeout=2)
+    except subprocess.TimeoutExpired: pass
+    send(signal.SIGKILL)   # also what outlived the script itself
+    try: proc.wait(timeout=5)
+    except subprocess.TimeoutExpired: pass
+
+
+def shell_run(ws, command, cwd=None, timeout=120, progress=None, gone=None):
+    """`gone` says whether whoever asked has left (pressed Stop, lost the connection): then the script is ended too."""
     directory = ws.resolve(cwd) if cwd else ws.home
     proc = subprocess.Popen(ws.command(command), cwd=directory, env=ws.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
-    out, err = [], []
-    readers = [threading.Thread(target=lambda s, b: b.append(s.read()), args=(proc.stdout, out), daemon=True),
-               threading.Thread(target=lambda s, b: b.append(s.read()), args=(proc.stderr, err), daemon=True)]
-    for reader in readers: reader.start()
-    started = time.time(); timed_out = False
-    while proc.poll() is None:
-        if time.time() - started > timeout:
-            timed_out = True
-            os.killpg(proc.pid, signal.SIGKILL)
-            break
-        if progress: progress(time.time() - started, f"Running for {int(time.time() - started)} s")
-        try: proc.wait(timeout=5)
+    out, err = Output(proc.stdout), Output(proc.stderr)
+    started, told = time.time(), 0.0; timed_out = False
+    while True:
+        try: proc.wait(timeout=0.5); break
         except subprocess.TimeoutExpired: pass
-    proc.wait()
-    for reader in readers: reader.join(timeout=5)
-    decode = lambda chunks: clip(b"".join(chunks).decode("utf-8", "replace"))
-    return {"exit_code": None if timed_out else proc.returncode, "timed_out": timed_out, "seconds": round(time.time() - started, 1), "stdout": decode(out), "stderr": decode(err), "cwd": directory}
+        elapsed = time.time() - started
+        if elapsed > timeout: timed_out = True
+        if timed_out or (gone and gone()): end_group(proc); break
+        if progress and elapsed - told >= 5: told = elapsed; progress(elapsed, f"Running for {int(elapsed)} s")
+    ended = time.monotonic()
+    while time.monotonic() < ended + 5 and not (out.settled(ended) and err.settled(ended)): time.sleep(0.02)
+    return {"exit_code": None if timed_out else proc.returncode, "timed_out": timed_out, "seconds": round(time.time() - started, 1), "stdout": out.take(), "stderr": err.take(), "cwd": directory}
 
 
 class Jobs:
+    KEEP_FINISHED = 50                  # per caller
+    MAX_LOG = 64 << 20                  # bytes of a job's output kept on disk; older output goes first
+
     def __init__(self):
         self.lock = threading.Lock()
         self.items = {}
@@ -372,15 +572,18 @@ class Jobs:
         directory = ws.resolve(cwd) if cwd else ws.home
         job = uuid.uuid4().hex[:12]
         log_path = os.path.join(ws.state, f"job-{job}.log")
-        handle = open(log_path, "wb")
-        proc = subprocess.Popen(ws.command(command), cwd=directory, env=ws.env(), stdout=handle, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
-        with self.lock:
-            self.items[job] = {"id": job, "caller": ws.caller, "command": command, "cwd": directory, "proc": proc, "log": log_path, "handle": handle, "started": time.time()}
-        return self.describe(self.items[job])
+        # The job has its own copy of the handle; appending lets tidy() empty the file under it.
+        with open(log_path, "ab") as handle:
+            proc = subprocess.Popen(ws.command(command), cwd=directory, env=ws.env(), stdout=handle, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
+        item = {"id": job, "caller": ws.caller, "command": command, "cwd": directory, "proc": proc, "log": log_path, "dropped": 0, "started": time.time(), "ended": None}
+        with self.lock: self.items[job] = item
+        self.tidy()
+        return self.describe(item)
 
     def describe(self, item):
         code = item["proc"].poll()
-        return {"job_id": item["id"], "command": item["command"], "cwd": item["cwd"], "running": code is None, "exit_code": code, "seconds": round(time.time() - item["started"], 1)}
+        if code is not None and item["ended"] is None: item["ended"] = time.time()
+        return {"job_id": item["id"], "command": item["command"], "cwd": item["cwd"], "running": code is None, "exit_code": code, "seconds": round((item["ended"] or time.time()) - item["started"], 1)}
 
     def get(self, ws, job):
         with self.lock:
@@ -390,26 +593,54 @@ class Jobs:
         return item
 
     def output(self, ws, job, offset=0, limit=MAX_OUTPUT):
+        """Offsets count from the job's first byte, also after old output was dropped."""
         item = self.get(ws, job)
-        with open(item["log"], "rb") as handle:
-            handle.seek(max(0, int(offset)))
-            chunk = handle.read(limit)
-            end = handle.tell()
-        size = os.path.getsize(item["log"])
-        return {**self.describe(item), "output": chunk.decode("utf-8", "replace"), "next_offset": end, "more": end < size}
+        with self.lock:
+            dropped, wanted = item["dropped"], max(0, int(offset))
+            with open(item["log"], "rb") as handle:
+                handle.seek(max(0, wanted - dropped))
+                chunk = handle.read(limit)
+                end = handle.tell() + dropped
+            size = os.path.getsize(item["log"]) + dropped
+        note = f"[... {dropped - wanted} bytes of older output were dropped ...]\n" if wanted < dropped else ""
+        return {**self.describe(item), "output": note + chunk.decode("utf-8", "replace"), "next_offset": end, "more": end < size}
 
     def kill(self, ws, job):
         item = self.get(ws, job)
-        if item["proc"].poll() is None:
-            try: os.killpg(item["proc"].pid, signal.SIGTERM)
-            except ProcessLookupError: pass
-            try: item["proc"].wait(timeout=5)
-            except subprocess.TimeoutExpired: os.killpg(item["proc"].pid, signal.SIGKILL)
+        if item["proc"].poll() is None: end_group(item["proc"])
         return self.describe(item)
 
     def list(self, ws):
+        with self.lock: items = [item for item in self.items.values() if item["caller"] == ws.caller]
+        return [self.describe(item) for item in items]
+
+    def tidy(self):
+        """Forgets all but the newest finished jobs of each caller with their logs, and empties logs that grew too long."""
         with self.lock:
-            return [self.describe(item) for item in self.items.values() if item["caller"] == ws.caller]
+            finished = {}
+            for item in self.items.values():
+                if item["proc"].poll() is not None: finished.setdefault(item["caller"], []).append(item)
+                try: size = os.path.getsize(item["log"])
+                except OSError: continue
+                if size > self.MAX_LOG: os.truncate(item["log"], 0); item["dropped"] += size
+            for items in finished.values():
+                for item in sorted(items, key=lambda item: item["started"])[:-self.KEEP_FINISHED]:
+                    del self.items[item["id"]]
+                    try: os.unlink(item["log"])
+                    except OSError: pass
+
+    def watch(self):
+        """Runs for as long as the server: first away with the logs of jobs an earlier run of it knew."""
+        states = os.path.join(CONFIG.home, "state")
+        for folder in os.listdir(states) if os.path.isdir(states) else []:
+            for name in os.listdir(os.path.join(states, folder)):
+                if re.match(r"^job-[0-9a-f]{12}\.log$", name) and name[4:-4] not in self.items:
+                    try: os.unlink(os.path.join(states, folder, name))
+                    except OSError: pass
+        while True:
+            time.sleep(5)
+            try: self.tidy()
+            except Exception as error: log("job clean-up failed:", repr(error))
 
 
 JOBS = Jobs()
@@ -421,9 +652,21 @@ def text(value):
     return {"content": [{"type": "text", "text": value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, indent=2)}]}
 
 
+_obscura_version = None
+
+
 def obscura_version():
+    """Asked once per installed file, and never as root: the program comes from somebody else."""
+    global _obscura_version
     if not CONFIG.obscura: return None
-    try: return subprocess.run([CONFIG.obscura, "--version"], capture_output=True, text=True, timeout=10).stdout.strip() or "installed"
+    try:
+        installed = os.stat(CONFIG.obscura).st_mtime_ns
+        if not _obscura_version or _obscura_version[0] != installed:
+            argv, runuser = [CONFIG.obscura, "--version"], system_tool("runuser")
+            if IS_ROOT and SYSTEM == "Linux" and runuser: argv = [runuser, "-u", CONFIG.shared_user or "nobody", "--", *argv]
+            answer = subprocess.run(argv, capture_output=True, text=True, timeout=10, cwd="/", env={**base_env(), "HOME": "/"}).stdout.strip()
+            _obscura_version = (installed, answer or "installed")
+        return _obscura_version[1]
     except Exception: return "installed"
 
 
@@ -506,12 +749,12 @@ def available_tools():
     return [{"name": name, **spec} for name, spec in tools.items()]
 
 
-def call_tool(ws, name, args, progress):
+def call_tool(ws, name, args, progress, gone=None):
     if name not in {tool["name"] for tool in available_tools()}:
         raise ValueError(f"Unknown or unavailable tool {name}.")
     if name == "computer_info": return text(computer_info(ws))
     if name == "shell_run":
-        result = shell_run(ws, str(args.get("command") or ""), args.get("cwd"), min(3600, max(1, int(args.get("timeout_seconds") or 120))), progress)
+        result = shell_run(ws, str(args.get("command") or ""), args.get("cwd"), min(3600, max(1, int(args.get("timeout_seconds") or 120))), progress, gone)
         return {**text(result), "isError": result["exit_code"] != 0}
     if name == "shell_start": return text(JOBS.start(ws, str(args.get("command") or ""), args.get("cwd")))
     if name == "shell_output": return text(JOBS.output(ws, str(args.get("job_id") or ""), int(args.get("offset") or 0)))
@@ -605,7 +848,7 @@ class DesktopTools:
         """The offered tools with the installed version's own input schemas (read once)."""
         if self._tools is None:
             try:
-                listed = {t["name"]: t for t in self.exchange([self.binary, "mcp"], dict(os.environ), "/", "tools/list", {}, 20)["tools"]}
+                listed = {t["name"]: t for t in self.exchange([self.binary, "mcp"], {**base_env(), "HOME": os.path.expanduser("~")}, "/", "tools/list", {}, 20)["tools"]}
             except Exception as error:
                 log("agent-desktop is not usable:", error)
                 return {}
@@ -708,29 +951,19 @@ def jar_lock(ws):
         return _jar_locks.setdefault(ws.home, threading.Lock())
 
 
-def _own_tree(ws, path):
-    if not ws.account: return
-    stop = os.path.dirname(ws.home)
-    current = path
-    while current.startswith(ws.home) and current != stop:
-        ws.own(current); current = os.path.dirname(current)
+def parse_cookies(text):
+    try: data = json.loads(text)
+    except ValueError: return []
+    return [c for c in data if isinstance(c, dict) and c.get("name")] if isinstance(data, list) else []
 
 
-def read_cookies(folder):
-    try:
-        with open(os.path.join(folder, "cookies.json"), encoding="utf-8") as handle: data = json.load(handle)
-        return [c for c in data if isinstance(c, dict) and c.get("name")] if isinstance(data, list) else []
-    except (OSError, ValueError):
-        return []
+def read_cookies(ws, *folders):
+    """The cookies of each folder in the workspace."""
+    return [parse_cookies(text) for text in json.loads(work(ws, "cookies", *folders))]
 
 
 def write_cookies(ws, folder, cookies):
-    os.makedirs(folder, exist_ok=True)
-    target = os.path.join(folder, "cookies.json")
-    temp = target + ".tmp"
-    with open(temp, "w", encoding="utf-8") as handle: json.dump(cookies, handle, ensure_ascii=False)
-    os.replace(temp, target)
-    for path in (folder, target): _own_tree(ws, path)
+    work(ws, "keep", folder, data=json.dumps(cookies, ensure_ascii=False).encode())
 
 
 def cookie_key(cookie):
@@ -800,15 +1033,7 @@ class BrowserSession:
             raise RuntimeError("Obscura is not installed on this computer.")
         self.ws, self.key = ws, key
         self.profile = session_profile(ws, key)
-        if os.path.isdir(self.profile): shutil.rmtree(self.profile, ignore_errors=True)
-        with jar_lock(ws):
-            source = account_profile(ws)
-            if os.path.isdir(source): shutil.copytree(source, self.profile)
-            else: os.makedirs(self.profile)
-            self.seed = read_cookies(self.profile)
-        for root, dirs, files in os.walk(self.profile):
-            for name in dirs + files: _own_tree(ws, os.path.join(root, name))
-        _own_tree(ws, self.profile)
+        with jar_lock(ws): self.seed = parse_cookies(work(ws, "begin", account_profile(ws), self.profile))
         argv = [CONFIG.obscura] + (["--stealth"] if CONFIG.stealth else []) + ["mcp"]
         if ws.account: argv = [ws.runuser, "-u", ws.account, "--", "env", f"OBSCURA_STORAGE_DIR={self.profile}", "RUST_LOG=error"] + argv
         env = {**ws.env(), "OBSCURA_STORAGE_DIR": self.profile, "RUST_LOG": "error"}
@@ -865,16 +1090,14 @@ class BrowserSession:
             if keep:
                 with jar_lock(self.ws):
                     account = account_profile(self.ws)
-                    write_cookies(self.ws, account, merge_cookies(read_cookies(account), self.seed, read_cookies(self.profile)))
+                    jar, final = read_cookies(self.ws, account, self.profile)
+                    write_cookies(self.ws, account, merge_cookies(jar, self.seed, final))
                     # Site storage (localStorage) is taken over as the session left it.
-                    storage = os.path.join(self.profile, "localStorage")
-                    if os.path.isdir(storage):
-                        shutil.copytree(storage, os.path.join(account, "localStorage"), dirs_exist_ok=True)
-                        for root, dirs, files in os.walk(os.path.join(account, "localStorage")):
-                            for name in dirs + files: _own_tree(self.ws, os.path.join(root, name))
+                    work(self.ws, "storage", self.profile, account)
         except Exception as error:
             log("browser profile merge failed:", repr(error))
-        shutil.rmtree(self.profile, ignore_errors=True)
+        try: work(self.ws, "remove", self.profile)
+        except Exception as error: log("browser session folder was not removed:", repr(error))
 
 
 class Browsers:
@@ -1098,38 +1321,48 @@ NOHEAD = None
 
 def cleanup_browser_profiles():
     """At start: working folders left by a stop, and the per-conversation profiles of older versions, are deleted."""
-    roots = [os.path.join(CONFIG.home, "workspaces")]
-    if IS_ROOT and SYSTEM == "Linux": roots.append("/home")
+    found = []
+    folders = os.path.join(CONFIG.home, "workspaces")
+    if os.path.isdir(folders): found += [PlainHome(os.path.join(folders, name)) for name in os.listdir(folders)]
+    if IS_ROOT and SYSTEM == "Linux" and system_tool("runuser"):
+        found += [PlainHome(entry.pw_dir, entry.pw_name) for entry in pwd.getpwall() if ACCOUNT_NAME.match(entry.pw_name) or entry.pw_name == CONFIG.shared_user]
     removed = 0
-    for base in roots:
-        if not os.path.isdir(base): continue
-        for entry in os.listdir(base):
-            browser = os.path.join(base, entry, ".neuralnetui", "browser")
-            if not os.path.isdir(browser): continue
-            for name in os.listdir(browser):
-                if name == "account": continue
-                shutil.rmtree(os.path.join(browser, name), ignore_errors=True); removed += 1
+    for home in found:
+        try: removed += int(work(home, "tidy", browser_root(home)) or 0)
+        except Exception as error: log("browser profile cleanup failed:", repr(error))
     if removed: log(f"removed {removed} old browser profile folder(s)")
+
+
+class PlainHome(Workspace):
+    """An existing workspace found by its home, for cleaning up before its caller comes back."""
+    def __init__(self, home, account=None):
+        self.home, self.account, self.runuser, self.caller = home, account, system_tool("runuser"), ""
 
 
 def browser_download(ws, session, url, out):
     """Streams a file Obscura fetches with the account's cookies (and a running session's newer ones) into `out`."""
     if not CONFIG.obscura: raise RuntimeError("Obscura is not installed on this computer.")
-    with tempfile.TemporaryDirectory() as copy:
-        with jar_lock(ws):
-            if os.path.isdir(account_profile(ws)): shutil.copytree(account_profile(ws), copy, dirs_exist_ok=True)
+    copy = session_profile(ws, f"download-{uuid.uuid4().hex}")
+    try:
+        with jar_lock(ws): cookies = parse_cookies(work(ws, "begin", account_profile(ws), copy))
         running = BROWSERS.session_profile(ws, session) if BROWSERS else None
-        if running and os.path.isfile(os.path.join(running, "cookies.json")):
-            write_cookies(ws, copy, merge_cookies(read_cookies(copy), [], read_cookies(running)))
-        if ws.account: shutil.chown(copy, user=ws.account, group=ws.account)
+        if running: write_cookies(ws, copy, merge_cookies(cookies, [], read_cookies(ws, running)[0]))
         argv = [CONFIG.obscura] + (["--stealth"] if CONFIG.stealth else []) + ["fetch", url, "--dump", "original", "--quiet", "--storage-dir", copy, "--timeout", "120"]
-        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env={**ws.env(), "RUST_LOG": "error"})
-        total = 0
-        for chunk in iter(lambda: proc.stdout.read(65536), b""):
-            total += len(chunk); out(chunk)
-        error = proc.stderr.read().decode("utf-8", "replace")
-        if proc.wait() != 0: raise RuntimeError(error.strip().splitlines()[-1] if error.strip() else f"obscura exited {proc.returncode}")
-        return total
+        if ws.account: argv = [ws.runuser, "-u", ws.account, "--", *argv]
+        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd="/", env={**ws.env(), "RUST_LOG": "error"}, start_new_session=True)
+        try:
+            # Read as it comes: a full error pipe would stop the download.
+            problems = Output(proc.stderr)
+            total = 0
+            for chunk in iter(lambda: proc.stdout.read(65536), b""):
+                total += len(chunk); out(chunk)
+            code = proc.wait(); problems.thread.join(timeout=5)
+            error = problems.take().strip()
+            if code != 0: raise RuntimeError(error.splitlines()[-1] if error else f"obscura exited {code}")
+            return total
+        finally:
+            if proc.poll() is None: end_group(proc)   # whoever asked went away
+    finally: work(ws, "remove", copy)
 
 
 # ------------------------------------------------------------------------------------------------ HTTP
@@ -1265,21 +1498,11 @@ class Handler(BaseHTTPRequestHandler):
         query = parse_qs(url.query)
         if url.path == "/usage": return self.reply(200, usage(ws))
         if url.path == "/files":
-            try:
-                target = ws.resolve(query.get("path", [""])[0])
-                if not os.path.isfile(target): return self.reply(404, {"error": "No such file."})
-                size = os.path.getsize(target)
-                self.send_response(200)
-                self.send_header("Content-Type", "application/octet-stream"); self.send_header("Content-Length", str(size))
-                self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{quote(os.path.basename(target))}")
-                self.end_headers()
-                with open(target, "rb") as handle: shutil.copyfileobj(handle, self.wfile, 1 << 16)
-            except PermissionError as error: self.reply(403, {"error": str(error)})
-            return
+            return self.send_file(ws, query.get("path", [""])[0])
         if url.path == "/browser-cookies" and NOHEAD:
             return self.reply(409, {"error": "This computer's browser is Google Chrome, which keeps its own cookies: sign in on its desktop instead.", "code": "browser_managed"})
         if url.path == "/browser-cookies":
-            with jar_lock(ws): cookies = read_cookies(account_profile(ws))
+            with jar_lock(ws): [cookies] = read_cookies(ws, account_profile(ws))
             return self.reply(200, {"cookiesTxt": cookies_to_netscape(cookies), "count": len(cookies)})
         if url.path == "/browser-download":
             session, target = query.get("session", [""])[0], query.get("url", [""])[0]
@@ -1307,18 +1530,51 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(409, {"error": "This computer's browser is Google Chrome, which keeps its own cookies: sign in on its desktop instead.", "code": "browser_managed"})
         if url.path == "/browser-cookies": return self.put_cookies(ws)
         if url.path != "/files": return self.reply(404, {"error": "Not found."})
+        self.receive_file(ws, parse_qs(url.query).get("path", [""])[0])
+
+    def send_file(self, ws, path):
+        try: target = ws.resolve(path)
+        except PermissionError as error: return self.reply(403, {"error": str(error)})
+        proc = worker(ws, "send", target); proc.stdin.close(); proc.stdin = None
         try:
-            target = ws.resolve(parse_qs(url.query).get("path", [""])[0])
-            os.makedirs(os.path.dirname(target), exist_ok=True)
-            remaining = int(self.headers.get("Content-Length") or 0)
-            with open(target, "wb") as handle:
-                while remaining > 0:
-                    chunk = self.rfile.read(min(1 << 16, remaining))
-                    if not chunk: break
-                    handle.write(chunk); remaining -= len(chunk)
-            ws.own(target)
-            self.reply(200, {"path": target, "size": os.path.getsize(target)})
-        except PermissionError as error: self.reply(403, {"error": str(error)})
+            size = proc.stdout.readline()
+            if not size.strip():
+                problem = worker_failure(proc.stderr.read())
+                return self.reply(404 if problem.kind in ("FileNotFoundError", "NotADirectoryError", "IsADirectoryError") else 403, {"error": "No such file." if problem.kind != "PermissionError" else str(problem)})
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream"); self.send_header("Content-Length", str(int(size)))
+            self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{quote(os.path.basename(target))}")
+            self.end_headers()
+            left = int(size)
+            while left > 0:
+                chunk = proc.stdout.read(min(1 << 16, left))
+                if not chunk: self.close_connection = True; break   # it got shorter meanwhile: the length no longer fits
+                self.wfile.write(chunk); left -= len(chunk)
+        finally: proc.kill(); proc.communicate()
+
+    def receive_file(self, ws, path):
+        try: target = ws.resolve(path)
+        except PermissionError as error: self.close_connection = True; return self.reply(403, {"error": str(error)})
+        left = size = int(self.headers.get("Content-Length") or 0)
+        proc = worker(ws, "receive", target, str(size))
+        try:
+            while left > 0:
+                chunk = self.rfile.read(min(1 << 16, left))
+                if not chunk: break
+                proc.stdin.write(chunk); left -= len(chunk)
+        except BrokenPipeError: pass      # it gave up (no room, no permission) and says why below
+        except ConnectionError: pass      # the sender is gone; what arrived is thrown away below
+        try: _, err = proc.communicate()
+        except BrokenPipeError: err = proc.stderr.read(); proc.wait()
+        # Read on for a while, so that the sender gets to hear why instead of a broken connection.
+        for _ in range(512):
+            chunk = self.rfile.read(min(1 << 16, left)) if left and proc.returncode else b""
+            if not chunk: break
+            left -= len(chunk)
+        if left: self.close_connection = True
+        if proc.returncode == 0: return self.reply(200, {"path": target, "size": size})
+        problem = worker_failure(err)
+        self.reply({"EOFError": 400, "PermissionError": 403}.get(problem.kind, 500), {"error": str(problem)})
 
     def put_cookies(self, ws):
         """Replaces the account's cookie jar with a cookies.txt. Running browsers are closed without merging their
@@ -1326,7 +1582,7 @@ class Handler(BaseHTTPRequestHandler):
         raw = self.body()
         if len(raw) > 4 << 20: return self.reply(413, {"error": "cookies.txt is larger than 4 MB."})
         text = raw.decode("utf-8", "replace")
-        with jar_lock(ws): previous = read_cookies(account_profile(ws))
+        with jar_lock(ws): [previous] = read_cookies(ws, account_profile(ws))
         cookies, problems = netscape_to_cookies(text, previous)
         if problems and not cookies and text.strip():
             return self.reply(400, {"error": "No cookie could be read from it.", "problems": problems[:20]})
@@ -1379,7 +1635,8 @@ class Handler(BaseHTTPRequestHandler):
         token = (params.get("_meta") or {}).get("progressToken")
         wants_stream = "text/event-stream" in (self.headers.get("Accept") or "") and token is not None
         if not wants_stream:
-            return self.reply(200, {"jsonrpc": "2.0", "id": ident, "result": self.run_tool(ws, name, args, None)})
+            result = self.run_tool(ws, name, args, None)
+            return None if self.caller_gone() else self.reply(200, {"jsonrpc": "2.0", "id": ident, "result": result})
         # Long calls stream progress notifications, which keep the caller's timeout from expiring.
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream"); self.send_header("Cache-Control", "no-cache"); self.send_header("Connection", "close"); self.end_headers()
@@ -1395,8 +1652,13 @@ class Handler(BaseHTTPRequestHandler):
         try: event({"jsonrpc": "2.0", "id": ident, "result": result})
         except Exception: pass
 
+    def caller_gone(self):
+        """Whether the other end closed the connection: the person pressed Stop, or the link to NeuralNetUI was lost."""
+        try: return bool(select.select([self.connection], [], [], 0)[0]) and self.connection.recv(1, socket.MSG_PEEK) == b""
+        except OSError: return True
+
     def run_tool(self, ws, name, args, progress):
-        try: return call_tool(ws, name, args, progress)
+        try: return call_tool(ws, name, args, progress, self.caller_gone)
         except Exception as error:
             return {"content": [{"type": "text", "text": f"Error: {error}"}], "isError": True}
 
@@ -1733,8 +1995,10 @@ def main():
     if not CONFIG.key or len(CONFIG.key) < 16:
         sys.exit("An access key of at least 16 characters is required (NNUI_VM_KEY or \"key\" in the config file).")
     os.makedirs(CONFIG.home, mode=0o700, exist_ok=True)
-    try: cleanup_browser_profiles()
-    except Exception as error: log("browser profile cleanup failed:", repr(error))
+    for prepare in (restore_accounts, cleanup_browser_profiles):
+        try: prepare()
+        except Exception as error: log(f"{prepare.__name__} failed:", repr(error))
+    threading.Thread(target=JOBS.watch, daemon=True).start()
     BROWSERS = Browsers()
     if CONFIG.browser == "noheadless": NOHEAD = NoheadBrowser()
     server = ThreadingHTTPServer((CONFIG.bind, CONFIG.port), Handler)

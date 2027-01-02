@@ -60,7 +60,7 @@ try {
   // -- NeuralNetUI's own use of it
   const tools = (await json(`/api/mcp-connections/${connected.connectionId}/tools`)).tools;
   assert.ok(tools.some(tool => tool.name === "shell_run"));
-  assert.equal((await json("/api/vm/info")).info.server_version, "1.5.0");
+  assert.equal((await json("/api/vm/info")).info.server_version, "1.6.0");
   const { usage, outdated } = await json("/api/vm/usage");
   assert.equal(outdated, false);
   assert.ok(usage.cpu.percent >= 0 && usage.cpu.percent <= 100 && usage.memory.used > 0 && usage.memory.total > usage.memory.used && usage.disk.total > usage.disk.used, JSON.stringify(usage));
