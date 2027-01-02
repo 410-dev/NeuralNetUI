@@ -27,6 +27,12 @@ test("automatic runs allow reads and ask before writes unless the person decided
   assert.equal(policy.decideAgentCall(rules, "mcp:mail", "archive", false), "allow");
   assert.equal(policy.decideAgentCall(rules, "mcp:mail", "send_message", false), "ask");
   assert.equal(policy.decideAgentCall(rules, policy.AGENT_PROVIDER_ID, "workboard_add", false), "allow");
+  // "Always ask" on a function gives way only to the function's own rule or to "everything without asking".
+  assert.equal(policy.allowsEverything({}, "mcp:mail", "list_messages"), false);
+  assert.equal(policy.allowsEverything({ "mcp:mail": { read: "allow", write: "ask" } }, "mcp:mail", "list_messages"), false);
+  assert.equal(policy.allowsEverything({ "mcp:mail": { read: "allow", write: "allow" } }, "mcp:mail", "list_messages"), true);
+  assert.equal(policy.allowsEverything({ "mcp:mail": { tools: { list_messages: "allow" } } }, "mcp:mail", "list_messages"), true);
+  assert.equal(policy.allowsEverything({ "mcp:mail": { write: "allow", tools: { list_messages: "ask" } } }, "mcp:mail", "list_messages"), false);
 });
 
 test("wakeups fire once; recurring work moves to its next slot and respects the plan's minimum interval", () => {

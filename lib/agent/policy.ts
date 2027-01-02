@@ -39,3 +39,13 @@ export function decideAgentCall(rules: AgentToolRules | undefined, providerId: s
   if (exception) return exception;
   return readOnly ? rule?.read ?? "allow" : rule?.write ?? "ask";
 }
+
+/**
+ * Whether the person said that this runs without asking, whatever it does: for the function itself, or for the whole
+ * tool ("allow" for its changes too). Only that outranks "always ask" on a connected tool's function and the question
+ * about unknown addresses; "reading is allowed" does not.
+ */
+export function allowsEverything(rules: AgentToolRules | undefined, providerId: string, sourceName: string) {
+  const rule = rules?.[providerId], exception = rule?.tools?.[sourceName];
+  return exception ? exception === "allow" : rule?.write === "allow" && rule.read !== "ask";
+}

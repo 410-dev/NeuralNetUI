@@ -10,7 +10,7 @@ import type { ToolGate } from "../tools/types";
 import { setStorageFolder, type ToolState } from "../tools/state";
 import type { Conversation, StoredMessage, UserRole } from "../types";
 import { addressesIn, openedAddresses, unknownAddress } from "./addresses";
-import { AGENT_PROVIDER_ID, decideAgentCall, isReadOnlyCall } from "./policy";
+import { AGENT_PROVIDER_ID, allowsEverything, decideAgentCall, isReadOnlyCall } from "./policy";
 import { agentToolSource } from "./tools";
 import { agentClockLine, applySubagentTemplate, defaultAgentInstructions, defaultAgentMainPrompt } from "./defaults";
 import { isViewingAgent } from "./presence";
@@ -176,15 +176,11 @@ function runGate(userId: string, settings: AgentSettings, taskLevels: ToolLevels
   const rules = effectiveRules(settings.toolRules, accountLevels(userId), taskLevels);
   return async ({ providerId, name, sourceName, readOnlyHint, args, ctx }) => {
     if (providerId === AGENT_PROVIDER_ID) return "run";
-    const readOnly = isReadOnlyCall(providerId, name, args, readOnlyHint), rule = rules[providerId];
-    let ask = decideAgentCall(rules, providerId, sourceName, readOnly) === "ask", about = sourceName;
-    if (!ask && rule?.tools?.[sourceName] !== "allow" && rule?.write !== "allow") {
-      ask = providerId.startsWith("mcp:") && toolPolicies(providerId.slice("mcp:".length)).get(sourceName) === "always_ask";
-      const address = unknownAddress(openedAddresses(providerId, sourceName, args), ctx.history(), given);
-      if (address) { ask = true; about = `${sourceName} (${hostOf(address)})`; }
-    }
-    if (!ask) return "run";
-    onAsk(about);
+    const readOnly = isReadOnlyCall(providerId, name, args, readOnlyHint), everything = allowsEverything(rules, providerId, sourceName);
+    const address = everything ? undefined : unknownAddress(openedAddresses(providerId, sourceName, args), ctx.history(), given);
+    const alwaysAsk = !everything && providerId.startsWith("mcp:") && toolPolicies(providerId.slice("mcp:".length)).get(sourceName) === "always_ask";
+    if (!address && !alwaysAsk && decideAgentCall(rules, providerId, sourceName, readOnly) === "allow") return "run";
+    onAsk(address ? `${sourceName} (${hostOf(address)})` : sourceName);
     const approval = await requestApproval(ctx, `agent:${providerId}:${sourceName}`, "always_ask", () => ctx.updateEvent({ arguments: { ...args, _mcpApproval: {
       connectionName: providerId.startsWith("mcp:") ? "MCP" : providerId, toolName: sourceName, policy: "always_ask",
       explanation: describeMcpApproval(sourceName, undefined, args, ctx.locale),
@@ -534,9 +530,7 @@ export async function replyToAgentRun(userId: string, runId: string, input: { co
   if (!run) throw Object.assign(new Error("Run not found."), { status: 404 });
   if (!profile) throw Object.assign(new Error("No agent profile."), { status: 404 });
   if (["queued", "running", "waiting"].includes(run.status)) throw working();
-  if (!run.conversationId) throw run.startedAt
-    ? fail("이 작업의 대화 기록은 오래되어 정리되었습니다. 에이전트 채팅에서 새로 요청해 주세요.", "This task's transcript was cleared because of its age. Ask again in the agent chat.", 410)
-    : fail("시작되지 않은 작업이라 이어 갈 대화가 없습니다.", "This task never started, so it has no session to continue.", 409);
+  if (!run.conversationId) throw fail("이어 갈 대화 기록이 없습니다. 작업이 시작되지 않았거나 오래되어 정리되었습니다. 에이전트 채팅에서 새로 요청해 주세요.", "There is no transcript to continue: the task never started, or it was cleared because of its age. Ask again in the agent chat.", 409);
   const limits = limitsOfRun(run);
   if (!limits) throw fail("예약 작업이 삭제되어 이 대화를 이어 갈 수 없습니다. 에이전트 채팅에서 새로 요청해 주세요.", "The scheduled task was deleted, so this thread cannot continue. Ask again in the agent chat.", 409);
   const job = getChatJob(run.conversationId, userId);
@@ -633,7 +627,8 @@ async function startQueuedRuns() {
 
 // ------------------------------------------------------------------ scheduler
 
-async function tick() {
+/** One look at the clock: periodic checks, waits that went on too long, the queue, the inbox and old transcripts. */
+export async function agentTick() {
   const at = Date.now();
   for (const profile of listAgentProfiles()) {
     const access = planAgentAccess(profile.userId);
@@ -731,7 +726,7 @@ export function ensureAgentScheduler() {
   if (state.started) return;
   state.started = true;
   try { reportInterruptedRuns(); } catch (error) { console.error("Agent startup cleanup failed", error); }
-  const run = () => { state.ticking ??= tick().catch(error => console.error("Agent tick failed", error)).finally(() => { state.ticking = undefined; }); };
+  const run = () => { state.ticking ??= agentTick().catch(error => console.error("Agent tick failed", error)).finally(() => { state.ticking = undefined; }); };
   state.timer = setInterval(run, TICK_MS); state.timer.unref?.();
   setTimeout(run, 2_000).unref?.();
 }
