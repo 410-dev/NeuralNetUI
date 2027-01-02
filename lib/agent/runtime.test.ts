@@ -202,6 +202,11 @@ test("the plan decides the model before a chat is made, and a refused run is not
   const kept = store.getAgentSchedule(userId, once.id)!;
   assert.deepEqual([kept.enabled, kept.lastStatus, Date.parse(kept.nextRunAt!) > Date.now()], [true, "deferred", true]);
   assert.equal(runs.recentScheduleRunCount(userId), before);
+  // Waiting does not bring back a deleted model.
+  db.prepare("DELETE FROM schedule_runs WHERE user_id = ?").run(userId);
+  const hopeless = store.addAgentSchedule(userId, { title: "Gone", instructions: "x", target: "chat", inMinutes: 0, modelId: "deleted" }, 1);
+  await runChatSchedule({ ...hopeless, userId });
+  assert.deepEqual([store.getAgentSchedule(userId, hopeless.id)?.enabled, store.getAgentSchedule(userId, hopeless.id)?.lastStatus], [false, "failed"]);
 });
 
 test("one account's backlog does not hide another's run; a lost plan empties the queue", async () => {

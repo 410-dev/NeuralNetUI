@@ -50,8 +50,9 @@ export async function pickModel(userId: string, input: { pinned?: string; wishes
   let found: ReturnType<typeof usable>;
   for (const wish of input.pinned ? [{ modelId: input.pinned }] : [...input.wishes ?? [], { modelId: prefs.defaultModelId }, ...others()]) if ((found = usable(wish))) break;
   if (!found && input.pinned) {
-    const name = config.models.find(model => model.id === input.pinned)?.name || input.pinned;
-    throw new Error(ko ? `고정한 모델(${name})을 지금 쓸 수 없습니다. 모델이 연결되어 있는지${input.agent ? "와 관리자가 에이전트에서 쓰도록 켰는지" : ""} 확인하거나 작업의 모델 고정을 바꿔 주세요.` : `The pinned model (${name}) is not available now. Check its connection${input.agent ? " and that an administrator opened it to the agent," : ""} or change the task's pinned model.`);
+    const pinned = config.models.find(model => model.id === input.pinned), name = pinned?.name || input.pinned;
+    // A model that was deleted will not come back by waiting; one that is only out of reach may.
+    throw Object.assign(new Error(ko ? `고정한 모델(${name})을 지금 쓸 수 없습니다. 모델이 연결되어 있는지${input.agent ? "와 관리자가 에이전트에서 쓰도록 켰는지" : ""} 확인하거나 작업의 모델 고정을 바꿔 주세요.` : `The pinned model (${name}) is not available now. Check its connection${input.agent ? " and that an administrator opened it to the agent," : ""} or change the task's pinned model.`), { lasting: !pinned });
   }
   if (!found && input.agent) throw new Error(ko ? "에이전트가 쓸 수 있는 모델이 없습니다. 이 계정이 숨긴 모델인지(설정 > 모델), 관리자가 현재 플랜의 모델에 \"에이전트에서 사용 가능\"을 켰는지 확인해 주세요." : "No model is available to the agent: every model it may use is hidden for this account (Settings > Models > Hide model), or an administrator has not switched on \"Usable by the agent\" for one on this plan.");
   if (!found) throw new Error(ko ? "이 계정이 쓸 수 있는 모델이 없습니다." : "No model is available to this account.");
@@ -72,8 +73,8 @@ const limitNotices = globalThis.neuralScheduleLimitNotices ??= new Map<string, n
 /** Checks a due (or hand-started) run. When it cannot start, the task and the person are dealt with here. */
 export async function prepareRun(task: ScheduledTask, options: { manual?: boolean; wishes: ModelWish[]; tell: TellPerson }): Promise<Prepared> {
   const { userId } = task, ko = korean(userId), agent = task.target !== "chat";
-  const refuse = (reason: "plan" | "rate" | "model", error: string): Prepared => {
-    refuseRun(task, reason, error, options);
+  const refuse = (reason: "plan" | "rate" | "model", error: string, lasting = reason === "plan"): Prepared => {
+    refuseRun(task, reason, error, lasting, options);
     return { refused: { reason, error } };
   };
   if (!planAgentAccess(userId).enabled) return refuse("plan", ko ? "현재 플랜에서는 예약 작업을 실행할 수 없습니다." : "The plan does not allow scheduled tasks.");
@@ -81,15 +82,15 @@ export async function prepareRun(task: ScheduledTask, options: { manual?: boolea
   try {
     assertRoomForChat(userId);
     return { picked: await pickModel(userId, { pinned: task.modelId, wishes: options.wishes, agent }) };
-  } catch (error) { return refuse("model", error instanceof Error ? error.message : String(error)); }
+  } catch (error) { return refuse("model", error instanceof Error ? error.message : String(error), (error as { lasting?: boolean }).lasting === true); }
 }
 
-function refuseRun(task: ScheduledTask, reason: "plan" | "rate" | "model", error: string, options: { manual?: boolean; tell: TellPerson }) {
+function refuseRun(task: ScheduledTask, reason: "plan" | "rate" | "model", error: string, lasting: boolean, options: { manual?: boolean; tell: TellPerson }) {
   const retries = task.deferCount ?? 0;
   // The person who pressed "Run now" reads the reason right there.
   const tell = (outcome: "failed" | "delayed", text: string) => { if (!options.manual && task.notify !== false) options.tell(outcome, text); };
   // A one-time task has no next slot, so a passing problem must not use it up: a late reminder beats none.
-  if (!options.manual && task.kind === "once" && reason !== "plan" && retries < MAX_RETRIES) {
+  if (!options.manual && task.kind === "once" && !lasting && retries < MAX_RETRIES) {
     deferAgentSchedule(task.id, RETRY_MS);
     recordScheduleOutcome(task.id, { status: "deferred", error });
     if (!retries) tell("delayed", korean(task.userId) ? `${error} 10분마다 다시 시도합니다.` : `${error} Trying again every 10 minutes.`);
