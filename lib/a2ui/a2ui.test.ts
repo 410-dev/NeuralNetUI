@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { BASIC_CATALOG_ID } from "./catalog.ts";
-import { a2uiSurfaces, interpolate, resolveString, runChecks, setAt, getAt } from "./runtime.ts";
+import { a2uiSurfaces, callFunction, interpolate, resolveString, runChecks, setAt, getAt } from "./runtime.ts";
 import { validateMessages } from "./validate.ts";
 import type { ToolEvent } from "../types.ts";
 
@@ -19,6 +19,13 @@ test("a complete A2UI v1.0 surface validates", () => {
   ]), {});
   assert.deepEqual(outcome.errors, []);
   assert.deepEqual(outcome.touched, ["s1"]);
+});
+
+test("numbers asked for with an impossible count of decimals are still written", () => {
+  const scope = { model: {}, scope: "", locale: "en-US" };
+  assert.equal(callFunction("formatNumber", { value: 1.5, decimals: 101 }, scope), "1.50000000000000000000");
+  assert.equal(callFunction("formatNumber", { value: 1.5, decimals: -3 }, scope), "2");
+  assert.equal(callFunction("formatNumber", { value: 1.5, decimals: "many" }, scope), "1.5");
 });
 
 test("validation explains unknown components, missing roots, dangling ids and v0.9 bindings", () => {

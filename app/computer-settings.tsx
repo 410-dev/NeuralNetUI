@@ -1,6 +1,6 @@
 "use client";
 
-import { AppWindow, Check, ChevronDown, Cookie, Copy, Link2, LoaderCircle, Monitor, Pencil, PlugZap, Save, ShieldCheck, Terminal, Trash2, Unplug, X } from "lucide-react";
+import { AppWindow, Check, ChevronDown, Cookie, Copy, Link2, LoaderCircle, Monitor, Pencil, PlugZap, Save, ShieldCheck, Terminal, Trash2, TriangleAlert, Unplug, X } from "lucide-react";
 import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { McpConnection, McpEntitlement } from "@/lib/types";
@@ -249,15 +249,17 @@ function DirectCard({ ko, connection, onChanged }: { ko: boolean; connection: Mc
 
 // ---- a computer someone else installed for this account
 
+type InviteInfo = { name: string; kind: ComputerKind; online: boolean; info?: ComputerInfo; installedBy?: { username: string; displayName: string } };
 function InviteCard({ ko, invite, onDone }: { ko: boolean; invite: string; onDone: (connected: boolean) => void }) {
-  const [computer, setComputer] = useState<{ name: string; kind: ComputerKind; online: boolean; info?: ComputerInfo }>(), [error, setError] = useState(""), [busy, setBusy] = useState(false);
-  useEffect(() => { void send<{ computer: { name: string; kind: ComputerKind; online: boolean; info?: ComputerInfo } }>(ko, "/api/computers/invite", "POST", { invite }).then(body => setComputer(body.computer)).catch(problem => setError(messageOf(problem))); }, [ko, invite]);
+  const [computer, setComputer] = useState<InviteInfo>(), [error, setError] = useState(""), [busy, setBusy] = useState(false);
+  useEffect(() => { void send<{ computer: InviteInfo }>(ko, "/api/computers/invite", "POST", { invite }).then(body => setComputer(body.computer)).catch(problem => setError(messageOf(problem))); }, [ko, invite]);
   const { toolbox } = useToolbox(ko), removed = (toolbox?.removed ?? []).filter(item => item.kind !== "user"), [choice, setChoice] = useState<Replacement | null>();
   async function accept() { setBusy(true); setError(""); try { await send(ko, "/api/computers/invite", "POST", { invite, accept: true, ...(choice ? { replaces: choice } : {}) }); onDone(true); } catch (problem) { setError(messageOf(problem)); setBusy(false); } }
   return <section className="vm-card computer-invite">
     <header><span className="mcp-connection-mark"><Link2 size={18} /></span><div><strong>{computer ? (ko ? "이 컴퓨터를 내 계정에 연결할까요?" : "Connect this computer to your account?") : error ? (ko ? "연결할 수 없습니다" : "This cannot be connected") : (ko ? "연결 링크를 확인하는 중" : "Checking the link")}</strong>
       {computer && <small><i className={`computer-dot ${computer.online ? "on" : ""}`} />{computer.name} · {kindName(computer.kind, ko)}{computer.info ? ` · ${describe(computer.info, ko).join(" · ")}` : ""}</small>}
-      {computer && <small>{ko ? "연결하면 내 채팅과 에이전트가 이 컴퓨터를 쓸 수 있습니다. 설치한 사람은 더 이상 이 화면에서 관리할 수 없습니다." : "Your chats and agent can then use this computer. The person who installed it can no longer manage it here."}</small>}</div></header>
+      {computer && <small>{computer.installedBy ? (ko ? `설치한 사람: ${computer.installedBy.displayName} (@${computer.installedBy.username}). ` : `Installed by ${computer.installedBy.displayName} (@${computer.installedBy.username}). `) : ""}{ko ? "연결하면 내 채팅과 에이전트가 이 컴퓨터를 쓸 수 있습니다." : "Your chats and agent can then use this computer."}</small>}
+      {computer && <small className="computer-invite-warning"><TriangleAlert size={13} />{ko ? "설치한 사람은 이 컴퓨터에서 하는 모든 일과 입력한 비밀번호를 계속 볼 수 있습니다. 믿는 사람이 보낸 링크일 때만 연결하세요." : "Whoever installed it may still see everything done on it, including passwords you enter. Connect it only if you trust the person who sent the link."}</small>}</div></header>
     {computer && <ReplaceChoice ko={ko} removed={removed} value={choice} onChange={setChoice} />}
     {error && <p className="settings-notice" role="alert">{error}</p>}
     <span className="vm-actions"><button type="button" className="secondary-button" onClick={() => onDone(false)}>{error ? (ko ? "닫기" : "Close") : (ko ? "나중에" : "Not now")}</button>{computer && <button type="button" className="save-button" disabled={busy || (removed.length > 0 && choice === undefined)} onClick={() => void accept()}>{busy ? <LoaderCircle size={14} className="spin" /> : <Check size={14} />}{ko ? "연결" : "Connect"}</button>}</span>

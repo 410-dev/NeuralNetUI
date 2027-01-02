@@ -67,13 +67,18 @@ export async function POST(request: Request) {
 
 export async function DELETE(request: Request) {
   try {
-    const user=requireUser(request);const body=await request.json().catch(()=>undefined) as {ids?:unknown[];filter?:{query?:unknown;inactiveHours?:unknown}}|undefined;
+    const user=requireUser(request);const body=await request.json().catch(()=>undefined) as {ids?:unknown[];filter?:{query?:unknown;inactiveHours?:unknown};expected?:unknown}|undefined;
     let ids:string[]=[];let deleted=0;
     if(Array.isArray(body?.ids)){ids=await deleteConversations([...new Set(body.ids.map(String))],user.id);deleted=ids.length;}
-    else if(body?.filter){ids=await deleteConversationsMatching(user.id,{query:String(body.filter.query||""),inactiveHours:Number(body.filter.inactiveHours||0)});deleted=ids.length;}
+    else if(body?.filter){
+      const filter={query:String(body.filter.query||""),inactiveHours:Number(body.filter.inactiveHours||0)};
+      // `expected` is the number of chats the person agreed to delete.
+      if(typeof body.expected==="number"&&(await listConversationsPage(user.id,{...filter,page:1,pageSize:1,state:"active"})).total!==body.expected)return NextResponse.json({error:"조건에 맞는 채팅 수가 그사이 바뀌었습니다. 목록을 확인하고 다시 시도해 주세요.",code:"changed"},{status:409});
+      ids=await deleteConversationsMatching(user.id,filter);deleted=ids.length;
+    }
     else {ids=(await listConversations(user.id)).map(item=>item.id);deleted=await deleteAllConversations(user.id);}
     await disposeConversationTools(user.id,ids);
-    return NextResponse.json({deleted});
+    return NextResponse.json({deleted,ids});
   }
   catch (error) { return conversationError(error, "대화를 삭제하지 못했습니다.", 500); }
 }

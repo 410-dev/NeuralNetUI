@@ -9,7 +9,7 @@ import { readApiResponse } from "@/lib/client-response";
 import { useModalFocus } from "@/lib/use-modal-focus";
 import { ScreenMessage, useComputerScreen } from "./computer-screen";
 import { copyText, describe, whenText } from "./computer-settings";
-import { sizeText } from "./disk-usage";
+import { sizeText } from "@/lib/size-text";
 
 type Dashboard = { connected: boolean; name?: string; enabled?: boolean; online?: boolean; outdated?: boolean; error?: string; computer?: Computer; usage?: ComputerUsage; calls?: ComputerCall[]; callsToday?: number };
 const REFRESH_MS = 5000;

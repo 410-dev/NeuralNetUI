@@ -8,7 +8,11 @@ function fingerprint(plan: UsagePlan) {
   return JSON.stringify({ name: name.trim(), servedModelIds, modelWeights, tokenLimits, storageQuotaBytes, trashQuotaBytes, mcpEnabled, maxMcpConnections, artifactHtmlEnabled, disabledToolIds: disabledToolIds || [], agentEnabled: agentEnabled === true, agentMinIntervalMinutes: agentMinIntervalMinutes || 30 });
 }
 
-/** Coalesces edits while serializing full-plan PUTs for each plan. */
+/**
+ * Coalesces edits while serializing full-plan PUTs for each plan. `normalize` is what a write leaves out of a plan
+ * (models hidden from the main interface): applied to every copy here, so a plan that still lists one is not taken for
+ * a changed one after each save.
+ */
 export class PlanAutosave {
   private readonly latest = new Map<string, UsagePlan>();
   private readonly saved = new Map<string, string>();
@@ -18,22 +22,24 @@ export class PlanAutosave {
   private readonly write: (draft: UsagePlan) => Promise<UsagePlan>;
   private readonly onChange: (event: PlanSaveEvent) => void;
   private readonly debounceMs: number;
+  private readonly normalize: (plan: UsagePlan) => UsagePlan;
 
-  constructor(write: (draft: UsagePlan) => Promise<UsagePlan>, onChange: (event: PlanSaveEvent) => void, debounceMs = 600) {
-    this.write = write; this.onChange = onChange; this.debounceMs = debounceMs;
+  constructor(write: (draft: UsagePlan) => Promise<UsagePlan>, onChange: (event: PlanSaveEvent) => void, debounceMs = 600, normalize: (plan: UsagePlan) => UsagePlan = plan => plan) {
+    this.write = write; this.onChange = onChange; this.debounceMs = debounceMs; this.normalize = normalize;
   }
 
   seed(plans: UsagePlan[]) {
-    for (const plan of plans) {
+    for (const plan of plans.map(this.normalize)) {
       this.saved.set(plan.id, fingerprint(plan));
       if (!this.latest.has(plan.id)) this.latest.set(plan.id, structuredClone(plan));
     }
   }
 
-  draftFor(plan: UsagePlan): UsagePlan { return structuredClone(this.latest.get(plan.id) || plan); }
+  draftFor(plan: UsagePlan): UsagePlan { return structuredClone(this.latest.get(plan.id) || this.normalize(plan)); }
 
-  edit(plan: UsagePlan) {
-    if (!plan.id || this.blocked.has(plan.id)) return;
+  edit(edited: UsagePlan) {
+    if (!edited.id || this.blocked.has(edited.id)) return;
+    const plan = this.normalize(edited);
     this.latest.set(plan.id, structuredClone(plan));
     this.clearTimer(plan.id);
     if (fingerprint(plan) === this.saved.get(plan.id) && !this.tails.has(plan.id)) return;
@@ -51,7 +57,7 @@ export class PlanAutosave {
       this.onChange({ id, state: "saving" });
       try {
         const result = await this.write(submitted);
-        this.saved.set(id, fingerprint(result));
+        this.saved.set(id, fingerprint(this.normalize(result)));
         if (this.blocked.has(id)) return;
         this.onChange({ id, state: fingerprint(this.latest.get(id)!) === this.saved.get(id) ? "saved" : "pending", plan: result });
       } catch (error) {

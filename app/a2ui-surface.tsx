@@ -13,7 +13,11 @@ import {
   getAt, joinPath, resolveBoolean, resolveNumber, resolveString, resolveValue, runChecks, setAt, isBinding,
   type A2uiComponent, type ActionMessage, type EvalScope, type Json, type SurfaceState,
 } from "@/lib/a2ui/runtime";
+import { withoutSecrets, withSurfaceSecrets } from "@/lib/a2ui/secrets";
+import { dropStored, formKey, readStored, writeStored } from "@/lib/browser-store";
 import type { ToolEvent } from "@/lib/types";
+import { ErrorBoundary } from "./error-boundary";
+import { isOwnMedia, RemoteMedia, RemoteMediaContext } from "./remote-media";
 import { useModalFocus } from "@/lib/use-modal-focus";
 
 /**
@@ -34,6 +38,8 @@ interface ConversationValue {
 }
 const ConversationContext = createContext<ConversationValue | null>(null);
 export const A2uiConversation = ConversationContext.Provider;
+/** The chat whose messages are drawn here, if one is. */
+export const useA2uiChatId = () => useContext(ConversationContext)?.conversationId;
 
 /** The card in the transcript for one render_ui call. */
 export function A2uiEventCard({ event }: { event: ToolEvent }) {
@@ -47,7 +53,7 @@ export function A2uiEventCard({ event }: { event: ToolEvent }) {
   if (!created.length) return <div className="a2ui-status a2ui-updated"><LayoutTemplate size={14} />{ko ? "위의 UI를 업데이트했습니다" : "Updated the UI above"}</div>;
   return <>{created.map(surface => surface.deleted
     ? <div key={surface.surfaceId} className="a2ui-status a2ui-updated"><LayoutTemplate size={14} />{ko ? "닫힌 UI" : "Closed UI"}</div>
-    : <A2uiSurfaceView key={surface.surfaceId} surface={surface} />)}</>;
+    : <ErrorBoundary key={surface.surfaceId} ko={ko} label={ko ? "생성된 UI" : "The generated UI"} resetKey={surface.revision}><A2uiSurfaceView surface={surface} /></ErrorBoundary>)}</>;
 }
 
 // ---------------------------------------------------------------- surface
@@ -66,29 +72,29 @@ interface SurfaceValue {
 const SurfaceContext = createContext<SurfaceValue | null>(null);
 const ModalTriggerContext = createContext<(() => void) | null>(null);
 
-function storageKey(conversationId: string, surfaceId: string) { return `nnui-a2ui:${conversationId}:${surfaceId}`; }
-
 function A2uiSurfaceView({ surface }: { surface: SurfaceState }) {
   const conversation = useContext(ConversationContext)!;
-  const key = storageKey(conversation.conversationId, surface.surfaceId);
+  const key = formKey(conversation.conversationId, surface.surfaceId);
   // The person's edits are kept per surface revision: when the agent changes the surface, its data model wins.
   const [model, setModel] = useState<Json>(() => {
-    try { const saved = JSON.parse(localStorage.getItem(key) || "null") as { revision: number; model: Json } | null; if (saved?.revision === surface.revision) return saved.model; } catch { /* storage may be unavailable */ }
+    try { const saved = JSON.parse(readStored(key) || "null") as { revision: number; model: Json } | null; if (saved?.revision === surface.revision) return withSurfaceSecrets(surface, saved.model); } catch { /* not readable: start afresh */ }
     return surface.dataModel;
   });
-  const lastRevision = useRef(surface.revision);
+  const lastRevision = useRef(surface.revision), edited = useRef(false);
   useEffect(() => {
     if (lastRevision.current === surface.revision) return;
-    lastRevision.current = surface.revision;
+    lastRevision.current = surface.revision; edited.current = false;
+    dropStored(key);
     setModel(surface.dataModel);
-  }, [surface.revision, surface.dataModel]);
-  useEffect(() => { try { localStorage.setItem(key, JSON.stringify({ revision: surface.revision, model })); } catch { /* ignore */ } }, [key, model, surface.revision]);
+  }, [key, surface.revision, surface.dataModel]);
+  // Only what the person typed is worth keeping, and never what a password field holds.
+  useEffect(() => { if (edited.current) writeStored(key, JSON.stringify({ revision: surface.revision, model: withoutSecrets(surface, model) }), conversation.conversationId); }, [key, model, surface.revision]);
   const [touched, setTouched] = useState<Set<string>>(() => new Set());
   const locale = conversation.ko ? "ko-KR" : "en-US";
 
   const value: SurfaceValue = {
     surface, model, touched, disabled: conversation.disabled || !conversation.onAction, ko: conversation.ko, locale,
-    setValue: (path, next) => setModel(current => setAt(current, path, next)),
+    setValue: (path, next) => { edited.current = true; setModel(current => setAt(current, path, next)); },
     touch: id => setTouched(current => current.has(id) ? current : new Set(current).add(id)),
     fire(component, scope) {
       const action = component.action as { event?: { name: string; userMessage?: unknown; context?: Record<string, unknown> }; functionCall?: { "@call": string; args?: Record<string, unknown> } } | undefined;
@@ -150,17 +156,40 @@ function Children({ value, scope, depth, weighted }: { value: unknown; scope: Ev
 const JUSTIFY: Record<string, CSSProperties["justifyContent"]> = { start: "flex-start", center: "center", end: "flex-end", spaceBetween: "space-between", spaceAround: "space-around", spaceEvenly: "space-evenly", stretch: "stretch" };
 const ALIGN: Record<string, CSSProperties["alignItems"]> = { start: "flex-start", center: "center", end: "flex-end", stretch: "stretch" };
 
+/**
+ * Media at the address a component names. One put together from the form's data would carry what the person types to
+ * another server. New surfaces with one are refused (lib/a2ui/validate.ts); chats stored before that are still drawn.
+ */
+function Media({ address, url, kind, children }: { address: unknown; url: string; kind: "image" | "video" | "audio"; children: ReactNode }) {
+  const { auto } = useContext(RemoteMediaContext), { ko } = useContext(SurfaceContext)!;
+  if (typeof address !== "string") return <span className="remote-media refused"><CircleAlert size={16} aria-hidden="true" /><span>{ko ? "입력값으로 주소를 만드는 미디어라 표시하지 않았습니다." : "Not shown: this media's address is built from what is entered here."}</span></span>;
+  return <RemoteMediaContext.Provider value={{ auto, ko }}><RemoteMedia url={url} kind={kind}>{children}</RemoteMedia></RemoteMediaContext.Provider>;
+}
+
+function A2Video({ component, scope }: { component: A2uiComponent; scope: EvalScope }) {
+  const { auto } = useContext(RemoteMediaContext);
+  const url = resolveString(component.url, scope), poster = resolveString(component.posterUrl, scope);
+  if (!/^https?:/i.test(url)) return null;
+  // The poster is a request of its own: only from a host the person let in with the video, or where nothing waits.
+  let sameHost = false; try { sameHost = new URL(poster).host === new URL(url).host; } catch { /* no poster */ }
+  const allowed = poster && (isOwnMedia(poster) || typeof component.posterUrl === "string" && (auto || sameHost));
+  return <Media address={component.url} url={url} kind="video"><video className="a2ui-media" src={url} poster={allowed ? poster : undefined} controls playsInline preload="metadata" /></Media>;
+}
+
 function renderComponent(component: A2uiComponent, scope: EvalScope, depth: number): ReactNode {
   switch (component.component) {
     case "Text": return <A2Text component={component} scope={scope} />;
     case "Image": {
       const url = resolveString(component.url, scope);
       if (!/^(https?:|data:image\/)/i.test(url)) return null;
-      return <img className={`a2ui-image ${String(component.variant || "mediumFeature")}`} style={{ objectFit: component.fit === "scaleDown" ? "scale-down" : (component.fit as CSSProperties["objectFit"]) || "cover" }} src={url} alt={resolveString(component.description, scope)} loading="lazy" />;
+      return <Media address={component.url} url={url} kind="image"><img className={`a2ui-image ${String(component.variant || "mediumFeature")}`} style={{ objectFit: component.fit === "scaleDown" ? "scale-down" : (component.fit as CSSProperties["objectFit"]) || "cover" }} src={url} alt={resolveString(component.description, scope)} loading="lazy" /></Media>;
     }
     case "Icon": return <A2Icon value={component.name} scope={scope} />;
-    case "Video": { const url = resolveString(component.url, scope); return /^https?:/i.test(url) ? <video className="a2ui-media" src={url} poster={resolveString(component.posterUrl, scope) || undefined} controls playsInline preload="metadata" /> : null; }
-    case "AudioPlayer": { const url = resolveString(component.url, scope); return /^https?:/i.test(url) ? <A2Audio url={url} description={component.description !== undefined ? resolveString(component.description, scope) : ""} /> : null; }
+    case "Video": return <A2Video component={component} scope={scope} />;
+    case "AudioPlayer": {
+      const url = resolveString(component.url, scope);
+      return /^https?:/i.test(url) ? <Media address={component.url} url={url} kind="audio"><A2Audio url={url} description={component.description !== undefined ? resolveString(component.description, scope) : ""} /></Media> : null;
+    }
     case "Row": case "Column": return <div className={`a2ui-${component.component === "Row" ? "row" : "column"}`} style={{ justifyContent: JUSTIFY[String(component.justify || "start")], alignItems: ALIGN[String(component.align || "stretch")] }}><Children value={component.children} scope={scope} depth={depth} weighted /></div>;
     case "List": return <div className={`a2ui-list ${component.direction === "horizontal" ? "horizontal" : ""}`} style={{ alignItems: ALIGN[String(component.align || "stretch")] }}><Children value={component.children} scope={scope} depth={depth} /></div>;
     case "Card": return <div className="a2ui-card"><Node id={String(component.child)} scope={scope} depth={depth + 1} /></div>;

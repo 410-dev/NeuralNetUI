@@ -53,3 +53,17 @@ test("cancel waits for the active save and prevents queued writes before deletio
   await Promise.all([first, second, cancelled]);
   assert.deepEqual(writes, ["Second"]);
 });
+
+test("a plan that lists a hidden model is saved once per edit and not written again on closing", async () => {
+  const withoutHidden = (value: UsagePlan) => ({ ...value, servedModelIds: value.servedModelIds.filter(id => id !== "hidden") });
+  const writes: string[][] = []; const states: string[] = [];
+  const autosave = new PlanAutosave(async draft => { writes.push(draft.servedModelIds); return draft; }, event => states.push(event.state), 1000, withoutHidden);
+  const stored = { ...plan("First"), servedModelIds: ["a", "hidden"] };
+  autosave.seed([stored]);
+  autosave.edit(autosave.draftFor(stored)); await autosave.flushAll();
+  assert.deepEqual(writes, [], "opening the plan writes nothing");
+  autosave.edit({ ...stored, name: "Second" }); await autosave.flush("plan-1");
+  assert.equal(states.at(-1), "saved");
+  await autosave.flushAll();
+  assert.deepEqual(writes, [["a"]]);
+});

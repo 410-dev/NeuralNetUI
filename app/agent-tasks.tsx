@@ -1,14 +1,19 @@
 "use client";
 
-import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import { createContext, memo, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { ArrowUp, Check, ChevronDown, ChevronLeft, ChevronRight, CircleAlert, CircleCheck, CircleDashed, CircleDot, CircleSlash, Circle, LoaderCircle, MessageCircle, MessagesSquare, Repeat, Square, Timer, Undo2, Wrench, X } from "lucide-react";
-import { choicePrefix, readChoice, readThreadNotice, suggestionOf } from "@/lib/agent/choice";
+import { choicePrefix, questionOf, readChoice, readThreadNotice, suggestionOf } from "@/lib/agent/choice";
+import { readApiResponse } from "@/lib/client-response";
 import type { StoredMessage, ToolEvent } from "@/lib/types";
 import type { AgentScheduleView } from "./agent-panel";
 import { Collapse, motionClass, useSlidingThumb, type Motion } from "./motion";
+import { ErrorBoundary } from "./error-boundary";
+import { markdownMedia } from "./markdown-media";
 import { ProviderFailureCard } from "./provider-failure-card";
+import { timingWords } from "./scheduled-tasks";
+import { ToolApprovalCard } from "./tool-approval";
 
 /** A run on the task board, as GET /api/agent lists it. */
 export type AgentTaskView = {
@@ -79,10 +84,9 @@ function useNow(interval = 30_000) {
 
 async function api<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, { cache: "no-store", ...init, headers: { "Content-Type": "application/json", ...init?.headers } });
-  const body = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(body.error || `Request failed (${response.status})`);
-  return body as T;
+  return readApiResponse<T>(response);
 }
+const messageOf = (error: unknown) => error instanceof Error ? error.message : String(error);
 
 /** Sends the person's reply into a task's own session. */
 export async function replyToTask(runId: string, content: string, contextPrefix?: string) {
@@ -139,12 +143,14 @@ export function ThreadChip({ runId, title, fallbackState }: { runId?: string; ti
 
 /**
  * A suggestion card: a question, an optional reason and up to four answers. Once answered it shows the answer; a
- * card that can no longer be answered shows its options disabled.
+ * card that can no longer be answered shows its options disabled. `onChoose` may resolve false when the answer did
+ * not get through: the options come back.
  */
-export function ChoiceCard({ ko, title, body, options, answered, disabled, onChoose, compact = false }: { ko: boolean; title: string; body?: string; options: string[]; answered?: string; disabled?: boolean; onChoose?: (label: string) => void; compact?: boolean }) {
+export function ChoiceCard({ ko, title, body, options, answered, disabled, onChoose, compact = false }: { ko: boolean; title: string; body?: string; options: string[]; answered?: string; disabled?: boolean; onChoose?: (label: string) => void | Promise<boolean>; compact?: boolean }) {
   const [sent, setSent] = useState<string>();
   const [hidden, setHidden] = useState(false);
   const chosen = answered ?? sent;
+  const choose = async (option: string) => { setSent(option); if (await onChoose?.(option) === false) setSent(undefined); };
   const dismissed = hidden && !chosen;
   return <>
     <Collapse open={!dismissed} className="choice-card-collapse"><section className={`choice-card ${compact ? "compact" : ""} ${chosen ? "answered" : ""}`} aria-label={title}>
@@ -152,7 +158,7 @@ export function ChoiceCard({ ko, title, body, options, answered, disabled, onCho
       {body && <p>{body}</p>}
       {chosen
         ? <div key="answer" className="choice-card-answer"><Check size={14} />{chosen}</div>
-        : <div key="options" className={`choice-card-options count-${Math.min(options.length, 4)}`}>{options.map((option, index) => <button key={option} type="button" className={index === 0 ? "primary" : ""} disabled={disabled || !onChoose} onClick={() => { setSent(option); onChoose?.(option); }}>{option}</button>)}</div>}
+        : <div key="options" className={`choice-card-options count-${Math.min(options.length, 4)}`}>{options.map((option, index) => <button key={option} type="button" className={index === 0 ? "primary" : ""} disabled={disabled || !onChoose} onClick={() => void choose(option)}>{option}</button>)}</div>}
     </section></Collapse>
     {dismissed && <button type="button" className="choice-card-restore" onClick={() => setHidden(false)}>{ko ? "제안 다시 보기" : "Show suggestion"}</button>}
   </>;
@@ -180,7 +186,10 @@ export function TaskNotice({ message, children }: { message: StoredMessage; chil
   return <>
     <ThreadChip runId={runId} title={parsed?.title || ""} fallbackState={parsed?.state} />
     {children(parsed ? parsed.body : message.content)}
-    {open && task.question!.options?.length ? <ChoiceCard ko={ko} title={task.question!.text} options={task.question!.options} answered={thread?.answers.get(task.id)} onChoose={label => { setError(""); void replyToTask(task.id, label, choicePrefix(task.id, label)).then(() => thread?.changed(), caught => setError(caught.message)); }} /> : null}
+    {open && task.question!.options?.length ? <ChoiceCard ko={ko} title={task.question!.text} options={task.question!.options} answered={thread?.answers.get(task.id)} onChoose={async label => {
+      setError("");
+      try { await replyToTask(task.id, label, choicePrefix(task.id, label)); thread?.changed(); return true; } catch (caught) { setError(messageOf(caught)); return false; }
+    }} /> : null}
     {error && <p className="task-inline-error">{error}</p>}
   </>;
 }
@@ -237,7 +246,7 @@ export function AgentTasksView({ ko, tasks, schedules, selectedId, onSelect, onO
       {tab === "scheduled"
         ? schedules.length ? <ul className="task-list">{schedules.map(item => <li key={item.id}><button type="button" className={`task-row ${item.enabled ? "" : "off"}`} onClick={() => onOpenSchedule(item.id)}>
             <span className="task-status-icon scheduled" aria-hidden="true">{item.kind === "recurring" ? <Repeat size={17} /> : <Timer size={17} />}</span>
-            <span className="task-row-text"><strong>{item.title}</strong><small>{item.kind === "recurring" ? (ko ? `${interval(item.intervalMinutes || 0, ko)}마다` : `Every ${interval(item.intervalMinutes || 0, ko)}`) : (ko ? "한 번" : "Once")}{item.enabled && item.nextRunAt ? ` · ${ko ? "다음" : "next"} ${new Date(item.nextRunAt).toLocaleString(ko ? "ko-KR" : "en-US", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}` : item.enabled ? "" : ` · ${ko ? "일시 중지" : "paused"}`}</small></span>
+            <span className="task-row-text"><strong>{item.title}</strong><small>{item.kind === "recurring" ? timingWords(item, ko) : (ko ? "한 번" : "Once")}{item.enabled && item.nextRunAt ? ` · ${ko ? "다음" : "next"} ${new Date(item.nextRunAt).toLocaleString(ko ? "ko-KR" : "en-US", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}` : item.enabled ? "" : ` · ${ko ? "일시 중지" : "paused"}`}</small></span>
             <ChevronRight size={15} className="task-row-chevron" />
           </button></li>)}</ul> : <p className="task-empty">{ko ? "예약된 작업이 없습니다. 채팅에서 \"매일 아침 메일 확인해 줘\"처럼 부탁해 보세요." : "Nothing scheduled. Ask in the chat, e.g. \"check my mail every morning\"."}</p>
         : tab === "attention"
@@ -247,14 +256,12 @@ export function AgentTasksView({ ko, tasks, schedules, selectedId, onSelect, onO
     </div></div>
   </div>;
   const index = selected ? order.findIndex(task => task.id === selected.id) : -1;
-  const detail = selected ? <TaskDetail key={selected.id} motion={motion} ko={ko} task={selected} wide={wide} position={index >= 0 ? { index, total: order.length } : undefined}
-    onBack={() => select(undefined, "back")} onStep={step => { const next = order[index + step]; if (next) select(next.id, step > 0 ? "next" : "prev"); }} onOpenChat={() => onOpenChat(selected.id)} onChanged={onChanged} /> : null;
+  const detail = selected ? <ErrorBoundary key={selected.id} ko={ko} label={ko ? "이 작업" : "This task"} resetKey={selected.updatedAt}><TaskDetail key={selected.id} motion={motion} ko={ko} task={selected} wide={wide} position={index >= 0 ? { index, total: order.length } : undefined}
+    onBack={() => select(undefined, "back")} onStep={step => { const next = order[index + step]; if (next) select(next.id, step > 0 ? "next" : "prev"); }} onOpenChat={() => onOpenChat(selected.id)} onChanged={onChanged} /></ErrorBoundary> : null;
   // On a phone the list and a task take the screen in turn; going back slides the list in from the left.
   if (!wide) return <div className="task-board narrow">{detail ?? <div key="list" className={`task-board-list-shell ${motion === "back" ? "motion-back" : ""}`}>{list}</div>}</div>;
   return <div className="task-board wide">{list}<div className="task-board-detail">{detail ?? <div className="task-empty center"><MessagesSquare size={22} /><p>{ko ? "작업을 고르면 진행 상황과 대화가 여기에 표시됩니다." : "Pick a task to see its progress and thread."}</p></div>}</div></div>;
 }
-
-const interval = (minutes: number, ko: boolean) => minutes % 1440 === 0 ? (ko ? `${minutes / 1440}일` : `${minutes / 1440} d`) : minutes % 60 === 0 ? (ko ? `${minutes / 60}시간` : `${minutes / 60} h`) : (ko ? `${minutes}분` : `${minutes} min`);
 
 type RunDetailBody = { run: AgentTaskView; conversation: { id: string; branches: Array<{ messages: StoredMessage[] }> } | null };
 
@@ -269,7 +276,7 @@ function TaskDetail({ ko, task, wide, position, onBack, onStep, onOpenChat, onCh
   const [instructionsOpen, setInstructionsOpen] = useState(false);
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useState(""), [unread, setUnread] = useState("");
   const now = useNow(15_000);
   const scroller = useRef<HTMLDivElement>(null);
   const run = data?.run ?? task;
@@ -277,26 +284,49 @@ function TaskDetail({ ko, task, wide, position, onBack, onStep, onOpenChat, onCh
   const live = run.status === "queued" || run.status === "running" || run.status === "waiting";
   // The board's copy changes with every poll; reading the thread again then keeps it current.
   const stamp = `${task.status}:${task.updatedAt}`;
+  const [connected, setConnected] = useState(false);
   useEffect(() => {
-    let stop = false;
-    const load = () => api<RunDetailBody>(`/api/agent/runs/${task.id}`).then(body => { if (!stop) setData(body); }).catch(caught => { if (!stop) setError(caught.message); });
+    let stop = false, reading = false;
+    const load = async () => {
+      if (reading) return;
+      reading = true;
+      try { const body = await api<RunDetailBody>(`/api/agent/runs/${task.id}`); if (!stop) { setData(body); setUnread(""); } }
+      catch (caught) { if (!stop) setUnread(messageOf(caught)); } finally { reading = false; }
+    };
     void load();
-    const timer = live ? window.setInterval(load, 3000) : undefined;
+    // The whole thread is read again only while its stream is not there to follow, and while somebody can see it.
+    const timer = live && !connected ? window.setInterval(() => { if (!document.hidden) void load(); }, 3000) : undefined;
     return () => { stop = true; if (timer) window.clearInterval(timer); };
-  }, [task.id, stamp, live]);
+  }, [task.id, stamp, live, connected]);
   useEffect(() => {
     // A working task's reply streams from its chat job; a stopped one reads the saved transcript.
     if (!live || !run.conversationId) { setStreamed(undefined); return; }
-    const controller = new AbortController();
+    const controller = new AbortController(), { signal } = controller;
+    const follow = async () => {
+      const response = await fetch(`/api/chat/${run.conversationId}`, { signal, cache: "no-store" });
+      if (!response.ok || !response.body) return;
+      setConnected(true);
+      const reader = response.body.getReader(); const decoder = new TextDecoder(); let buffer = "";
+      for (;;) {
+        const { value, done } = await reader.read(); if (done) break;
+        buffer += decoder.decode(value, { stream: true }); const records = buffer.split(/\r?\n\r?\n/); buffer = records.pop() || "";
+        // Each record holds the whole message: of those that came together only the last is worth drawing.
+        for (const record of records.reverse()) {
+          const line = record.split(/\r?\n/).find(item => item.startsWith("data:")); if (!line) continue;
+          try { const { message } = JSON.parse(line.slice(5)); if (message) { setStreamed(message); break; } } catch { /* partial */ }
+        }
+      }
+    };
     void (async () => {
-      try {
-        const response = await fetch(`/api/chat/${run.conversationId}`, { signal: controller.signal, cache: "no-store" });
-        if (!response.ok || !response.body) return;
-        const reader = response.body.getReader(); const decoder = new TextDecoder(); let buffer = "";
-        for (;;) { const { value, done } = await reader.read(); if (done) break; buffer += decoder.decode(value, { stream: true }); const records = buffer.split(/\r?\n\r?\n/); buffer = records.pop() || ""; for (const record of records) { const line = record.split(/\r?\n/).find(item => item.startsWith("data:")); if (!line) continue; try { setStreamed(JSON.parse(line.slice(5)).message); } catch { /* partial */ } } }
-      } catch { /* closed */ }
+      // A task may be open before its job has started, and a connection may drop: try again for as long as it runs.
+      while (!signal.aborted) {
+        await follow().catch(() => undefined);
+        if (signal.aborted) return;
+        setConnected(false);
+        await new Promise(resolve => window.setTimeout(resolve, 3000));
+      }
     })();
-    return () => controller.abort();
+    return () => { controller.abort(); setConnected(false); };
   }, [live, run.conversationId]);
   const saved = data?.conversation?.branches[0]?.messages || [];
   const messages = streamed ? [...saved.filter(message => message.id !== streamed.id), streamed] : saved;
@@ -313,18 +343,26 @@ function TaskDetail({ ko, task, wide, position, onBack, onStep, onOpenChat, onCh
   const steps = run.steps ?? [];
   const current = steps[steps.length - 1];
   const reply = async (text: string, prefix?: string) => {
-    if (!text.trim() || sending) return;
+    if (!text.trim() || sending) return false;
     setSending(true); setError("");
-    try { await replyToTask(run.id, text.trim(), prefix); setDraft(""); onChanged(); }
-    catch (caught) { setError(caught instanceof Error ? caught.message : String(caught)); }
+    try { await replyToTask(run.id, text.trim(), prefix); setDraft(""); onChanged(); return true; }
+    catch (caught) { setError(messageOf(caught)); return false; }
     finally { setSending(false); }
   };
-  const act = async (action: "acknowledge" | "reopen" | "cancel") => { setError(""); try { await runAction(action, run.id); onChanged(); } catch (caught) { setError(caught instanceof Error ? caught.message : String(caught)); } };
-  const decide = async (eventId: string, decision: "approve" | "reject") => {
-    if (!run.conversationId) return;
-    await fetch(`/api/chat/${run.conversationId}/input`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ toolCallId: eventId, value: { decision } }) }).catch(() => undefined);
-    onChanged();
+  const act = async (action: "acknowledge" | "reopen" | "cancel") => { setError(""); try { await runAction(action, run.id); onChanged(); } catch (caught) { setError(messageOf(caught)); } };
+  /** An answer to the run's job; resolves false when it did not get through. */
+  const tellJob = async (path: "input" | "tool-cancel", body: object) => {
+    setError("");
+    try { await api(`/api/chat/${run.conversationId}/${path}`, { method: "POST", body: JSON.stringify(body) }); return true; }
+    catch (caught) { setError(messageOf(caught)); return false; }
   };
+  // The turns below are drawn once and stay; what they call is always the newest.
+  const calls = useRef({ reply, tellJob, onChanged }); calls.current = { reply, tellJob, onChanged };
+  const choose = useCallback((label: string) => calls.current.reply(label, choicePrefix(task.id, label)), [task.id]);
+  const decide = useCallback(async (eventId: string, decision: "approve" | "reject") => { const done = await calls.current.tellJob("input", { toolCallId: eventId, value: { decision } }); calls.current.onChanged(); return done; }, []);
+  const cancelTool = useCallback((eventId: string) => void calls.current.tellJob("tool-cancel", { toolCallId: eventId }), []);
+  // Long-finished work keeps its result; what was said on the way is deleted after a while.
+  const cleared = Boolean(data && !data.conversation && !live && run.startedAt);
   const reviewable = phase === "review" || phase === "failed";
   return <article className={`task-detail ${motionClass(motion === "back" ? "none" : motion)}`}>
     <header className="task-detail-bar">
@@ -350,30 +388,31 @@ function TaskDetail({ ko, task, wide, position, onBack, onStep, onOpenChat, onCh
         {steps.length > 1 && <li className="task-steps-earlier"><Collapse open={stepsOpen}><ol>{steps.slice(0, -1).map((step, index) => <li key={index} className="task-step done"><CircleCheck size={15} /><span>{step.title}</span></li>)}</ol></Collapse></li>}
         <li key={current.title} className={`task-step current ${phase}`}>{live ? <LoaderCircle size={15} className="spin" /> : phase === "input" || phase === "approval" ? <CircleDot size={15} /> : phase === "failed" ? <CircleAlert size={15} /> : <CircleCheck size={15} />}<span>{current.title}</span></li>
       </ol>}
-      {!data && !error && <p className="task-empty"><LoaderCircle size={15} className="spin" /></p>}
+      {!data && !unread && <p className="task-empty"><LoaderCircle size={15} className="spin" /></p>}
       {instructions && <div className="task-instructions"><button type="button" aria-expanded={instructionsOpen} onClick={() => setInstructionsOpen(value => !value)}><ChevronRight size={14} className={instructionsOpen ? "open" : ""} />{ko ? "맡긴 내용" : "Instructions"}</button><Collapse open={instructionsOpen}><div className="task-bubble-text">{(run.instructions || instructions.content).replace(/^\[[^\]]*\]\n/, "")}</div></Collapse></div>}
       <div className="task-thread">
         {thread.map(message => message.role === "user"
           ? <div key={message.id} className="task-bubble user"><div className="task-bubble-text">{message.content}</div></div>
-          : <AssistantTurn key={message.id} ko={ko} message={message} answer={answerAfter(thread, message.id)} open={phase === "input" && message.id === thread[thread.length - 1]?.id} busy={sending} onChoose={label => void reply(label, choicePrefix(run.id, label))} onDecide={decide} runConversation={run.conversationId} />)}
+          : <AssistantTurn key={message.id} ko={ko} message={message} answer={answerAfter(thread, message.id)} open={phase === "input" && message.id === thread[thread.length - 1]?.id} busy={sending} onChoose={choose} onDecide={decide} onCancelTool={cancelTool} />)}
+        {cleared && <p className="task-empty">{ko ? "오래된 작업이라 대화 기록은 지워졌습니다. 결과는 남아 있습니다." : "This task is old, so its transcript was deleted. Its result is kept."}</p>}
+        {cleared && run.result && <div className="task-bubble"><div className="task-bubble-text markdown-body"><ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownMedia}>{run.result}</ReactMarkdown></div></div>}
         {live && !streamed?.content && <div className="task-working"><LoaderCircle size={15} className="spin" />{current?.title || (ko ? "작업 중" : "Working")}</div>}
         {run.error && phase !== "working" && <p className="task-inline-error">{run.error}</p>}
       </div>
       {reviewable && <button type="button" className="task-done-button" onClick={() => void act("acknowledge")}><Check size={15} />{ko ? "완료로 표시" : "Mark as done"}</button>}
     </div>
-    {error && <p className="task-inline-error floating">{error}</p>}
+    {(error || unread) && <p className="task-inline-error floating" role="alert">{error || unread}</p>}
     <form className="task-reply" onSubmit={event => { event.preventDefault(); void reply(draft); }}>
-      <textarea rows={1} value={draft} disabled={live || sending || !run.conversationId} placeholder={live ? (ko ? "작업이 끝나거나 질문하면 답장할 수 있어요" : "You can reply when the task stops or asks") : (ko ? "작업에 답장하세요" : "Reply to the task")} onChange={event => setDraft(event.target.value)} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void reply(draft); } }} />
+      <textarea rows={1} value={draft} disabled={live || sending || cleared || !run.conversationId} placeholder={cleared ? (ko ? "기록이 지워진 작업에는 답장할 수 없습니다" : "A task without its transcript cannot be answered") : live ? (ko ? "작업이 끝나거나 질문하면 답장할 수 있어요" : "You can reply when the task stops or asks") : (ko ? "작업에 답장하세요" : "Reply to the task")} onChange={event => setDraft(event.target.value)} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void reply(draft); } }} />
       {live
         ? <button type="button" className="task-send stop" onClick={() => void act("cancel")} aria-label={ko ? "작업 중지" : "Stop the task"} title={ko ? "작업 중지" : "Stop the task"}><Square size={13} /></button>
-        : <button type="submit" className="task-send" disabled={!draft.trim() || sending || !run.conversationId} aria-label={ko ? "보내기" : "Send"}>{sending ? <LoaderCircle size={16} className="spin" /> : <ArrowUp size={17} />}</button>}
+        : <button type="submit" className="task-send" disabled={!draft.trim() || sending || cleared || !run.conversationId} aria-label={ko ? "보내기" : "Send"}>{sending ? <LoaderCircle size={16} className="spin" /> : <ArrowUp size={17} />}</button>}
     </form>
   </article>;
 }
 
 const HIDDEN_TOOLS = new Set(["set_progress"]);
 
-/** One subagent reply in a task's thread: its text as a bubble, its question as a card, and a compact list of what it used. */
 /** What the person replied right after a subagent reply (the answer to its question). */
 function answerAfter(thread: StoredMessage[], id: string) {
   const index = thread.findIndex(message => message.id === id);
@@ -381,23 +420,33 @@ function answerAfter(thread: StoredMessage[], id: string) {
   return next?.role === "user" ? readChoice(next.contextPrefix)?.label ?? next.content : undefined;
 }
 
-function AssistantTurn({ ko, message, answer, open, busy, onChoose, onDecide, runConversation }: { ko: boolean; message: StoredMessage; answer?: string; open: boolean; busy: boolean; onChoose: (label: string) => void; onDecide: (eventId: string, decision: "approve" | "reject") => void; runConversation?: string }) {
+type TurnProps = {
+  ko: boolean; message: StoredMessage; answer?: string; open: boolean; busy: boolean;
+  onChoose: (label: string) => Promise<boolean>; onDecide: (eventId: string, decision: "approve" | "reject") => Promise<boolean>; onCancelTool: (eventId: string) => void;
+};
+/** One subagent reply in a task's thread; one that cannot be drawn leaves the others alone. */
+function AssistantTurn(props: TurnProps) {
+  return <ErrorBoundary ko={props.ko} label={props.ko ? "이 메시지" : "This message"} resetKey={`${props.message.id}:${props.message.toolEvents?.length}`}><TurnBody {...props} /></ErrorBoundary>;
+}
+
+/** Its text as a bubble, its question as a card, and a compact list of what it used. Drawn again only when it changed. */
+const TurnBody = memo(function TurnBody({ ko, message, answer, open, busy, onChoose, onDecide, onCancelTool }: TurnProps) {
   const events = (message.toolEvents || []).filter(event => !HIDDEN_TOOLS.has(event.name));
   const questions = events.filter(event => event.name === "request_input");
   const waiting = events.filter(event => event.status === "waiting");
   const used = events.filter(event => event.name !== "request_input" && event.status !== "waiting");
   const [toolsOpen, setToolsOpen] = useState(false);
-  const cancelTool = async (id: string) => { if (runConversation) await api(`/api/chat/${runConversation}/tool-cancel`, { method: "POST", body: JSON.stringify({ toolCallId: id }) }).catch(() => undefined); };
   return <>
     {used.length > 0 && <div className="task-tools"><button type="button" onClick={() => setToolsOpen(value => !value)} aria-expanded={toolsOpen}><Wrench size={13} />{ko ? `도구 ${used.length}개 사용` : `${used.length} tool calls`}<ChevronDown size={13} className={toolsOpen ? "open" : ""} /></button>
-      <Collapse open={toolsOpen}><ul>{used.map(event => <li key={event.id}><code>{event.name}</code><em>{event.status}</em>{event.status === "calling" && <button type="button" onClick={() => void cancelTool(event.id)}><X size={11} />{ko ? "취소" : "Cancel"}</button>}</li>)}</ul></Collapse></div>}
-    {waiting.map(event => <div key={event.id} className="task-approval"><span><code>{event.name}</code>{ko ? " 도구를 써도 될까요?" : " — may the task use this tool?"}</span><button type="button" className="secondary-button" onClick={() => onDecide(event.id, "reject")}>{ko ? "거절" : "Reject"}</button><button type="button" className="save-button" onClick={() => onDecide(event.id, "approve")}>{ko ? "승인" : "Approve"}</button></div>)}
+      <Collapse open={toolsOpen}><ul>{used.map(event => <li key={event.id}><code>{event.name}</code><em>{event.status}</em>{event.status === "calling" && <button type="button" onClick={() => onCancelTool(event.id)}><X size={11} />{ko ? "취소" : "Cancel"}</button>}</li>)}</ul></Collapse></div>}
+    {/* Nobody watched this work: what each call will do is shown unfolded before the decision. */}
+    {waiting.map(event => <ToolApprovalCard key={event.id} ko={ko} event={event} open onDecide={decision => onDecide(event.id, decision)} />)}
     <ProviderFailureCard failures={message.providerFailures} locale={ko ? "ko" : "en"} answered={Boolean(message.content || message.toolEvents?.length)} />
-    {message.content && <div className="task-bubble"><div className="task-bubble-text markdown-body"><ReactMarkdown remarkPlugins={[remarkGfm]}>{message.content}</ReactMarkdown></div></div>}
+    {message.content && <div className="task-bubble"><div className="task-bubble-text markdown-body"><ReactMarkdown remarkPlugins={[remarkGfm]} components={markdownMedia}>{message.content}</ReactMarkdown></div></div>}
     {questions.map(event => {
-      const args = event.arguments as { question?: string; options?: string[] } | undefined;
-      if (!args?.question) return null;
-      return <ChoiceCard key={event.id} ko={ko} title={args.question} options={args.options?.length ? args.options : []} answered={open ? undefined : answer} disabled={busy || !open} onChoose={open && args.options?.length ? onChoose : undefined} compact />;
+      const asked = questionOf(event.arguments);
+      if (!asked) return null;
+      return <ChoiceCard key={event.id} ko={ko} title={asked.question} options={asked.options} answered={open ? undefined : answer} disabled={busy || !open} onChoose={open && asked.options.length ? onChoose : undefined} compact />;
     })}
   </>;
-}
+});

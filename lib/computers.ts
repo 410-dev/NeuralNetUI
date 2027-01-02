@@ -136,7 +136,8 @@ const byInvite = (invite: unknown) => db.prepare("SELECT * FROM computers WHERE 
 export function inviteInfo(invite: unknown) {
   const row = byInvite(invite);
   if (!row) throw new ComputerError("이 연결 링크는 만료되었거나 이미 사용되었습니다. 링크를 보낸 사람에게 새 링크를 요청해 주세요.", 404);
-  return { id: row.id, name: row.name, kind: row.kind, online: computerOnline(row.id), info: parseInfo(row.info) };
+  const creator = row.created_by ? db.prepare("SELECT username, display_name FROM users WHERE id = ?").get(row.created_by) as { username: string; display_name: string } | undefined : undefined;
+  return { id: row.id, name: row.name, kind: row.kind, online: computerOnline(row.id), info: parseInfo(row.info), ...(creator ? { installedBy: { username: creator.username, displayName: creator.display_name } } : {}) };
 }
 /** A replacement chosen earlier is dropped when that tool is gone by now; the computer still connects. */
 function takePlace(userId: string, connectionId: string, replaces: unknown) {

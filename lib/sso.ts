@@ -156,7 +156,8 @@ export function openHandoff(request: Request, id: string, kind: SsoKind) {
 }
 const approving = (request: Request) => { const id = unseal<{ app: string }>(cookieValue(request, APPROVE_COOKIE), "approve")?.app; const handoff = id ? handoffs().get(id) : undefined; return id && handoff?.person && !handoff.done ? { id, handoff, person: handoff.person } : undefined; };
 export function pendingApproval(request: Request) { const item = approving(request); if (!item) throw new SsoError("expired"); return { app: item.id, kind: item.handoff.kind, loginId: item.person.loginId }; }
-export function answerApproval(request: Request, allow: boolean) { const item = approving(request); if (!item) throw new SsoError("expired"); if (allow) item.handoff.approved = true; else item.handoff.failed = "denied"; }
+/** `app` is the sign-in the page showed; one that took its place in the cookie meanwhile is not answered. */
+export function answerApproval(request: Request, allow: boolean, app: unknown) { const item = approving(request); if (!item || item.id !== app) throw new SsoError("expired"); if (allow) item.handoff.approved = true; else item.handoff.failed = "denied"; }
 /** The app asks whether its sign-in is ready. What it came for is then done for the app's own session. */
 export async function collectHandoff(request: Request, secret: string, origin: string) {
   const id = createHash("sha256").update(secret).digest("base64url"), handoff = handoffs().get(id);

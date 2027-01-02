@@ -8,6 +8,6 @@ export async function GET(request: Request) {
   try { return Response.json(pendingApproval(request)); } catch (error) { return Response.json({ error: failure(error, "approval") }, { status: 400 }); }
 }
 export async function POST(request: Request) {
-  try { answerApproval(request, (await request.json() as { allow?: unknown }).allow === true); return Response.json({ ok: true }); }
+  try { const { allow, app } = await request.json() as { allow?: unknown; app?: unknown }; answerApproval(request, allow === true, app); return Response.json({ ok: true }); }
   catch (error) { return Response.json({ error: failure(error, "approval") }, { status: 400 }); }
 }

@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { AlarmClock, Bell, BellOff, Braces, Brain, Cable, CalendarClock, Check, ChevronLeft, ChevronRight, Clock, Clock3, Code2, Cog, Globe2, HardDrive, History, Layers, Link2, ListChecks, ListTodo, LoaderCircle, MapPin, Monitor, Plus, Repeat, Settings, Square, Timer, Trash2, Video, Wrench, X , LayoutTemplate } from "lucide-react";
 import type { ToolIcon } from "@/lib/tools/catalog";
@@ -17,6 +17,12 @@ import { builtinLevel, LevelSelect, useToolbox } from "./toolbox-settings";
 import { AGENT_UI_SKILL } from "@/lib/agent/policy";
 import type { ModelConfig } from "@/lib/types";
 import type { AgentTaskView } from "./agent-tasks";
+import type { PushDevice } from "@/lib/agent/push";
+import type { ScheduleRule } from "@/lib/schedules/rules";
+import { readApiResponse } from "@/lib/client-response";
+import { useMessageDialog } from "./message-dialog";
+import { NumberInput } from "./number-input";
+import { timingWords } from "./scheduled-tasks";
 
 export type AgentDecision = "allow" | "ask";
 export type AgentToolRule = { read?: AgentDecision; write?: AgentDecision; tools?: Record<string, AgentDecision> };
@@ -24,7 +30,7 @@ export type AgentClientSettings = { enabled: boolean; modelId?: string; subagent
 const RULE_ICONS: Record<ToolIcon, typeof Wrench> = { search: Globe2, link: Link2, braces: Braces, clock: Clock3, alarm: AlarmClock, "map-pin": MapPin, "hard-drive": HardDrive, "list-checks": ListChecks, code: Code2, cable: Cable, wrench: Wrench, globe: Globe2, video: Video, monitor: Monitor, layout: LayoutTemplate, brain: Brain, history: History };
 
 export type AgentRunView = { id: string; kind: "task" | "heartbeat" | "schedule"; title: string; instructions: string; status: "queued" | "running" | "waiting" | "needs_input" | "completed" | "failed" | "cancelled"; result?: string; error?: string; conversationId?: string; createdAt: string; startedAt?: string; finishedAt?: string };
-export type AgentScheduleView = { id: string; kind: "once" | "recurring"; title: string; instructions: string; nextRunAt?: string; intervalMinutes?: number; enabled: boolean; lastRunAt?: string; modelId?: string; reasoningPresetId?: string; tools?: string[] };
+export type AgentScheduleView = { id: string; kind: "once" | "recurring"; title: string; instructions: string; nextRunAt?: string; intervalMinutes?: number; rule?: ScheduleRule; timeZone?: string; enabled: boolean; lastRunAt?: string; modelId?: string; reasoningPresetId?: string; tools?: string[] };
 export type AgentState = {
   access: { enabled: boolean; minIntervalMinutes: number };
   revision?: number; conversationId?: string; settings?: AgentClientSettings; mainBusy?: boolean;
@@ -39,13 +45,11 @@ type AgentItem = { id: string; kind: ItemKind; title: string; body?: string; sta
 async function api<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, { cache: "no-store", ...init, headers: { "Content-Type": "application/json", ...init?.headers } });
   if (response.status === 204) return undefined as T;
-  const body = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(body.error || `Request failed (${response.status})`);
-  return body as T;
+  return readApiResponse<T>(response);
 }
+const messageOf = (error: unknown) => error instanceof Error ? error.message : String(error);
 
 const when = (value: string | undefined | null, ko: boolean) => value ? new Date(value).toLocaleString(ko ? "ko-KR" : "en-US", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "";
-const minutesLabel = (minutes: number, ko: boolean) => minutes % 1440 === 0 ? (ko ? `${minutes / 1440}일` : `${minutes / 1440} d`) : minutes % 60 === 0 ? (ko ? `${minutes / 60}시간` : `${minutes / 60} h`) : (ko ? `${minutes}분` : `${minutes} min`);
 const runStatus = (status: AgentRunView["status"], ko: boolean) => ({ queued: ko ? "대기열" : "Queued", running: ko ? "실행 중" : "Running", waiting: ko ? "승인 대기" : "Needs approval", needs_input: ko ? "입력 필요" : "Needs input", completed: ko ? "완료" : "Done", failed: ko ? "실패" : "Failed", cancelled: ko ? "취소됨" : "Cancelled" })[status];
 const runKind = (kind: AgentRunView["kind"], ko: boolean) => ({ task: ko ? "작업" : "Task", heartbeat: ko ? "주기 점검" : "Periodic check", schedule: ko ? "예약 작업" : "Scheduled" })[kind];
 
@@ -73,11 +77,18 @@ export function AgentControlPanel({ ko, state, cache, onOpen, onChanged, docked 
   const [closing, setClosing] = useState(false);
   const now = useNow(10_000);
   const closeMenu = useCallback(() => { setClosing(true); window.setTimeout(() => { setMenuOpen(false); setClosing(false); }, 160); }, []);
-  const remove = async (id: string) => { await api("/api/agent/schedules", { method: "DELETE", body: JSON.stringify({ id }) }).catch(() => undefined); onChanged(); };
-  const toggle = async (schedule: AgentScheduleView) => { await api("/api/agent/schedules", { method: "PATCH", body: JSON.stringify({ id: schedule.id, enabled: !schedule.enabled }) }).catch(() => undefined); onChanged(); };
-  const cancel = async (id: string) => { await api("/api/agent/runs", { method: "POST", body: JSON.stringify({ action: "cancel", id }) }).catch(() => undefined); onChanged(); };
+  const { dialog, confirm } = useMessageDialog(ko);
+  const [error, setError] = useState("");
+  const act = async (work: () => Promise<unknown>) => { setError(""); try { await work(); } catch (caught) { setError(messageOf(caught)); } onChanged(); };
+  const remove = async (schedule: AgentScheduleView) => {
+    if (!await confirm({ tone: "danger", title: ko ? "예약 작업 삭제" : "Delete scheduled task", message: ko ? `"${schedule.title}" 작업을 삭제할까요?` : `Delete "${schedule.title}"?`, detail: ko ? "실행 기록도 함께 지워집니다." : "Its run history goes too.", confirmLabel: ko ? "삭제" : "Delete" })) return;
+    await act(() => api("/api/schedules", { method: "DELETE", body: JSON.stringify({ id: schedule.id }) }));
+  };
+  const toggle = (schedule: AgentScheduleView) => act(() => api("/api/schedules", { method: "PATCH", body: JSON.stringify({ id: schedule.id, enabled: !schedule.enabled }) }));
+  const cancel = (id: string) => act(() => api("/api/agent/runs", { method: "POST", body: JSON.stringify({ action: "cancel", id }) }));
   const cacheLeft = cache ? Math.max(0, cache.expiresAt - now) : 0;
   const body = <div className="agent-panel-body">
+    {error && <p className="settings-notice" role="alert">{error}</p>}
     <Section icon={<LoaderCircle size={14} className={state.activeRuns?.some(run => run.status === "running") ? "spin" : ""} />} title={ko ? "작동 중인 서브에이전트" : "Running subagents"}>
       {state.activeRuns?.length ? <ul className="agent-panel-list">{state.activeRuns.map(run => <li key={run.id}><button type="button" className="agent-panel-item" onClick={() => onOpen("runs", run.id)}><strong>{run.title}</strong><small className={`agent-run-status ${run.status}`}>{runKind(run.kind, ko)} · {runStatus(run.status, ko)}</small></button><button type="button" className="agent-panel-icon" title={ko ? "중지" : "Stop"} aria-label={ko ? "중지" : "Stop"} onClick={() => void cancel(run.id)}><Square size={12} /></button></li>)}</ul> : <p className="agent-panel-empty">{ko ? "없음" : "None"}</p>}
     </Section>
@@ -87,10 +98,10 @@ export function AgentControlPanel({ ko, state, cache, onOpen, onChanged, docked 
       <button type="button" onClick={() => onOpen("todo")}><ListTodo size={15} />{ko ? "할 일" : "To-dos"}<em>{state.counts?.todos ?? 0}</em></button>
     </div>
     <Section icon={<Timer size={14} />} title={ko ? "예약된 할 일" : "Scheduled reminders"}>
-      {state.reminders?.length ? <ul className="agent-panel-list">{state.reminders.map(item => <li key={item.id} className={item.enabled ? "" : "off"}><button type="button" className="agent-panel-item" title={item.instructions} onClick={() => onOpen("schedule", item.id)}><strong>{item.title}</strong><small>{when(item.nextRunAt, ko)}{item.enabled ? "" : ` · ${ko ? "일시 중지" : "paused"}`}</small></button><button type="button" className="agent-panel-icon" title={ko ? "삭제" : "Delete"} aria-label={ko ? "삭제" : "Delete"} onClick={() => void remove(item.id)}><X size={12} /></button></li>)}</ul> : <p className="agent-panel-empty">{ko ? "없음" : "None"}</p>}
+      {state.reminders?.length ? <ul className="agent-panel-list">{state.reminders.map(item => <li key={item.id} className={item.enabled ? "" : "off"}><button type="button" className="agent-panel-item" title={item.instructions} onClick={() => onOpen("schedule", item.id)}><strong>{item.title}</strong><small>{when(item.nextRunAt, ko)}{item.enabled ? "" : ` · ${ko ? "일시 중지" : "paused"}`}</small></button><button type="button" className="agent-panel-icon" title={ko ? "삭제" : "Delete"} aria-label={ko ? "삭제" : "Delete"} onClick={() => void remove(item)}><X size={12} /></button></li>)}</ul> : <p className="agent-panel-empty">{ko ? "없음" : "None"}</p>}
     </Section>
     <Section icon={<Repeat size={14} />} title={ko ? "예약된 주기 작업" : "Recurring work"}>
-      {state.recurring?.length ? <ul className="agent-panel-list">{state.recurring.map(item => <li key={item.id} className={item.enabled ? "" : "off"}><button type="button" className="agent-panel-item" title={item.instructions} onClick={() => onOpen("schedule", item.id)}><strong>{item.title}</strong><small>{ko ? `${minutesLabel(item.intervalMinutes || 0, ko)}마다` : `Every ${minutesLabel(item.intervalMinutes || 0, ko)}`}{item.enabled && item.nextRunAt ? ` · ${ko ? "다음" : "next"} ${when(item.nextRunAt, ko)}` : item.enabled ? "" : ` · ${ko ? "일시 중지" : "paused"}`}</small></button><button type="button" role="switch" aria-checked={item.enabled} aria-label={item.title} className={`toggle small ${item.enabled ? "on" : ""}`} onClick={() => void toggle(item)}><i /></button><button type="button" className="agent-panel-icon" title={ko ? "삭제" : "Delete"} aria-label={ko ? "삭제" : "Delete"} onClick={() => void remove(item.id)}><X size={12} /></button></li>)}</ul> : <p className="agent-panel-empty">{ko ? "없음" : "None"}</p>}
+      {state.recurring?.length ? <ul className="agent-panel-list">{state.recurring.map(item => <li key={item.id} className={item.enabled ? "" : "off"}><button type="button" className="agent-panel-item" title={item.instructions} onClick={() => onOpen("schedule", item.id)}><strong>{item.title}</strong><small>{timingWords(item, ko)}{item.enabled && item.nextRunAt ? ` · ${ko ? "다음" : "next"} ${when(item.nextRunAt, ko)}` : item.enabled ? "" : ` · ${ko ? "일시 중지" : "paused"}`}</small></button><button type="button" role="switch" aria-checked={item.enabled} aria-label={item.title} className={`toggle small ${item.enabled ? "on" : ""}`} onClick={() => void toggle(item)}><i /></button><button type="button" className="agent-panel-icon" title={ko ? "삭제" : "Delete"} aria-label={ko ? "삭제" : "Delete"} onClick={() => void remove(item)}><X size={12} /></button></li>)}</ul> : <p className="agent-panel-empty">{ko ? "없음" : "None"}</p>}
     </Section>
     <Section icon={<Clock size={14} />} title={ko ? "다음 갱신 실행" : "Next periodic check"}>
       <p className="agent-panel-value">{state.settings?.enabled === false ? (ko ? "자동 실행 꺼짐" : "Automatic runs off") : state.nextHeartbeatAt ? `${when(state.nextHeartbeatAt, ko)} (${relative(Date.parse(state.nextHeartbeatAt) - now, ko)})` : (ko ? "곧 예약됩니다" : "Being scheduled")}</p>
@@ -105,11 +116,12 @@ export function AgentControlPanel({ ko, state, cache, onOpen, onChanged, docked 
     </div>
   </div>;
   // Docked beside the chat only on a nearly full-width desktop window; otherwise behind the gear button.
-  if (docked) return <aside className="agent-panel desktop" aria-label={ko ? "에이전트 컨트롤 패널" : "Agent control panel"}>{body}</aside>;
+  if (docked) return <aside className="agent-panel desktop" aria-label={ko ? "에이전트 컨트롤 패널" : "Agent control panel"}>{body}{dialog}</aside>;
   return <>
     <div className="agent-panel-mobile">
       <button type="button" className={`agent-gear ${menuOpen && !closing ? "open" : ""}`} aria-label={ko ? "에이전트 메뉴" : "Agent menu"} aria-expanded={menuOpen && !closing} onClick={() => menuOpen ? closeMenu() : setMenuOpen(true)}><Cog size={18} /></button>
       {menuOpen && <><button type="button" className="agent-menu-scrim" aria-label={ko ? "닫기" : "Close"} onClick={closeMenu} /><div className={`agent-panel dropdown ${closing ? "closing" : ""}`} onClick={event => { if ((event.target as HTMLElement).closest(".agent-panel-links button, .agent-panel-buttons button, .agent-panel-item")) closeMenu(); }}>{body}</div></>}
+      {dialog}
     </div>
   </>;
 }
@@ -145,14 +157,25 @@ export function WorkboardDialog({ ko, initialKind, onClose, onChanged }: { ko: b
   const [draft, setDraft] = useState({ title: "", body: "", startsAt: "", endsAt: "" });
   const [editing, setEditing] = useState<string>();
   const [error, setError] = useState("");
-  const load = useCallback(() => { api<{ items: AgentItem[] }>(`/api/agent/items?kind=${kind}`).then(body => setItems(body.items)).catch(caught => setError(caught.message)); }, [kind]);
-  useEffect(() => { setItems(undefined); setEditing(undefined); load(); }, [load]);
+  // One read at a time: a slow answer for the tab the person left must not fill the one they are on.
+  const reading = useRef<AbortController | undefined>(undefined);
+  const load = useCallback(() => {
+    reading.current?.abort();
+    const controller = reading.current = new AbortController();
+    api<{ items: AgentItem[] }>(`/api/agent/items?kind=${kind}`, { signal: controller.signal }).then(body => { if (!controller.signal.aborted) setItems(body.items); })
+      .catch(caught => { if (!controller.signal.aborted) setError(messageOf(caught)); });
+  }, [kind]);
+  useEffect(() => { setItems(undefined); setEditing(undefined); load(); return () => reading.current?.abort(); }, [load]);
   const save = async (body: Record<string, unknown>, method: "POST" | "PATCH") => {
     setError("");
     try { await api("/api/agent/items", { method, body: JSON.stringify(body) }); load(); onChanged(); return true; }
     catch (caught) { setError(caught instanceof Error ? caught.message : String(caught)); return false; }
   };
-  const remove = async (id: string) => { await api("/api/agent/items", { method: "DELETE", body: JSON.stringify({ id }) }).catch(() => undefined); load(); onChanged(); };
+  const remove = async (id: string) => {
+    setError("");
+    try { await api("/api/agent/items", { method: "DELETE", body: JSON.stringify({ id }) }); } catch (caught) { setError(messageOf(caught)); }
+    load(); onChanged();
+  };
   const tabsRef = useSlidingThumb<HTMLElement>();
   const labels: Record<ItemKind, string> = { memory: ko ? "기억" : "Memories", event: ko ? "일정" : "Events", todo: ko ? "할 일" : "To-dos" };
   return <Dialog ko={ko} title={ko ? "워크보드" : "Workboard"} subtitle={ko ? "에이전트가 쓰는 기억·일정·할 일입니다. 직접 고치면 에이전트도 그대로 봅니다." : "What the agent remembers and tracks. Your changes are what it sees next."} onClose={onClose} wide>
@@ -302,9 +325,11 @@ export function AgentSettingsDialog({ ko, state, models, onClose, onSaved }: { k
   };
   const decisionSelect = (current: AgentDecision | undefined, fallback: AgentDecision, onChange: (value: AgentDecision) => void, label: string) =>
     <div className="agent-rule-select"><span>{label}</span><SelectMenu compact label={label} value={current ?? fallback} onChange={next => onChange(next as AgentDecision)} options={[{ value: "allow", label: ko ? "자동 허용" : "Allow" }, { value: "ask", label: ko ? "물어보기" : "Ask" }]} /></div>;
+  // This device's own row leads to its switch above, which also ends the browser's subscription.
+  const devicesKey = `${pushDevices}:${pushState}`;
   return <Dialog ko={ko} title={ko ? "에이전트 설정" : "Agent settings"} onClose={onClose} wide footer={<>{error && <p className="settings-notice">{error}</p>}<button type="button" className="secondary-button" onClick={onClose}>{ko ? "취소" : "Cancel"}</button><button type="button" className="save-button" disabled={busy} onClick={() => void save()}>{busy ? (ko ? "저장 중…" : "Saving…") : (ko ? "저장" : "Save")}</button></>}>
     <div className="model-visibility-row"><div><strong>{ko ? "자동 실행" : "Automatic runs"}</strong><small>{ko ? "주기 점검을 실행합니다. 끄면 채팅으로 요청할 때만 움직입니다. 예약 작업은 이 스위치와 상관없이 정한 시간에 실행됩니다." : "Runs the periodic check. When off, the agent acts only when you message it. Scheduled tasks run at their times either way."}</small></div><button type="button" role="switch" aria-checked={value.enabled} aria-label={ko ? "자동 실행" : "Automatic runs"} className={`toggle ${value.enabled ? "on" : ""}`} onClick={() => setValue({ ...value, enabled: !value.enabled })}><i /></button></div>
-    <label className="field"><span>{ko ? "주기 점검 간격 (분)" : "Periodic check interval (minutes)"}</span><input type="number" min={state.access.minIntervalMinutes} max={10080} value={value.heartbeatMinutes} onChange={event => setValue({ ...value, heartbeatMinutes: Math.max(1, Math.round(Number(event.target.value) || 0)) })} /><small>{ko ? `플랜이 허용하는 최소 간격은 ${state.access.minIntervalMinutes}분입니다. 더 짧게 정하면 최소 간격으로 실행합니다.` : `Your plan allows at least ${state.access.minIntervalMinutes} minutes; shorter values run at that minimum.`}</small></label>
+    <label className="field"><span>{ko ? "주기 점검 간격 (분)" : "Periodic check interval (minutes)"}</span><NumberInput integer min={1} max={10080} value={value.heartbeatMinutes} onCommit={heartbeatMinutes => setValue(current => ({ ...current, heartbeatMinutes }))} /><small>{ko ? `플랜이 허용하는 최소 간격은 ${state.access.minIntervalMinutes}분입니다. 더 짧게 정하면 최소 간격으로 실행합니다.` : `Your plan allows at least ${state.access.minIntervalMinutes} minutes; shorter values run at that minimum.`}</small></label>
     <div className="field"><span>{ko ? "프롬프트" : "Prompts"}</span><div className="agent-prompt-buttons">
       {AGENT_PROMPTS.map(kind => <button key={kind} type="button" className="agent-prompt-button" onClick={() => setPromptEditor(kind)}>
         <span><strong>{promptLabel(kind, ko)}</strong><small>{promptHint(kind, ko)}</small></span>
@@ -320,10 +345,10 @@ export function AgentSettingsDialog({ ko, state, models, onClose, onSaved }: { k
       }} />}
     <div className="form-grid">
       <div className="field"><span>{ko ? "서브에이전트·자동 실행 모델" : "Subagent and automatic-run model"}</span><SelectMenu label={ko ? "서브에이전트·자동 실행 모델" : "Subagent and automatic-run model"} value={value.subagentModelId || ""} onChange={next => setValue({ ...value, subagentModelId: next || undefined })} options={[{ value: "", label: ko ? "메인 채팅과 같은 모델" : "Same as the main chat" }, ...models.filter(model => model.visible !== false && !model.imageGeneration).map(model => ({ value: model.id, label: model.name }))]} /></div>
-      <label className="field"><span>{ko ? "압축 기준 (컨텍스트의 %)" : "Compact at (% of context)"}</span><input type="number" min={10} max={95} value={value.compactPercent} onChange={event => setValue({ ...value, compactPercent: Math.min(95, Math.max(10, Math.round(Number(event.target.value) || 50))) })} /><small>{ko ? "메인 채팅과 모든 서브에이전트가 이 비율을 넘으면 압축합니다. 하네스 설정과 별개입니다." : "The main chat and every subagent compact past this share; separate from harness settings."}</small></label>
+      <label className="field"><span>{ko ? "압축 기준 (컨텍스트의 %)" : "Compact at (% of context)"}</span><NumberInput integer min={10} max={95} value={value.compactPercent} onCommit={compactPercent => setValue(current => ({ ...current, compactPercent }))} /><small>{ko ? "메인 채팅과 모든 서브에이전트가 이 비율을 넘으면 압축합니다. 하네스 설정과 별개입니다." : "The main chat and every subagent compact past this share; separate from harness settings."}</small></label>
     </div>
-    <label className="field"><span>{ko ? "도구 실행 제한 시간 (분)" : "Tool time limit (minutes)"}</span><input type="number" min={0} max={1440} value={value.toolTimeoutMinutes ?? 10} onChange={event => setValue({ ...value, toolTimeoutMinutes: Math.min(1440, Math.max(0, Math.round(Number(event.target.value) || 0))) })} /><small>{ko ? "에이전트의 도구 호출이 이 시간을 넘기면 취소하고, 모델은 결과 없이 이어서 작업합니다. 승인을 기다리는 시간은 넣지 않습니다. 0은 제한 없음입니다. 실행 중인 도구는 언제든 '도구 취소'로 직접 멈출 수 있습니다." : "An agent tool call running longer than this is cancelled and the model carries on without its result. Time waiting for approval does not count. 0 means no limit. You can also cancel a running tool any time."}</small></label>
-    <div className="field"><span>{ko ? "이 기기 푸시 알림" : "Push notifications on this device"}</span><div className="agent-push-row"><button type="button" className="subtle-action" disabled={pushState === "unsupported" || pushState === "working"} onClick={() => void togglePush()}>{pushState === "working" ? <LoaderCircle size={14} className="spin" /> : pushState === "on" ? <BellOff size={14} /> : <Bell size={14} />}{pushState === "on" ? (ko ? "이 기기 알림 끄기" : "Turn off on this device") : (ko ? "이 기기에서 알림 받기" : "Notify this device")}</button>{pushDevices > 0 && <><button type="button" className="subtle-action" onClick={() => void testPush()}>{ko ? "테스트 알림 보내기" : "Send a test"}</button><button type="button" className="subtle-action" onClick={() => void testPush(true)}>{ko ? "긴급 알림 테스트" : "Test an urgent one"}</button></>}<small>{ko ? `등록된 기기 ${pushDevices}대 · 에이전트 화면을 보고 있지 않을 때만 보내고, 한 기기에서 확인하면 다른 기기 알림도 지웁니다.` : `${pushDevices} device(s) · sent only while you are not viewing the agent; seeing one clears the others.`}</small></div>{pushNotice && <p className={`agent-push-notice ${pushNotice.error ? "error" : ""}`} role="status">{pushNotice.text}</p>}</div>
+    <label className="field"><span>{ko ? "도구 실행 제한 시간 (분)" : "Tool time limit (minutes)"}</span><NumberInput integer min={0} max={1440} value={value.toolTimeoutMinutes ?? 10} onCommit={toolTimeoutMinutes => setValue(current => ({ ...current, toolTimeoutMinutes }))} /><small>{ko ? "에이전트의 도구 호출이 이 시간을 넘기면 취소하고, 모델은 결과 없이 이어서 작업합니다. 승인을 기다리는 시간은 넣지 않습니다. 0은 제한 없음입니다. 실행 중인 도구는 언제든 '도구 취소'로 직접 멈출 수 있습니다." : "An agent tool call running longer than this is cancelled and the model carries on without its result. Time waiting for approval does not count. 0 means no limit. You can also cancel a running tool any time."}</small></label>
+    <div className="field"><span>{ko ? "이 기기 푸시 알림" : "Push notifications on this device"}</span><div className="agent-push-row"><button type="button" className="subtle-action" disabled={pushState === "unsupported" || pushState === "working"} onClick={() => void togglePush()}>{pushState === "working" ? <LoaderCircle size={14} className="spin" /> : pushState === "on" ? <BellOff size={14} /> : <Bell size={14} />}{pushState === "on" ? (ko ? "이 기기 알림 끄기" : "Turn off on this device") : (ko ? "이 기기에서 알림 받기" : "Notify this device")}</button>{pushDevices > 0 && <><button type="button" className="subtle-action" onClick={() => void testPush()}>{ko ? "테스트 알림 보내기" : "Send a test"}</button><button type="button" className="subtle-action" onClick={() => void testPush(true)}>{ko ? "긴급 알림 테스트" : "Test an urgent one"}</button></>}<small>{ko ? `등록된 기기 ${pushDevices}대 · 에이전트 화면을 보고 있지 않을 때만 보내고, 한 기기에서 확인하면 다른 기기 알림도 지웁니다.` : `${pushDevices} device(s) · sent only while you are not viewing the agent; seeing one clears the others.`}</small></div>{pushNotice && <p className={`agent-push-notice ${pushNotice.error ? "error" : ""}`} role="status">{pushNotice.text}</p>}<PushDeviceList ko={ko} refreshKey={devicesKey} onChanged={(count, current) => { setPushDevices(count); if (current) { setPushState("off"); setPushNotice(undefined); } onSaved(); }} /></div>
     <div className="model-visibility-row"><div><strong>{ko ? "생성형 UI (A2UI Express)" : "Generative UI (A2UI Express)"} <em className="agent-recommended">{ko ? "권장" : "Recommended"}</em></strong><small>{ko ? "에이전트 채팅에서 카드·폼·목록 같은 UI를 그려 보여줍니다. 버튼을 누르면 그 결과가 다음 메시지로 에이전트에게 전달됩니다. 서브에이전트와 예약 작업에서는 쓰지 않습니다." : "The agent chat can show cards, forms and lists; pressing a button sends the result to the agent as your next message. Subagents and scheduled work never use it."}</small></div><button type="button" role="switch" aria-checked={uiOn} aria-label={ko ? "생성형 UI (A2UI Express)" : "Generative UI (A2UI Express)"} className={`toggle ${uiOn ? "on" : ""}`} onClick={() => setToolOn(AGENT_UI_SKILL, !uiOn)}><i /></button></div>
     <div className="field agent-rules"><span>{ko ? "도구" : "Tools"}</span><small>{ko ? "에이전트의 메인 채팅과 서브에이전트, 예약 작업이 쓰는 도구와 권한입니다. '도구함 기본값'은 설정 > 도구함에서 정한 값을 따릅니다. '변경할 때 물어보기'는 읽기만 하는 호출은 바로 실행하고 나머지는 승인을 기다립니다. 사람이 없을 때 승인이 필요하면 그 작업은 멈추고 알림을 보냅니다. MCP 도구는 서버가 읽기 전용이라고 밝힌 것만 읽기로 봅니다." : "The tools and permissions of the agent's main chat, subagents and scheduled tasks. 'Toolbox default' follows Settings > Toolbox. 'Ask before changes' runs calls that only read and waits for approval on the rest. When nobody is there to approve, the task stops and notifies you. An MCP tool counts as reading only when its server says so."}</small>
       {providers.map(provider => { const current = rule(provider.id); const exceptions = Object.entries(current.tools || {}); const Icon = RULE_ICONS[provider.icon] || Wrench; return <div key={provider.id} className="agent-rule-row">
@@ -371,8 +396,51 @@ function ExceptionAdder({ ko, onAdd }: { ko: boolean; onAdd: (name: string) => v
   return <form className="agent-rule-add" onSubmit={event => { event.preventDefault(); if (name.trim()) { onAdd(name.trim()); setName(""); } }}><input value={name} onChange={event => setName(event.target.value)} placeholder={ko ? "도구 이름별 예외 추가 (예: send_message)" : "Add a per-tool exception (e.g. send_message)"} maxLength={200} /><button type="submit" className="agent-panel-icon" aria-label={ko ? "추가" : "Add"} disabled={!name.trim()}><Plus size={13} /></button></form>;
 }
 
-/** Subagent history: running, waiting and finished runs, and each run's transcript with any approval it waits for. */
 // ------------------------------------------------------------------ push subscription helpers
+
+/** A browser's long name in a few words. */
+function deviceName({ kind, userAgent: agent = "", service }: PushDevice, ko: boolean) {
+  if (kind !== "browser") return `${ko ? "NeuralNetUI 앱" : "NeuralNetUI app"} · ${kind === "ios" ? "iOS" : "Android"}`;
+  const system = /iPhone|iPad/.test(agent) ? "iOS" : /Android/.test(agent) ? "Android" : /Mac OS X/.test(agent) ? "macOS" : /Windows/.test(agent) ? "Windows" : /Linux|X11/.test(agent) ? "Linux" : "";
+  const browser = /Edg\//.test(agent) ? "Edge" : /Firefox\//.test(agent) ? "Firefox" : /Chrome\//.test(agent) ? "Chrome" : /Safari\//.test(agent) ? "Safari" : "";
+  return [browser, system].filter(Boolean).join(" · ") || service || (ko ? "알 수 없는 기기" : "Unknown device");
+}
+/** The endpoint or token this device is registered with, if it is. */
+async function thisDevice(): Promise<{ endpoint?: string; nativeToken?: string }> {
+  if (isNativeShell()) { const reply = await nativePush("status").catch(() => undefined); return reply?.token ? { nativeToken: reply.token } : {}; }
+  const subscription = await currentPushSubscription().catch(() => null);
+  return subscription && subscription !== "unsupported" ? { endpoint: subscription.endpoint } : {};
+}
+
+/** Every device that receives the agent's notifications, so one that is lost or shared can be removed from here. */
+function PushDeviceList({ ko, refreshKey, onChanged }: { ko: boolean; refreshKey: string; onChanged: (count: number, current: boolean) => void }) {
+  const [devices, setDevices] = useState<PushDevice[]>([]), [error, setError] = useState(""), [busy, setBusy] = useState(false);
+  const { dialog, confirm } = useMessageDialog(ko);
+  const load = useCallback(async () => {
+    try { setDevices((await api<{ deviceList?: PushDevice[] }>(`/api/agent/push?${new URLSearchParams({ list: "1", ...await thisDevice() })}`)).deviceList ?? []); } catch (caught) { setError(messageOf(caught)); }
+  }, []);
+  useEffect(() => { void load(); }, [load, refreshKey]);
+  async function remove(target: PushDevice | "all") {
+    const all = target === "all";
+    if (!await confirm({ tone: "warning", title: all ? (ko ? "모든 기기 삭제" : "Remove all devices") : (ko ? "기기 삭제" : "Remove device"), message: all ? (ko ? `등록된 기기 ${devices.length}대에 알림을 그만 보낼까요?` : `Stop notifying all ${devices.length} devices?`) : (ko ? `${deviceName(target, ko)}에 알림을 그만 보낼까요?` : `Stop notifying ${deviceName(target, ko)}?`),
+      detail: ko ? "다시 받으려면 그 기기에서 알림을 켜야 합니다." : "To get notifications again, turn them on from that device.", confirmLabel: ko ? "삭제" : "Remove" })) return;
+    setBusy(true); setError("");
+    try {
+      const { devices: count } = await api<{ devices: number }>("/api/agent/push", { method: "DELETE", body: JSON.stringify(all ? { all: true } : { deviceId: target.id }) });
+      const current = all ? devices.some(device => device.current) : target.current === true;
+      if (current && !isNativeShell()) { const subscription = await currentPushSubscription().catch(() => null); if (subscription && subscription !== "unsupported") await subscription.unsubscribe().catch(() => undefined); }
+      onChanged(count, current); await load();
+    } catch (caught) { setError(messageOf(caught)); } finally { setBusy(false); }
+  }
+  const date = (value: string) => new Date(value).toLocaleDateString(ko ? "ko-KR" : "en-US", { year: "numeric", month: "short", day: "numeric" });
+  if (!devices.length && !error) return null;
+  return <div className="push-devices">{dialog}
+    {devices.length > 0 && <ul aria-label={ko ? "알림을 받는 기기" : "Devices that get notifications"}>{devices.map(device => <li key={device.id}><span><strong>{deviceName(device, ko)}{device.current && <em>{ko ? "이 기기" : "This device"}</em>}</strong>
+      <small>{[device.createdAt && (ko ? `${date(device.createdAt)} 등록` : `added ${date(device.createdAt)}`), device.lastUsedAt && (ko ? `${date(device.lastUsedAt)} 마지막 알림` : `last notified ${date(device.lastUsedAt)}`)].filter(Boolean).join(" · ")}</small></span>
+      <button type="button" className="agent-panel-icon" disabled={busy} aria-label={`${ko ? "기기 삭제" : "Remove device"}: ${deviceName(device, ko)}`} onClick={() => void remove(device)}><Trash2 size={13} /></button></li>)}</ul>}
+    {devices.length > 1 && <button type="button" className="subtle-action" disabled={busy} onClick={() => void remove("all")}><Trash2 size={13} />{ko ? "모든 기기 삭제" : "Remove all devices"}</button>}
+    {error && <p className="agent-push-notice error" role="alert">{error}</p>}</div>;
+}
 
 function base64Key(value: string) {
   const padded = `${value}${"=".repeat((4 - value.length % 4) % 4)}`.replace(/-/g, "+").replace(/_/g, "/");

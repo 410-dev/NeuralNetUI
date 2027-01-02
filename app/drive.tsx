@@ -2,12 +2,12 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type KeyboardEvent, type MouseEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { ArrowDown, ArrowUp, Check, ChevronRight, Download, File, FileArchive, FileCode, FileSpreadsheet, FileText, Folder, FolderInput, FolderPlus, HardDrive, Image, LayoutGrid, List, LoaderCircle, MessageSquare, MoreVertical, Music, Pencil, Search, Trash2, Upload, Video, X, type LucideIcon } from "lucide-react";
-import { driveRequest, uploadToFolder } from "@/lib/client-drive";
+import { deletionDetail, driveRequest, DriveRequestError, loadListing, skippedText, splitInUse, uploadFiles, type UploadProgress } from "@/lib/client-drive";
 import { useUserPolicies } from "@/lib/client-policies";
 import type { DriveFile, DriveFolderItem, DriveListing } from "@/lib/types";
 import { useModalTransition } from "@/lib/use-modal-focus";
 import { StorageFileDialog } from "./artifact-viewer";
-import { sizeText } from "./disk-usage";
+import { sizeText } from "@/lib/size-text";
 import { FolderTree } from "./folder-scope";
 import { useMessageDialog } from "./message-dialog";
 import { SelectMenu } from "./select-menu";
@@ -89,18 +89,20 @@ export function DriveView({ ko, folderId, onFolder, refreshKey, onConversationsC
   refreshKey?: string; onConversationsChanged?: () => void; onOpenConversation?: (id: string) => void; onUseInChat?: (folder: { id: string; name: string }) => void;
 }) {
   const policies = useUserPolicies(), { dialog: messageDialog, confirm } = useMessageDialog(ko);
-  const [listing, setListing] = useState<DriveListing>(), [shown, setShown] = useState<{ folder: string | null; search: string }>({ folder: null, search: "" }), [loading, setLoading] = useState(true), [revision, setRevision] = useState(0);
+  const [listing, setListing] = useState<DriveListing>(), [shown, setShown] = useState<{ folder: string | null; search: string }>({ folder: null, search: "" }), [loading, setLoading] = useState(true), [unread, setUnread] = useState(false), [revision, setRevision] = useState(0);
   const [view, setView] = useState<"grid" | "list">("grid"), [sort, setSort] = useState<Sort>("name_asc");
   const [query, setQuery] = useState(""), [search, setSearch] = useState("");
   const [selected, setSelected] = useState<Record<string, Item>>({}), [notice, setNotice] = useState(""), [busy, setBusy] = useState(false);
   const [menu, setMenu] = useState<MenuState>(), [moving, setMoving] = useState<Item[]>(), [renaming, setRenaming] = useState<Item>(), [naming, setNaming] = useState(false);
   const [viewing, setViewing] = useState<DriveFile>(), [references, setReferences] = useState<DriveFile>(), [trashOpen, setTrashOpen] = useState(false);
-  const [progress, setProgress] = useState<{ name: string; index: number; count: number; percent: number }>();
+  const [progress, setProgress] = useState<UploadProgress>();
   const [dropKey, setDropKey] = useState<string>(), [fileDrag, setFileDrag] = useState(false);
   /** The item the keyboard is on: the only one in the tab order, as in any list moved through with the arrow keys. */
   const [current, setCurrent] = useState<string>();
   const dragged = useRef<Item[]>([]), lastPicked = useRef<string | undefined>(undefined), fileInput = useRef<HTMLInputElement>(null), ghost = useRef<HTMLDivElement>(null), listRef = useRef<HTMLDivElement>(null);
-  const problem = useRef(false);
+  const problem = useRef(false), unreadable = useRef(false);
+  /** What the list on screen was read from, and how many files of it. */
+  const listed = useRef<{ url: (offset: number) => string; count: number } | undefined>(undefined);
   const refresh = () => setRevision(value => value + 1);
   const fail = (error: unknown) => { if ((error as Error)?.name === "AbortError") return; problem.current = true; setNotice(error instanceof Error ? error.message : String(error)); };
 
@@ -112,16 +114,39 @@ export function DriveView({ ko, folderId, onFolder, refreshKey, onConversationsC
   // Another folder, however it was reached (a click, Back, a link), starts clean.
   useEffect(() => { setQuery(""); setSearch(""); setSelected({}); setMenu(undefined); setCurrent(undefined); lastPicked.current = undefined; if (!problem.current) setNotice(""); }, [folderId]);
   useEffect(() => {
-    const controller = new AbortController(); setLoading(true);
-    driveRequest<DriveListing>(ko, url(0), { signal: controller.signal }).then(next => { setListing(next); setShown({ folder: folderId, search }); setLoading(false); setSelected(chosen => { const here = new Set([...next.folders.map(item => `folder:${item.id}`), ...next.files.map(item => `file:${item.id}`)]); return Object.fromEntries(Object.entries(chosen).filter(([key]) => here.has(key))); }); })
-      .catch(error => { if (error?.name === "AbortError") return; setLoading(false); fail(error); if (folderId) onFolder(null, true); });
+    const controller = new AbortController(), again = listed.current?.url === url; setLoading(true);
+    // Read again (the window got the focus, something changed): as many files as are shown, so no row or selection is lost.
+    loadListing(ko, url, again ? listed.current!.count : 0, controller.signal).then(next => {
+      listed.current = { url, count: next.files.length };
+      if (unreadable.current) { unreadable.current = problem.current = false; setNotice(""); }
+      setListing(next); setShown({ folder: folderId, search }); setLoading(false); setUnread(false);
+      const here = new Set([...next.folders.map(item => `folder:${item.id}`), ...next.files.map(item => `file:${item.id}`)]);
+      setSelected(chosen => Object.fromEntries(Object.entries(chosen).filter(([key]) => here.has(key))));
+    }).catch(error => {
+      if (error?.name === "AbortError") return;
+      setLoading(false); fail(error); unreadable.current = true;
+      // Only a folder that is gone leads to the top; a connection that failed leaves the person where they are.
+      if (folderId && error instanceof DriveRequestError && error.code === "not_found") onFolder(null, true);
+      else if (!again) { listed.current = undefined; setListing(undefined); setUnread(true); }
+    });
     return () => controller.abort();
   }, [url, revision, refreshKey]);
   useEffect(() => { const again = () => refresh(); window.addEventListener("focus", again); return () => window.removeEventListener("focus", again); }, []);
   useEffect(() => { if (!notice || problem.current) return; const timer = window.setTimeout(() => setNotice(""), 4000); return () => window.clearTimeout(timer); }, [notice]);
 
   function go(id: string | null) { problem.current = false; setNotice(""); if (id === folderId) { setQuery(""); setSearch(""); } else onFolder(id); }
-  async function more() { if (!listing) return; setBusy(true); try { const next = await driveRequest<DriveListing>(ko, url(listing.files.length)); setListing(now => now && { ...now, total: next.total, files: [...now.files, ...next.files.filter(file => !now.files.some(item => item.id === file.id))] }); } catch (error) { fail(error); } finally { setBusy(false); } }
+  async function more() {
+    if (!listing) return;
+    const asked = url; setBusy(true);
+    try {
+      const next = await driveRequest<DriveListing>(ko, asked(listing.files.length));
+      // The person may have opened another folder meanwhile: these files are not in it.
+      if (listed.current?.url !== asked) return;
+      const files = [...listing.files, ...next.files.filter(file => !listing.files.some(item => item.id === file.id))];
+      listed.current.count = Math.max(listed.current.count, files.length);
+      setListing(now => now && { ...now, total: next.total, files: [...now.files, ...next.files.filter(file => !now.files.some(item => item.id === file.id))] });
+    } catch (error) { if (listed.current?.url === asked) fail(error); } finally { setBusy(false); }
+  }
 
   const folders = useMemo((): Item[] => {
     const list = [...(listing?.folders ?? [])], by = sort.startsWith("created") ? (left: DriveFolderItem, right: DriveFolderItem) => left.createdAt.localeCompare(right.createdAt) : undefined;
@@ -182,23 +207,24 @@ export function DriveView({ ko, folderId, onFolder, refreshKey, onConversationsC
   async function remove(list: Item[]) {
     const only = list.length === 1 ? list[0] : undefined;
     if (only?.kind === "file" && only.file.referenceCount > 0) { setReferences(only.file); return; }
-    const folders = list.some(item => item.kind === "folder");
-    if (!await confirm({ tone: "danger", title: ko ? "휴지통으로 이동" : "Move to trash", message: only ? (ko ? `“${only.name}”을(를) 삭제할까요?` : `Delete “${only.name}”?`) : (ko ? `선택한 ${list.length}개 항목을 삭제할까요?` : `Delete ${list.length} selected items?`), detail: folders ? (ko ? "폴더 안의 파일도 모두 휴지통으로 갑니다. 나중에 복원한 파일은 드라이브 맨 위에 나타납니다." : "Every file inside goes to the trash too. Files restored later appear at the top of the drive.") : (ko ? "파일은 휴지통에 보관 기간 동안 남습니다." : "Files stay in the trash until its retention ends."), confirmLabel: ko ? "삭제" : "Delete" })) return;
-    await act(async () => { const done = await driveRequest<{ files: number; folders: number }>(ko, "/api/drive/delete", { method: "POST", body: ids(list) }); setSelected({}); return ko ? `파일 ${done.files}개${done.folders ? `, 폴더 ${done.folders}개` : ""}를 삭제했습니다.` : `Deleted ${done.files} file(s)${done.folders ? ` and ${done.folders} folder(s)` : ""}.`; });
+    const { inUse } = splitInUse(list.flatMap(item => item.kind === "file" ? [item.file] : [])), skipped = new Set(inUse.map(file => file.id));
+    const going = list.filter(item => item.kind === "folder" || !skipped.has(item.id)), folders = going.some(item => item.kind === "folder");
+    if (!going.length) { problem.current = true; setNotice(ko ? "선택한 파일이 모두 채팅에서 사용 중입니다. 하나씩 삭제하면 어떤 채팅인지 볼 수 있습니다." : "Every selected file is used in a chat. Delete one at a time to see which chats."); return; }
+    const message = only ? (ko ? `“${only.name}”을(를) 삭제할까요?` : `Delete “${only.name}”?`) : (ko ? `선택한 ${going.length}개 항목을 삭제할까요?` : `Delete ${going.length} selected items?`);
+    if (!await confirm({ tone: "danger", title: policies.showTrash ? (ko ? "휴지통으로 이동" : "Move to trash") : (ko ? "항목 삭제" : "Delete items"), message: `${message}${skipped.size ? (ko ? ` 채팅에서 사용 중인 ${skipped.size}개 파일은 건너뜁니다.` : ` ${skipped.size} file(s) used in chats are skipped.`) : ""}`, detail: deletionDetail(ko, policies.showTrash, folders), confirmLabel: ko ? "삭제" : "Delete" })) return;
+    await act(async () => {
+      const done = await driveRequest<{ files: number; folders: number }>(ko, "/api/drive/delete", { method: "POST", body: ids(going) }); setSelected({});
+      return (ko ? `파일 ${done.files}개${done.folders ? `, 폴더 ${done.folders}개` : ""}를 삭제했습니다.` : `Deleted ${done.files} file(s)${done.folders ? ` and ${done.folders} folder(s)` : ""}.`) + skippedText(ko, skipped.size);
+    });
   }
   const rename = (item: Item, name: string) => act(async () => { await driveRequest(ko, item.kind === "folder" ? `/api/drive/folders/${item.id}` : `/api/uploads/${item.id}`, { method: "PATCH", body: { name } }); return ko ? "이름을 바꿨습니다." : "Renamed."; });
   const create = (name: string) => act(async () => { await driveRequest(ko, "/api/drive/folders", { method: "POST", body: { name, parentId: folderId } }); return ko ? "폴더를 만들었습니다." : "Folder created."; });
   async function upload(files: File[], target: string | null) {
     if (!files.length || progress) return;
-    const total = files.reduce((sum, file) => sum + file.size, 0) || 1, failures: string[] = []; let sent = 0; setNotice("");
-    for (const [index, file] of files.entries()) {
-      const show = () => setProgress({ name: file.name, index: index + 1, count: files.length, percent: Math.min(100, sent / total * 100) }); show();
-      const before = sent;
-      try { await uploadToFolder(ko, file, target, bytes => { sent += bytes; show(); }); } catch (error) { sent = before + file.size; failures.push(`${file.name}: ${error instanceof Error ? error.message : String(error)}`); }
-    }
+    setNotice("");
+    const { failed, notice } = await uploadFiles(ko, files, target, setProgress);
     setProgress(undefined); if (fileInput.current) fileInput.current.value = ""; refresh();
-    problem.current = failures.length > 0;
-    setNotice(failures.length ? (ko ? `${files.length - failures.length}개 저장, ${failures.length}개 실패 · ${failures.join(" · ")}` : `${files.length - failures.length} saved, ${failures.length} failed · ${failures.join(" · ")}`) : (ko ? `${files.length}개 파일을 올렸습니다.` : `Uploaded ${files.length} file(s).`));
+    problem.current = failed > 0; setNotice(notice);
   }
 
   // ---- drag and drop: items within the drive, and files from the desktop
@@ -263,7 +289,8 @@ export function DriveView({ ko, folderId, onFolder, refreshKey, onConversationsC
       <button type="button" className="storage-action-button primary drive-action" disabled={Boolean(progress)} aria-label={ko ? "업로드" : "Upload"} onClick={() => fileInput.current?.click()}><Upload size={16} /><span>{ko ? "업로드" : "Upload"}</span></button>
     </div>
     <div ref={listRef} className={`drive-list ${dropKey === "list" && fileDrag ? "drop" : ""} ${loading && listing ? "loading" : ""}`} {...dropOn("list", folderId)} onContextMenu={event => { if ((event.target as Element).closest("button, input, a")) return; event.preventDefault(); openMenu(undefined, event.clientX, event.clientY, null); }} onClick={event => { if (chosen.length && !(event.target as Element).closest(".drive-item, button")) setSelected({}); }}>
-      {!listing ? <div className="storage-loading"><LoaderCircle className="spin" size={22} /></div> : <div key={`${view}:${shown.folder ?? ROOT}:${shown.search}`} className={`drive-items ${view}`}>
+      {unread ? <div className="drive-empty"><Folder size={38} /><p>{ko ? "폴더를 불러오지 못했습니다." : "The folder could not be loaded."}</p><button type="button" className="secondary-button" disabled={loading} onClick={() => { problem.current = false; setNotice(""); refresh(); }}>{ko ? "다시 시도" : "Try again"}</button></div>
+      : !listing ? <div className="storage-loading"><LoaderCircle className="spin" size={22} /></div> : <div key={`${view}:${shown.folder ?? ROOT}:${shown.search}`} className={`drive-items ${view}`}>
         {view === "list" ? items.length > 0 && <><div className="drive-columns">{column("name", ko ? "이름" : "Name", "drive-name")}{column("created", ko ? "추가한 날짜" : "Date added", "drive-date")}{column("size", ko ? "크기" : "Size", "drive-size")}</div><ul>{items.map(entry)}</ul></>
           : <>{folders.length > 0 && <><h3>{ko ? "폴더" : "Folders"}</h3><ul className="drive-tiles">{folders.map(entry)}</ul></>}{files.length > 0 && <><h3>{ko ? "파일" : "Files"}</h3><ul className="drive-cards">{files.map(entry)}</ul></>}</>}
       </div>}

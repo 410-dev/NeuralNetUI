@@ -3,6 +3,7 @@
 import { LoaderCircle } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { SsoAdminView } from "@/app/api/system/sso/route";
+import { readApiResponse } from "@/lib/client-response";
 import type { SsoNewcomers } from "@/lib/sso-provider";
 import { isGoodSsoResult, ssoMessage, ssoResultPlace } from "@/lib/sso-messages";
 import { useMessageDialog } from "./message-dialog";
@@ -16,15 +17,14 @@ export function SsoSettings({ ko, result }: { ko: boolean; result: string }) {
   const [issuer, setIssuer] = useState(""), [origins, setOrigins] = useState(""), [internalUrl, setInternalUrl] = useState(""), [clientId, setClientId] = useState(""), [clientSecret, setClientSecret] = useState(""), [adminGroup, setAdminGroup] = useState("");
   const { dialog, confirm } = useMessageDialog(ko);
   const apply = useCallback((next: SsoAdminView) => { setView(next); setIssuer(next.issuer); setInternalUrl(next.internalUrl); setOrigins((next.origins.length ? next.origins : [next.origin]).join("\n")); setAdminGroup(next.adminGroup); setClientId(""); setClientSecret(""); }, []);
-  useEffect(() => { void fetch("/api/system/sso", { cache: "no-store" }).then(async response => { const body = await response.json(); if (!response.ok) throw new Error(body.error); apply(body); }).catch(error => setNotice({ good: false, text: error instanceof Error ? error.message : String(error) })); }, [apply]);
+  useEffect(() => { void fetch("/api/system/sso", { cache: "no-store" }).then(response => readApiResponse<SsoAdminView>(response)).then(apply).catch(error => setNotice({ good: false, text: error instanceof Error ? error.message : String(error) })); }, [apply]);
   // Coming back from the SSO server, this part of a long page is what the person was at.
   const box = useRef<HTMLDivElement>(null), returned = useRef(Boolean(shown));
   useEffect(() => { if (view && returned.current) { returned.current = false; box.current?.closest(".settings-group")?.scrollIntoView({ block: "start" }); } }, [view]);
   async function act(body: Record<string, unknown>, done?: string) {
     setBusy(true); setNotice(undefined);
     try {
-      const response = await fetch("/api/system/sso", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }), answer = await response.json();
-      if (!response.ok) throw new Error(answer.error);
+      const response = await fetch("/api/system/sso", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }), answer = await readApiResponse<SsoAdminView & { url?: string }>(response, ko ? "ko" : "en");
       if (answer.url) { window.location.assign(answer.url); return; }
       apply(answer); setEditing(false); if (done) setNotice({ good: true, text: done });
     } catch (error) { setNotice({ good: false, text: error instanceof Error ? error.message : String(error) }); }
