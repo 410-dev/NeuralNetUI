@@ -1,9 +1,12 @@
+/** The chosen interface language, which the page's own language follows. */
+const pageLanguage = () => typeof document !== "undefined" && document.documentElement.lang.startsWith("en") ? "en" : "ko";
+
 /**
  * Reads a JSON API response in the browser. A body that is not JSON (a reverse proxy or tunnel error page sent in
  * place of the app's answer) becomes a readable error naming the HTTP status, instead of a bare JSON.parse failure.
  * A response that is not OK throws its `error` message.
  */
-export async function readApiResponse<T = Record<string, unknown>>(response: Response, locale: "ko" | "en" = "ko"): Promise<T> {
+export async function readApiResponse<T = Record<string, unknown>>(response: Response, locale: "ko" | "en" = pageLanguage()): Promise<T> {
   const text = await response.text();
   let body: unknown;
   try { body = text ? JSON.parse(text) : {}; }

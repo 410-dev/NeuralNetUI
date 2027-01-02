@@ -1,6 +1,7 @@
 "use client";
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { Bot, Brain, FileText, History, LoaderCircle, MessageCircle, Pencil, Plus, RotateCcw, Settings2, Trash2, UserRound, X, type LucideIcon } from "lucide-react";
+import { readApiResponse } from "@/lib/client-response";
 import { DEFAULT_PERSONAL_SWITCHES, DEFAULT_PERSONALIZATION, defaultSummaryPrompt, MAX_MEMORY_LENGTH, MAX_PERSONAL_INSTRUCTIONS, MAX_PERSONAL_NAME, MAX_SUMMARY_PROMPT, partAvailable, PERSONAL_PARTS, PERSONAL_SCOPES, scopeCovers, type MemoryEntry, type PersonalizationSettings, type PersonalPart, type PersonalScope, type PersonalSwitches } from "@/lib/personalization";
 import type { ModelConfig } from "@/lib/types";
 import { useMessageDialog } from "./message-dialog";
@@ -10,9 +11,7 @@ import "./personalization.css";
 
 async function request<T>(url: string, method = "GET", body?: unknown, keepalive = false): Promise<T> {
   const response = await fetch(url, { method, cache: "no-store", keepalive, ...(body === undefined ? {} : { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }) });
-  const value = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(value.error || `${response.status}`);
-  return value as T;
+  return readApiResponse<T>(response);
 }
 
 const SCOPE_LABELS: Record<PersonalScope, { ko: string; en: string }> = { off: { ko: "끄기", en: "Off" }, chat: { ko: "채팅만", en: "Chats" }, agent: { ko: "에이전트만", en: "Agent" }, both: { ko: "둘 다", en: "Both" } };

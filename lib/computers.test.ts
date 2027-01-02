@@ -39,6 +39,7 @@ test("a computer installed for someone else goes to whoever opens its link first
   const joined = computers.joinComputer({ code: computers.createSetup("u1", true).code, name: "for a colleague", kind: "light" });
   assert.equal(computers.listUnclaimed("u1").length, 1);
   assert.equal(computers.inviteInfo(joined.invite).name, "for a colleague");
+  assert.deepEqual(computers.inviteInfo(joined.invite).installedBy, { username: "u1", displayName: "u1" }, "the receiver sees who installed it");
   const renewed = computers.renewInvite("u1", joined.id);
   assert.throws(() => computers.acceptInvite("u2", joined.invite), /만료/);
   assert.throws(() => computers.acceptInvite("u1", renewed), /이미 연결된/);

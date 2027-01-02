@@ -1,5 +1,5 @@
 "use client";
-import { Check, Eye, EyeOff, KeyRound, LoaderCircle, Lock, X } from "lucide-react";
+import { Check, Eye, EyeOff, Globe2, KeyRound, LoaderCircle, Lock, TriangleAlert, X } from "lucide-react";
 import { useState, type FormEvent } from "react";
 import type { ToolEvent } from "@/lib/types";
 import type { SecureInputField, SecureInputKind } from "@/lib/secure-input-names";
@@ -13,9 +13,13 @@ type Outcome = { id: string; label: string; status: "filled" | "held" | "empty";
  * The card a request_user_input call shows in the chat. What the person types is sent straight to the waiting tool
  * call (it fills the page or holds the value for five minutes); it is never stored in the chat or shown to the model,
  * and the form forgets it as soon as it is sent.
+ *
+ * The title and the description are the model's words, which a page it read may have put there. `pageHost` is the
+ * server's own reading of the page that is open, so the person can tell where a value really goes.
  */
-export function SecureInputCard({ event, ko, onSubmit }: { event: ToolEvent; ko: boolean; onSubmit?: (value: unknown) => Promise<boolean> }) {
-  const args = event.arguments && typeof event.arguments === "object" ? event.arguments as { title?: string; description?: string; fields?: SecureInputField[] } : {};
+export function SecureInputCard({ event, ko, pageHost, onSubmit }: { event: ToolEvent; ko: boolean; pageHost?: string; onSubmit?: (value: unknown) => Promise<boolean> }) {
+  const args = event.arguments && typeof event.arguments === "object" ? event.arguments as { title?: string; description?: string; fields?: SecureInputField[]; pageHost?: unknown } : {};
+  const host = pageHost ?? (typeof args.pageHost === "string" ? args.pageHost : "");
   const fields = Array.isArray(args.fields) ? args.fields.filter(field => field && typeof field.id === "string") : [];
   const [open, setOpen] = useState(false), [busy, setBusy] = useState(false);
   const [values, setValues] = useState<Record<string, string>>({}), [shown, setShown] = useState<Record<string, boolean>>({});
@@ -27,6 +31,8 @@ export function SecureInputCard({ event, ko, onSubmit }: { event: ToolEvent; ko:
     try { if (await onSubmit(value)) { setValues({}); setOpen(false); } } finally { setBusy(false); }
   }
   function submit(formEvent: FormEvent) { formEvent.preventDefault(); void send({ values }); }
+  // Fields without a target are held for the page the model fills later; the others go into the open page at once.
+  const typedNow = fields.some(field => field.ref || field.selector);
   const title = args.title || (ko ? "입력 요청" : "Input requested");
   let status: React.ReactNode;
   if (event.status === "calling") status = <span className="secure-input-status"><LoaderCircle size={13} className="spin" />{ko ? "입력하는 중" : "Entering"}</span>;
@@ -40,6 +46,9 @@ export function SecureInputCard({ event, ko, onSubmit }: { event: ToolEvent; ko:
       <div><strong>{title}</strong><small>{args.description || (ko ? "가상 컴퓨터의 브라우저에 입력할 값입니다." : "For the virtual computer's browser.")}</small></div>
       {waiting && !open && <button type="button" className="secure-input-open" onClick={() => setOpen(true)}>{ko ? "입력" : "Enter"}</button>}
     </div>
+    {waiting && (host || typedNow) && <p className={`secure-input-page ${host ? "" : "unknown"}`}>{host ? <Globe2 size={14} /> : <TriangleAlert size={14} />}
+      <span>{typedNow ? (ko ? "입력되는 페이지" : "Goes into") : (ko ? "지금 열린 페이지" : "Open page")}</span><strong>{host || (ko ? "알 수 없는 페이지" : "Unknown page")}</strong>
+      {!host && <small>{ko ? "어느 사이트인지 확인하지 못했습니다. 확실하지 않으면 입력하지 마세요." : "The site could not be checked. If you are not sure, do not enter anything."}</small>}</p>}
     {waiting && open && <form className="secure-input-form" onSubmit={submit} autoComplete="on">
       {fields.map(field => {
         const secret = field.kind === "password";
