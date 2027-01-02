@@ -1,44 +1,35 @@
 // Personalization end to end: what every model is told, memories, earlier chats, the prompts a chat keeps, and the
-// composer. Needs a production build (npm run build); the browser part needs Chromium. PART=api or PART=ui runs one
-// part (they use their own port and data, so both can run at once). SHOTS=<folder> keeps screenshots.
+// composer. The browser part needs Chromium; PART=api or PART=ui runs one part. SHOTS=<folder> keeps screenshots.
 import assert from 'node:assert/strict';
-import http from 'node:http';
-import { existsSync } from 'node:fs';
-import { spawn } from 'node:child_process';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { createRequire } from 'node:module';
-import os from 'node:os';
 import path from 'node:path';
-import { once } from 'node:events';
 import Database from 'better-sqlite3';
+import { connection, delay, delta, done, findBrowser, model, modelServer, openPage, startApp, toolCall, until as waitUntil, PASSWORD } from './lib/app.mjs';
+import { backup, restore } from './lib/backup.mjs';
 
-const part = process.env.PART || 'all', delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+const part = process.env.PART || 'all';
 const calls = [], summaries = []; let tools = [], refuse = [];
 // A server that refuses input + max_tokens over its window; `extra` is what its tokenizer counts beyond our estimate.
 let strictWindow = 0, extra = 0;
 // A local server whose requests share one context: what the last summary left in it is still there when the chat goes on.
 let sharedContext = 0, held = 0; const size = body => body.messages.reduce((sum, item) => sum + String(item.content ?? '').length, 0);
-const mock = http.createServer(async (req, res) => {
-  let raw = ''; for await (const chunk of req) raw += chunk; const body = raw ? JSON.parse(raw) : {};
-  res.setHeader('Content-Type', 'application/json');
-  if (req.url === '/v1/models') return res.end(JSON.stringify({ data: [{ id: 'base' }, { id: 'other' }] }));
-  if (!body.stream) { summaries.push(body); held = size(body); return res.end(JSON.stringify({ choices: [{ message: { content: 'SUMMARY' }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 5 } })); }
+const server = await modelServer({ models: ['base', 'other'], answer(body, { response }) {
+  if (!body.stream) { summaries.push(body); held = size(body); return 'SUMMARY'; }
   calls.push(body);
   const prompt = strictWindow && Math.ceil(size(body) * .3) + extra, over = strictWindow && prompt + body.max_tokens > strictWindow;
   const full = over ? `request exceeds the context window: prompt (${prompt} tokens) + max tokens (${body.max_tokens}) exceeds the context (${strictWindow}); requests are never truncated.` : sharedContext && held + size(body) > sharedContext ? 'Context size has been exceeded.' : refuse.shift(); held = 0;
-  if (full) { res.statusCode = 400; return res.end(JSON.stringify({ error: { message: full } })); }
-  res.setHeader('Content-Type', 'text/event-stream');
-  const send = chunk => res.end(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`), call = body.messages.at(-1).role !== 'tool' ? tools.shift() : undefined;
-  if (call) return send({ choices: [{ delta: { tool_calls: [{ index: 0, id: `call-${calls.length}`, type: 'function', function: { name: call[0], arguments: JSON.stringify(call[1]) } }] }, finish_reason: 'tool_calls' }] });
-  return send({ choices: [{ delta: { content: 'Done' }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 5 } });
-});
-mock.listen(0, '127.0.0.1'); await once(mock, 'listening');
-const data = await mkdtemp(path.join(os.tmpdir(), 'neural-personal-')), file = path.join(data, 'test.sqlite3'), port = Number(process.env.PERSONAL_TEST_PORT || (part === 'ui' ? 3132 : 3131)), root = `http://127.0.0.1:${port}`;
-const child = spawn(process.execPath, ['node_modules/next/dist/bin/next', 'start', '--hostname', '127.0.0.1', '--port', String(port)], { env: { ...process.env, NEURAL_CHAT_DATA_DIR: data, NEURAL_CHAT_DB_PATH: file }, stdio: ['ignore', 'pipe', 'pipe'] });
-let logs = ''; child.stdout.on('data', chunk => logs += chunk); child.stderr.on('data', chunk => logs += chunk);
-let cookie = '', browser;
-const api = (route, method = 'GET', body, as = cookie) => fetch(root + route, { method, headers: { 'Content-Type': 'application/json', cookie: as }, ...(body ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(20000) });
-async function json(route, method, body, as) { const response = await api(route, method, body, as), value = response.status === 204 ? {} : await response.json(); assert.ok(response.ok, `${route}: ${JSON.stringify(value)}`); return value; }
+  if (full) { response.statusCode = 400; response.end(JSON.stringify({ error: { message: full } })); return undefined; }
+  const call = body.messages.at(-1).role !== 'tool' ? tools.shift() : undefined;
+  return call ? [delta(toolCall(...call, `call-${calls.length}`), 'tool_calls')] : 'Done';
+} });
+let app, root, cookie;
+/** Each part begins on a server of its own. */
+async function begin() {
+  app = await startApp({ language: 'ko' }); ({ root, cookie } = app);
+  await app.connect([connection('test', server.url, [['base', 'Base model', 'Base prompt v1'], ['other', 'Other model', 'Other prompt']].map(([id, name, systemPrompt]) => model(id, 'test', { name, systemPrompt, agentEnabled: true, contextWindowTokens: 32000 })))], value => { value.preferences.defaultModelId = 'base'; });
+  await app.plan({ agentEnabled: true });
+}
+// `as` is another account's cookie.
+const api = (route, method, body, as = cookie) => app.request(route, method, body, { cookie: as }), json = (route, method, body, as = cookie) => app.json(route, method, body, { cookie: as });
 const stamp = new Date().toISOString();
 const settings = patch => json('/api/personalization', 'PUT', { settings: patch });
 const memories = async store => (await json('/api/personalization?memories=1')).memories[store];
@@ -51,13 +42,14 @@ async function ask(id, { model = 'base', as, ...extra } = {}) {
   await json('/api/chat', 'POST', { conversationId: id, branchId: `b-${id}`, assistantMessageId, modelId: model, messages: [{ id: `u-${id}`, role: 'user', content: 'go' }], tools: { version: 2, providers: { 'a2ui-express': { enabled: false } } }, ...extra }, as);
   await (await api(`/api/chat/${id}`, 'GET', undefined, as)).text();
   const reply = (await json(`/api/conversations/${id}`, 'GET', undefined, as)).branches[0].messages.find(item => item.id === assistantMessageId);
-  const sent = calls[before]; assert.ok(sent, `no request: ${JSON.stringify(reply)} ${logs.slice(-600)}`);
+  const sent = calls[before]; assert.ok(sent, `no request: ${JSON.stringify(reply)} ${app.logs().slice(-600)}`);
   return { system: sent.messages.filter(item => item.role === 'system').map(item => item.content).join('\n'), names: (sent.tools || []).map(tool => tool.function.name), events: reply?.toolEvents || [] };
 }
 const kept = async id => (await json(`/api/conversations/${id}/personal`)).prompts;
 async function changeModel(id, patch) { const config = await json('/api/config'); config.models = patch ? config.models.map(model => model.id === id ? { ...model, ...patch } : model) : config.models.filter(model => model.id !== id); config.connections = config.connections.map(connection => ({ ...connection, models: config.models.filter(model => !model.isAlias) })); await json('/api/config', 'PUT', config); }
 
 async function apiPart() {
+  await begin();
   // ---- nothing set: nothing is added, and older clients that send no switches work
   await settings({ memoryScope: 'off' }); await newChat('plain');
   let sent = await ask('plain'); assert.equal(sent.system, 'Base prompt v1'); assert.ok(!sent.names.includes('user_memory'));
@@ -90,8 +82,8 @@ async function apiPart() {
   await newChat('temp', undefined, { temporary: true }); sent = await ask('temp'); assert.match(sent.system, /부산/); assert.ok(!sent.names.includes('user_memory') && !sent.system.includes('user_memory'), 'a temporary chat only reads');
   sent = await ask('mem2', { personalization: { memory: false } }); assert.ok(!sent.system.includes('부산') && !sent.names.includes('user_memory'));
   // Another account sees none of it.
-  const made = await api('/api/users', 'POST', { username: 'second', displayName: 'Second', password: 'Personal-20270101', role: 'user' }); assert.ok(made.ok, await made.text());
-  const login = await api('/api/auth/login', 'POST', { username: 'second', password: 'Personal-20270101' }, ''), second = login.headers.get('set-cookie').split(';')[0];
+  const made = await api('/api/users', 'POST', { username: 'second', displayName: 'Second', password: PASSWORD, role: 'user' }); assert.ok(made.ok, await made.text());
+  const second = await app.login('second');
   assert.deepEqual((await json('/api/personalization?memories=1', 'GET', undefined, second)).memories.chat, []); assert.equal((await api('/api/conversations/mem/personal', 'GET', undefined, second)).status, 404); assert.equal((await fetch(`${root}/api/personalization`)).status, 401);
 
   // ---- the agent: the workboard's memories, in its chat; no chat memory
@@ -149,29 +141,26 @@ async function apiPart() {
   // The model is gone: the prompt is still there.
   await json('/api/conversations', 'POST', { ...(await json('/api/conversations/bound')), id: 'copied', title: 'copied', activeBranchId: 'b-copied', branches: [{ id: 'b-copied', name: 'Main', messages: [message('u-copied', 'user', 'go')], createdAt: stamp, updatedAt: stamp }] }); await json('/api/conversations/copied/personal', 'POST', { action: 'copy', from: 'bound' }); assert.equal((await kept('copied')).length, 2);
   // An account that may not read a model's prompt is not shown it, and still uses it.
-  { const db = new Database(file); db.prepare("UPDATE plans SET served_model_ids = ?").run(JSON.stringify(['base', 'other'])); db.prepare("UPDATE users SET plan_id = (SELECT id FROM plans LIMIT 1) WHERE username = 'second'").run(); db.close(); }
+  { const db = new Database(app.dbPath); db.prepare("UPDATE plans SET served_model_ids = ?").run(JSON.stringify(['base', 'other'])); db.prepare("UPDATE users SET plan_id = (SELECT id FROM plans LIMIT 1) WHERE username = 'second'").run(); db.close(); }
   await json('/api/conversations', 'POST', { id: 'theirs', title: 'theirs', modelId: 'base', activeBranchId: 'b-theirs', createdAt: stamp, updatedAt: stamp, branches: [{ id: 'b-theirs', name: 'Main', messages: [message('u-theirs', 'user', 'go')], createdAt: stamp, updatedAt: stamp }] }, second);
   const theirs = await ask('theirs', { as: second }); assert.match(theirs.system, /^Base prompt v2/); { const view = await json('/api/conversations/theirs/personal', 'GET', undefined, second); assert.deepEqual([view.prompts[0].hidden, view.prompts[0].prompt], [true, '']); assert.ok(!JSON.stringify(view).includes('Base prompt')); }
   await changeModel('other', null); { const other = (await kept('bound')).find(item => item.modelId === 'other'); assert.deepEqual([other.prompt, other.available], ['Other prompt', false]); } await json('/api/conversations/bound/personal', 'POST', { action: 'remove', modelId: 'other' }); assert.equal((await kept('bound')).length, 1);
   // Deleted for good with the chat.
   await json('/api/conversations/hidden-temp/personal', 'PUT', { switches: { memory: false } });
-  { const db = new Database(file, { readonly: true }); assert.ok(db.prepare("SELECT 1 FROM conversation_personal WHERE conversation_id = 'hidden-temp'").get()); db.close(); } assert.ok((await fetch(`${root}/api/conversations/hidden-temp`, { method: 'DELETE', headers: { cookie } })).ok); { const db = new Database(file, { readonly: true }); assert.equal(db.prepare("SELECT 1 FROM conversation_personal WHERE conversation_id = 'hidden-temp'").get(), undefined); assert.equal(db.pragma('foreign_key_check').length, 0); db.close(); }
+  { const db = new Database(app.dbPath); assert.ok(db.prepare("SELECT 1 FROM conversation_personal WHERE conversation_id = 'hidden-temp'").get()); db.close(); } assert.ok((await fetch(`${root}/api/conversations/hidden-temp`, { method: 'DELETE', headers: { cookie } })).ok); { const db = new Database(app.dbPath); assert.equal(db.prepare("SELECT 1 FROM conversation_personal WHERE conversation_id = 'hidden-temp'").get(), undefined); assert.equal(db.pragma('foreign_key_check').length, 0); db.close(); }
   // A personal image carries the settings, the memories and what each chat keeps.
-  const raw = (method, body, headers) => fetch(`${root}/api/backup${method === 'GET' ? '?scope=personal' : ''}`, { method, body, headers: { cookie, 'X-Backup-Credentials': encodeURIComponent(JSON.stringify({ username: 'personalqa', password: 'Personal-20270101' })), ...headers }, signal: AbortSignal.timeout(40000) });
-  const image = await raw('GET'); assert.ok(image.ok, `backup ${image.status}`); const bytes = new Uint8Array(await image.arrayBuffer()), before = { memories: await memories('chat'), prompts: await kept('bound'), settings: (await json('/api/personalization')).settings };
+  const image = await backup(app), before = { memories: await memories('chat'), prompts: await kept('bound'), settings: (await json('/api/personalization')).settings };
   await json('/api/personalization/memories', 'DELETE', { store: 'chat', all: true }); await json('/api/conversations/bound/personal', 'POST', { action: 'remove', modelId: 'base' }); await settings({ summaryPrompt: 'changed' });
-  const restored = await raw('POST', bytes, { 'Content-Type': 'application/octet-stream', 'X-Backup-Scope': 'personal', 'X-Restore-Mode': 'replace' }); assert.ok(restored.ok, await restored.text());
+  await restore(app, image, { mode: 'replace' });
   assert.deepEqual({ memories: await memories('chat'), prompts: await kept('bound'), settings: (await json('/api/personalization')).settings }, before); assert.ok(before.memories.length && before.prompts.length);
 }
 
 async function uiPart() {
-  const executablePath = process.env.CHROMIUM || ['/usr/bin/chromium', '/opt/pw-browsers/chromium'].find(existsSync);
-  let playwright; try { playwright = createRequire(path.resolve('package.json'))('playwright-core'); } catch { try { playwright = createRequire('/')('playwright'); } catch { /* none */ } }
-  if (!executablePath || !playwright) { console.log('Chromium was not found: the browser part was skipped.'); return; }
-  browser = await playwright.chromium.launch({ executablePath, args: ['--no-sandbox'] }); const errors = [];
-  const open = async (viewport, extra = {}) => { const context = await browser.newContext({ viewport, deviceScaleFactor: 1, locale: 'ko-KR', ...extra }); const [name, value] = cookie.split(/=(.*)/s); await context.addCookies([{ name, value, url: root }]); const page = await context.newPage(); page.setDefaultTimeout(8000); page.on('pageerror', error => errors.push(String(error))); await page.goto(root); return page; };
+  if (!await findBrowser()) return;
+  await begin();
+  const errors = [], open = async (viewport, extra = {}) => { const page = await openPage(app, { viewport, deviceScaleFactor: 1, locale: 'ko-KR', ...extra }); page.setDefaultTimeout(8000); page.on('pageerror', error => errors.push(String(error))); await page.goto(root); return page; };
   const shot = async (page, name) => { if (process.env.SHOTS) { await delay(350); await page.screenshot({ path: path.join(process.env.SHOTS, `${name}.png`) }); } };
-  const until = async (check, label) => { for (let i = 0; i < 80; i++) { if (await check()) return; await delay(50); } assert.fail(label); };
+  const until = (check, label) => waitUntil(label, check, { timeout: 4000 });
   await newChat('first', [message('u-first', 'user', 'go'), message('a-first', 'assistant', 'hello')]);
   for (const text of ['부산에 살고 재택근무를 한다', '코드 예시는 TypeScript를 선호함']) await json('/api/personalization/memories', 'POST', { store: 'chat', text });
   await json('/api/agent?language=ko'); await json('/api/personalization/memories', 'POST', { store: 'agent', text: '회의는 오후에만 잡기\n오전은 집중 시간' });
@@ -228,17 +217,6 @@ async function uiPart() {
   assert.deepEqual(errors, []);
 }
 
-try {
-  for (let i = 0; i < 150; i++) { try { if ((await fetch(root + '/api/auth/status')).ok) break; } catch {} await delay(100); }
-  const setup = await api('/api/auth/setup', 'POST', { username: 'personalqa', displayName: 'Personal QA', password: 'Personal-20270101' }); assert.equal(setup.status, 201); cookie = setup.headers.get('set-cookie').split(';')[0];
-  const config = await json('/api/config');
-  const model = (id, name, systemPrompt) => ({ id, sourceModel: id, name, systemPrompt, isAlias: false, visible: true, agentEnabled: true, connectionId: 'test', reasoningSupported: false, reasoningEfforts: [], reasoningPresets: [], contextWindowTokens: 32000 });
-  config.models = [model('base', 'Base model', 'Base prompt v1'), model('other', 'Other model', 'Other prompt')];
-  config.connections = [{ id: 'test', name: 'Mock', driver: 'openai', baseUrl: `http://127.0.0.1:${mock.address().port}/v1`, apiKey: '', models: config.models }];
-  config.preferences.language = 'ko'; config.preferences.defaultModelId = 'base'; config.harnessSettings = { ...config.harnessSettings, titleEnabled: false };
-  await json('/api/config', 'PUT', config);
-  { const db = new Database(file); db.prepare('UPDATE plans SET agent_enabled = 1, served_model_ids = ?').run(JSON.stringify(['base', 'other'])); db.close(); }
-  if (part !== 'ui') { await apiPart(); console.log('Personalization API checks passed.'); }
-  if (part === 'ui') { await uiPart(); console.log('Personalization browser checks passed.'); }
-} catch (error) { console.error(logs.slice(-3000)); throw error; }
-finally { await browser?.close().catch(() => undefined); child.kill(); mock.closeAllConnections?.(); mock.close(); await delay(300); await rm(data, { recursive: true, force: true }).catch(() => undefined); }
+if (part !== 'ui') await apiPart();
+if (part !== 'api') await uiPart();
+done('prompts, memories and earlier chats of every model, and their place in the page');

@@ -88,12 +88,13 @@ chmod +x deploy-docker-linux.sh
 ## 개발
 
 ```bash
-npm test          # lib/*.test.ts 단위 테스트
-npx tsc --noEmit  # 타입 검사
-npm run build     # 프로덕션 빌드
+npm run typecheck         # 타입 검사
+npm test                  # lib/ 단위 테스트
+npm run build             # 프로덕션 빌드
+npm run test:integration  # 빌드한 서버로 통합 검증
 ```
 
-빌드 후 `node scripts/test-audit-integration.mjs`로 임시 DB와 모의 서버를 사용한 통합 검증을 실행할 수 있습니다. 실제 연결 설정과 모델에는 접근하지 않습니다. 전체 목록은 [운영 문서](docs/operations.md#통합-검증-스크립트)에 있습니다.
+통합 검증은 임시 DB와 모의 서버를 사용하며 실제 연결 설정과 모델에는 접근하지 않습니다. `npm run test:integration -- --only chat`처럼 일부만 실행할 수 있습니다. 전체 목록은 [운영 문서](docs/operations.md#통합-검증-스크립트)에 있습니다.
 
 프론트엔드 디자인 규칙은 [`design/MASTER.md`](design/MASTER.md)를 따릅니다.
 
@@ -114,4 +115,4 @@ design/     디자인 언어 규칙
 
 복원할 서버에 로그인한 뒤 백업 범위와 병합·대체 방식을 고르고, 이미지를 만들 때의 로그인 정보를 입력합니다. 개인 이미지와 사용자별 이미지는 서로 바꿔 쓸 수 있으며, ID와 첨부 링크가 복원하는 쪽 소유자에 맞게 옮겨집니다. 계정 복원은 최고 관리자만 할 수 있고, 이미 있는 사용자 이름은 로컬 ID에 맞추며, 복원을 실행하는 최고 관리자 계정은 그대로 유지합니다. 복원도 대상 서버의 저장소 한도를 지킵니다. 이전 버전(Beta 15)에서 만든 암호화되지 않은 `.7z` 파일은 원래 설치본에서 암호화 이미지로 다시 만들어야 합니다.
 
-검증: `npm test`, `npx tsc --noEmit`, `npm run build`, `node --experimental-strip-types scripts/test-beta16-backup-integration.mjs`. 통합 검증은 모든 범위·방식 조합, 암호문 변조, 잘못된 로그인 정보, 롤백, 별도의 새 복원 대상까지 확인합니다. 패키지된 standalone 런타임을 검증하려면 `BACKUP_QA_APP_DIR`와 `BACKUP_QA_NODE`를 지정합니다. 이 저장소에는 별도의 lint 명령이 없습니다.
+검증: `npm run test:integration -- --only backup,backup-models,mcp,personalization`. 모든 범위·방식 조합, 암호문 변조, 잘못된 로그인 정보, 롤백, 별도의 새 복원 대상까지 확인합니다. 이 저장소에는 별도의 lint 명령이 없습니다.

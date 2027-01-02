@@ -4,14 +4,8 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { createHash, randomBytes } from 'node:crypto';
-import { spawn } from 'node:child_process';
-import { mkdtemp } from 'node:fs/promises';
-import os from 'node:os';
-import path from 'node:path';
-import { once } from 'node:events';
-import Database from 'better-sqlite3';
+import { done, listen, startApp } from './lib/app.mjs';
 
-const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 const clients = new Map(), codes = new Map(), tokens = new Set(), refreshes = new Set();
 const log = [];
 let base = '';
@@ -54,45 +48,35 @@ const mock = http.createServer(async (req, res) => {
   }
   json(res, 404, {});
 });
-mock.listen(0, '127.0.0.1'); await once(mock, 'listening'); base = `http://127.0.0.1:${mock.address().port}`;
+base = `http://127.0.0.1:${await listen(mock)}`;
 
-const data = await mkdtemp(path.join(os.tmpdir(), 'neural-mcp-oauth-')); const dbPath = path.join(data, 'test.sqlite3');
-const port = Number(process.env.MCP_OAUTH_TEST_PORT || 32397); const root = `http://127.0.0.1:${port}`;
-const child = spawn(process.execPath, ['node_modules/next/dist/bin/next', 'start', '--hostname', '127.0.0.1', '--port', String(port)], { env: { ...process.env, NEURAL_CHAT_DATA_DIR: data, NEURAL_CHAT_DB_PATH: dbPath }, stdio: ['ignore', 'pipe', 'pipe'] });
-let logs = ''; child.stdout.on('data', chunk => logs += chunk); child.stderr.on('data', chunk => logs += chunk);
-let cookie = '';
-const api = (route, method = 'GET', body, headers = {}) => fetch(root + route, { method, headers: { 'Content-Type': 'application/json', cookie, ...headers }, ...(body ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(20000) });
-async function call(route, method, body, headers) { const response = await api(route, method, body, headers); const value = await response.json(); assert.ok(response.ok, `${route}: ${JSON.stringify(value)}`); return value; }
-try {
-  for (let i = 0; i < 150; i++) { try { if ((await fetch(root + '/api/auth/status')).ok) break; } catch {} await delay(100); }
-  const setup = await api('/api/auth/setup', 'POST', { username: 'oauthqa', displayName: 'OAuth QA', password: 'OAuthLocal-20261228' }); assert.equal(setup.status, 201); cookie = setup.headers.get('set-cookie').split(';')[0];
-  { const db = new Database(dbPath); db.prepare('UPDATE plans SET mcp_enabled = 1, max_mcp_connections = 5').run(); db.close(); }
-  // Only the URL: no client id, secret or token.
-  const { connection } = await call('/api/mcp-connections', 'POST', { name: 'Journal', url: `${base}/mcp`, authType: 'oauth', oauth: { mode: 'auto' } });
-  assert.equal(connection.oauth.mode, 'auto'); assert.equal(connection.oauth.signedIn, false); assert.equal(connection.oauth.registered, false);
-  const start = await api(`/api/mcp-connections/${connection.id}/oauth`, 'POST', undefined, { Origin: root }); assert.equal(start.status, 200);
-  const started = await start.json(), browser = start.headers.get('set-cookie'); assert.match(browser, /HttpOnly; SameSite=Lax/);
-  assert.equal(started.redirectUri, `${root}/api/mcp-connections/oauth/callback`);
-  assert.equal(clients.size, 1); const registered = [...clients.values()][0];
-  assert.equal(registered.token_endpoint_auth_method, 'none'); assert.equal(registered.client_name, 'NeuralNetUI');
-  const authorize = await fetch(started.url, { redirect: 'manual' }); assert.equal(authorize.status, 302);
-  // Somebody else who was sent the address cannot finish it; the browser that started it can.
-  const stranger = await fetch(authorize.headers.get('location')); assert.equal(stranger.status, 400); assert.match(await stranger.text(), /시작한 브라우저/);
-  const callback = await fetch(authorize.headers.get('location'), { headers: { cookie: browser.split(';')[0] } }); const page = await callback.text();
-  assert.equal(callback.status, 200, page); assert.match(page, /MCP 로그인 완료/);
-  const listed = (await call('/api/mcp-connections')).connections.find(item => item.id === connection.id);
-  assert.equal(listed.oauth.signedIn, true); assert.equal(listed.oauth.canRefresh, true); assert.equal(listed.oauth.issuer, base); assert.equal(listed.oauth.clientId, '', 'the registered client id is not shown');
-  const tools = await call(`/api/mcp-connections/${connection.id}/tools`);
-  assert.deepEqual(tools.tools.map(tool => tool.name), ['write_entry', 'list_entries']);
-  // An expired access token is renewed with the refresh token.
-  { const db = new Database(dbPath); const row = db.prepare('SELECT oauth FROM mcp_connections WHERE id = ?').get(connection.id); db.prepare('UPDATE mcp_connections SET oauth = ? WHERE id = ?').run(JSON.stringify({ ...JSON.parse(row.oauth), expiresAt: Date.now() - 1000 }), connection.id); db.close(); }
-  await call(`/api/mcp-connections/${connection.id}/tools`);
-  assert.ok(log.includes('refreshed'), 'refresh grant used');
-  // Saving the dialog again keeps the registration and the sign-in.
-  await call(`/api/mcp-connections/${connection.id}`, 'PUT', { name: 'Journal diary', url: `${base}/mcp`, authType: 'oauth', oauth: { mode: 'auto' } });
-  assert.equal((await call('/api/mcp-connections')).connections[0].oauth.signedIn, true);
-  // Switching to a pasted token drops the sign-in record.
-  await call(`/api/mcp-connections/${connection.id}`, 'PUT', { name: 'Journal diary', url: `${base}/mcp`, authType: 'oauth', credential: 'pasted-token' });
-  const pasted = (await call('/api/mcp-connections')).connections[0]; assert.equal(pasted.oauth, undefined); assert.equal(pasted.hasCredential, true);
-  console.log('PASS: MCP OAuth discovery from the 401, dynamic registration, PKCE sign-in through the callback, tools with the token, refresh, re-save, switch to pasted token');
-} catch (error) { console.error(logs.slice(-5000)); console.error(log.join('\n')); throw error; } finally { child.kill(); mock.close(); }
+const app = await startApp({ language: 'ko' }), { root, json: call } = app;
+await app.plan({ mcpEnabled: true, maxMcpConnections: 5 });
+// Only the URL: no client id, secret or token.
+const { connection } = await call('/api/mcp-connections', 'POST', { name: 'Journal', url: `${base}/mcp`, authType: 'oauth', oauth: { mode: 'auto' } });
+assert.equal(connection.oauth.mode, 'auto'); assert.equal(connection.oauth.signedIn, false); assert.equal(connection.oauth.registered, false);
+const start = await app.request(`/api/mcp-connections/${connection.id}/oauth`, 'POST', undefined, { headers: { Origin: root } }); assert.equal(start.status, 200);
+const started = await start.json(), browser = start.headers.get('set-cookie'); assert.match(browser, /HttpOnly; SameSite=Lax/);
+assert.equal(started.redirectUri, `${root}/api/mcp-connections/oauth/callback`);
+assert.equal(clients.size, 1); const registered = [...clients.values()][0];
+assert.equal(registered.token_endpoint_auth_method, 'none'); assert.equal(registered.client_name, 'NeuralNetUI');
+const authorize = await fetch(started.url, { redirect: 'manual' }); assert.equal(authorize.status, 302);
+// Somebody else who was sent the address cannot finish it; the browser that started it can.
+const stranger = await fetch(authorize.headers.get('location')); assert.equal(stranger.status, 400); assert.match(await stranger.text(), /시작한 브라우저/);
+const callback = await fetch(authorize.headers.get('location'), { headers: { cookie: browser.split(';')[0] } }); const page = await callback.text();
+assert.equal(callback.status, 200, page); assert.match(page, /MCP 로그인 완료/);
+const listed = (await call('/api/mcp-connections')).connections.find(item => item.id === connection.id);
+assert.equal(listed.oauth.signedIn, true); assert.equal(listed.oauth.canRefresh, true); assert.equal(listed.oauth.issuer, base); assert.equal(listed.oauth.clientId, '', 'the registered client id is not shown');
+const tools = await call(`/api/mcp-connections/${connection.id}/tools`);
+assert.deepEqual(tools.tools.map(tool => tool.name), ['write_entry', 'list_entries']);
+// An expired access token is renewed with the refresh token.
+app.sql(db => { const row = db.prepare('SELECT oauth FROM mcp_connections WHERE id = ?').get(connection.id); db.prepare('UPDATE mcp_connections SET oauth = ? WHERE id = ?').run(JSON.stringify({ ...JSON.parse(row.oauth), expiresAt: Date.now() - 1000 }), connection.id); });
+await call(`/api/mcp-connections/${connection.id}/tools`);
+assert.ok(log.includes('refreshed'), 'refresh grant used');
+// Saving the dialog again keeps the registration and the sign-in.
+await call(`/api/mcp-connections/${connection.id}`, 'PUT', { name: 'Journal diary', url: `${base}/mcp`, authType: 'oauth', oauth: { mode: 'auto' } });
+assert.equal((await call('/api/mcp-connections')).connections[0].oauth.signedIn, true);
+// Switching to a pasted token drops the sign-in record.
+await call(`/api/mcp-connections/${connection.id}`, 'PUT', { name: 'Journal diary', url: `${base}/mcp`, authType: 'oauth', credential: 'pasted-token' });
+const pasted = (await call('/api/mcp-connections')).connections[0]; assert.equal(pasted.oauth, undefined); assert.equal(pasted.hasCredential, true);
+done('MCP OAuth discovery from the 401, dynamic registration, PKCE sign-in through the callback, tools with the token, refresh, re-save, switch to pasted token');
