@@ -226,7 +226,8 @@ try {
     const started = await outside.go(`/api/auth/sso/start?app=${id}&kind=${kind}`); assert.equal(await outside.through(started.headers.get("location")), "/sso/approve");
     assert.equal(await outside.signedIn(), undefined, "the browser itself is not signed in"); assert.equal((await collect()).status, 202, "not before it is allowed");
     assert.equal((await outside.json("/api/auth/sso/approve")).app, id);
-    await outside.json("/api/auth/sso/approve", { method: "POST", body: { allow } });
+    assert.equal((await outside.go("/api/auth/sso/approve", { method: "POST", body: { allow, app: hash("another sign-in") } })).status, 400, "the answer is for the sign-in the page showed");
+    await outside.json("/api/auth/sso/approve", { method: "POST", body: { allow, app: id } });
     const answer = await collect(), body = await answer.json(); assert.deepEqual(await (await collect()).json(), body, "a lost answer can be fetched again");
     return answer.ok ? body.code : body.error;
   };

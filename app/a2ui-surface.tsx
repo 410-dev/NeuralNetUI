@@ -157,14 +157,13 @@ const JUSTIFY: Record<string, CSSProperties["justifyContent"]> = { start: "flex-
 const ALIGN: Record<string, CSSProperties["alignItems"]> = { start: "flex-start", center: "center", end: "flex-end", stretch: "stretch" };
 
 /**
- * Media at the address a component names. One put together from the form's data can carry what the person types, and
- * chats stored before such addresses were refused are still drawn, so it waits for a click even when media load by
- * themselves otherwise.
+ * Media at the address a component names. One put together from the form's data would carry what the person types to
+ * another server. New surfaces with one are refused (lib/a2ui/validate.ts); chats stored before that are still drawn.
  */
 function Media({ address, url, kind, children }: { address: unknown; url: string; kind: "image" | "video" | "audio"; children: ReactNode }) {
-  const preference = useContext(RemoteMediaContext);
-  const { ko } = useContext(SurfaceContext)!;
-  return <RemoteMediaContext.Provider value={{ auto: preference.auto && typeof address === "string", ko }}><RemoteMedia url={url} kind={kind}>{children}</RemoteMedia></RemoteMediaContext.Provider>;
+  const { auto } = useContext(RemoteMediaContext), { ko } = useContext(SurfaceContext)!;
+  if (typeof address !== "string") return <span className="remote-media refused"><CircleAlert size={16} aria-hidden="true" /><span>{ko ? "입력값으로 주소를 만드는 미디어라 표시하지 않았습니다." : "Not shown: this media's address is built from what is entered here."}</span></span>;
+  return <RemoteMediaContext.Provider value={{ auto, ko }}><RemoteMedia url={url} kind={kind}>{children}</RemoteMedia></RemoteMediaContext.Provider>;
 }
 
 function A2Video({ component, scope }: { component: A2uiComponent; scope: EvalScope }) {
