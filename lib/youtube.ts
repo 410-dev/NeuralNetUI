@@ -95,6 +95,8 @@ const sharedCookiesPath = path.join(cookiesDir, "shared.txt");
 /** Earlier releases kept one file per account; such a file is still used when no server-wide file is set. */
 const personalCookiesPath = (userId: string) => path.join(cookiesDir, `${userId.replace(/[^A-Za-z0-9_-]/g, "_")}.txt`);
 
+export const removePersonalYoutubeCookies = (userId: string) => fs.rm(personalCookiesPath(userId), { force: true });
+
 export async function youtubeCookiesStatus() {
   try { const stats = await fs.stat(sharedCookiesPath); return { present: true, updatedAt: stats.mtime.toISOString(), size: stats.size }; }
   catch { return { present: false }; }

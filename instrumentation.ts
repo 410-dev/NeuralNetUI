@@ -4,6 +4,10 @@ export async function register() {
   // Before the first request: computers reconnect as soon as the port answers.
   const { installComputerHub } = await import("./lib/computer-hub");
   installComputerHub();
+  const { releaseAllPlanAdmissions } = await import("./lib/plans");
+  releaseAllPlanAdmissions();
+  const { announceSetupCode } = await import("./lib/setup-code");
+  announceSetupCode();
   const { ensureAgentScheduler } = await import("./lib/agent/runtime");
   ensureAgentScheduler();
   const { ensureScheduleClock } = await import("./lib/schedules/clock");

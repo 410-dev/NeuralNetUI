@@ -1,6 +1,6 @@
-import { authErrorResponse, requireAdmin, requireUser } from "@/lib/auth";
+import { AuthError, authErrorResponse, requireAdmin, requireUser } from "@/lib/auth";
 import { canUseModel, readConfig } from "@/lib/config";
-import { connectionForModel } from "@/lib/connection-drivers";
+import { connectionForModel, isConnectionDriver } from "@/lib/connection-drivers";
 import { connectionStates } from "@/lib/connection-status";
 import type { ConnectionDriver } from "@/lib/types";
 
@@ -33,9 +33,9 @@ export async function POST(request: Request) {
       try { new URL(baseUrl); } catch { return id ? [{ id, driver: "openai" as ConnectionDriver, baseUrl: "", apiKey: "", invalid: true }] : []; }
       const saved = config.connections.find(connection => connection.id === id);
       const clearApiKey = draft.clearApiKey === true;
-      const driver = ["lmstudio", "google", "anthropic"].includes(String(draft.driver)) ? draft.driver : "openai";
+      if (!isConnectionDriver(draft.driver)) throw new AuthError("알 수 없는 연결 종류입니다.", 400);
       const backupUrls = (Array.isArray(draft.backupUrls) ? draft.backupUrls : []).slice(0, 16).map(url => String(url || "").trim()).filter(url => { try { new URL(url); return true; } catch { return false; } });
-      return [{ id, driver: driver as ConnectionDriver, baseUrl, backupUrls, apiKey: clearApiKey ? "" : String(draft.apiKey || saved?.apiKey || ""), clearApiKey, disabled: draft.disabled === true, invalid: false }];
+      return [{ id, driver: draft.driver, baseUrl, backupUrls, apiKey: clearApiKey ? "" : String(draft.apiKey || saved?.apiKey || ""), clearApiKey, disabled: draft.disabled === true, invalid: false }];
     });
     const statuses = await connectionStates(drafts.filter(item => !item.invalid), process.env.OPENAI_API_KEY || "");
     for (const item of drafts) if (item.invalid) statuses[item.id] = "offline";

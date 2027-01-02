@@ -1,11 +1,10 @@
 import { NextResponse } from "next/server";
 import { inferModel, readConfig } from "@/lib/config";
-import { authErrorResponse, requireAdmin } from "@/lib/auth";
+import { AuthError, authErrorResponse, requireAdmin } from "@/lib/auth";
 import { discoverModelRecords, discoverPropsSamplingDefaults } from "@/lib/model-discovery";
 import { lmStudioSamplingDefaults } from "@/lib/lm-studio-progress";
 import { ConnectionError } from "@/lib/connection-errors";
-import { envApiKey, isCloudDriver } from "@/lib/connection-drivers";
-import type { ConnectionDriver } from "@/lib/types";
+import { envApiKey, isCloudDriver, isConnectionDriver } from "@/lib/connection-drivers";
 
 export const dynamic = "force-dynamic";
 
@@ -15,7 +14,9 @@ export async function POST(request: Request) {
     const body = await request.json().catch(() => ({}));
     const config = await readConfig();
     const saved = config.connections.find((connection) => connection.id === body.id);
-    const driver: ConnectionDriver = ["lmstudio", "google", "anthropic", "basalt", "strata"].includes(body.driver) ? body.driver : "openai";
+    // Never a guess: the driver decides which server's key from the environment is sent along.
+    const driver = body.driver ?? saved?.driver;
+    if (!isConnectionDriver(driver)) throw new AuthError("알 수 없는 연결 종류입니다.", 400);
     const baseUrl = String(body.baseUrl || saved?.baseUrl || "");
     const apiKey = (body.clearApiKey ?? saved?.clearApiKey) ? "" : String(body.apiKey || saved?.apiKey || envApiKey(driver) || "");
     const items = await discoverModelRecords(driver, baseUrl, apiKey);

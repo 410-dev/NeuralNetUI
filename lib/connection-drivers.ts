@@ -2,6 +2,10 @@ import type { ConnectionConfig, ConnectionDriver, ModelConfig } from "./types";
 import { applyPreferredOrder } from "./ordered-list.ts";
 import { inheritReasoning } from "./reasoning-capabilities.ts";
 
+/** Every kind of model server. Anything that accepts one from outside checks it against this list. */
+export const CONNECTION_DRIVERS = ["openai", "lmstudio", "google", "anthropic", "lmf", "basalt", "strata"] as const satisfies readonly ConnectionDriver[];
+export const isConnectionDriver = (value: unknown): value is ConnectionDriver => (CONNECTION_DRIVERS as readonly unknown[]).includes(value);
+
 export function connectionRoot(baseUrl: string) {
   const url = new URL(baseUrl);
   url.pathname = url.pathname.replace(/\/(?:v1|api\/v[01])\/?$/, "") || "/";

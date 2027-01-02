@@ -28,18 +28,25 @@ const recent = (key: string, now: number) => (failures().get(key) || []).filter(
 export function assertLoginAllowed(username: string, address: string, now = Date.now()) {
   for (const [key, limit] of keysFor(username, address)) { const list = recent(key, now); if (list.length >= limit) throw new LoginLimitError((list[list.length - limit] + WINDOW_MS - now) / 1000); }
 }
+/** Counts one attempt as a failure. Returns what takes it back. */
 export function noteLoginFailure(username: string, address: string, now = Date.now()) {
   const store = failures();
   if (store.size > MAX_KEYS) for (const key of [...store.keys()]) if (!recent(key, now).length) store.delete(key);
-  for (const [key] of keysFor(username, address)) store.set(key, [...recent(key, now), now]);
+  const keys = keysFor(username, address).map(([key]) => key);
+  for (const key of keys) store.set(key, [...recent(key, now), now]);
+  return () => { for (const key of keys) { const list = store.get(key), index = list ? list.indexOf(now) : -1; if (index >= 0) store.set(key, list!.toSpliced(index, 1)); } };
 }
 /** A right password clears the account's own count, not the address's: that one may be trying other accounts. */
 export function noteLoginSuccess(username: string, address: string) { for (const [key] of keysFor(username, address).slice(0, 2)) failures().delete(key); }
 
-/** Checks a password under the limit. */
+/**
+ * Checks a password under the limit. The attempt counts from the moment it starts: checking takes a while, and a
+ * hundred guesses sent together would otherwise all begin before the first one has failed.
+ */
 export async function limited<T>(username: string, request: Request, check: () => Promise<T>, wrongPassword = 401): Promise<T> {
   const address = clientAddress(request);
   assertLoginAllowed(username, address);
-  try { const result = await check(); noteLoginSuccess(username, address); return result; }
-  catch (error) { if ((error as { status?: unknown })?.status === wrongPassword) noteLoginFailure(username, address); throw error; }
+  const takeBack = noteLoginFailure(username, address);
+  try { const result = await check(); takeBack(); noteLoginSuccess(username, address); return result; }
+  catch (error) { if ((error as { status?: unknown })?.status !== wrongPassword) takeBack(); throw error; }
 }

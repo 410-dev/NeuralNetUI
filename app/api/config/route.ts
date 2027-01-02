@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { ZodError } from "zod";
 import { globalConfig, publicConfig, readConfig, writeConfigForUser, type ConfigScope } from "@/lib/config";
-import { AuthError, authErrorResponse, readUserPreferences, requireUser, type AuthUser } from "@/lib/auth";
+import { accountById, AuthError, authErrorResponse, requireUser, type AuthUser } from "@/lib/auth";
 
 export const dynamic = "force-dynamic";
 
@@ -12,26 +12,24 @@ function scopeOf(request: Request, user: AuthUser): ConfigScope {
   if (user.role !== "admin" && user.role !== "superadmin") throw new AuthError("Administrator access required.", 403);
   return "global";
 }
+const answer = async (user: AuthUser, scope: ConfigScope) => { const config = await readConfig(); return NextResponse.json(scope === "global" ? globalConfig(config, user) : publicConfig(config, user)); };
 
 export async function GET(request: Request) {
-  try { const user = requireUser(request), config = await readConfig(); return NextResponse.json(scopeOf(request, user) === "global" ? globalConfig(config, user) : publicConfig(config, user)); }
+  try { const user = requireUser(request); return await answer(user, scopeOf(request, user)); }
   catch (error) { return authErrorResponse(error); }
 }
 
+/** Saves and answers with what a new GET returns: the page goes on with the answer, so a value it lacked would be lost at the next save. */
 export async function PUT(request: Request) {
   try {
     const incoming = await request.json();
     const user = requireUser(request);
     const scope = scopeOf(request, user);
-    const saved = await writeConfigForUser(incoming, user, scope);
-    if (scope === "global") return NextResponse.json(globalConfig(saved, user));
-    const admin = user.role === "admin" || user.role === "superadmin";
-    // Preferences are re-read so the answer carries what was stored, such as personal prompts the server filtered.
-    const stored = readUserPreferences(user.id);
-    return NextResponse.json(publicConfig(saved, { ...user, displayName: admin ? incoming.profile?.name || user.displayName : user.displayName, preferences: { ...user.preferences, modelSystemPrompts: stored.modelSystemPrompts, sendReasoningToModel: incoming.preferences?.sendReasoningToModel, exportReasoning: incoming.preferences?.exportReasoning, language: incoming.preferences?.language, showModelIdentifiers: incoming.preferences?.showModelIdentifiers, renderStrikethrough: incoming.preferences?.renderStrikethrough, defaultModelId: incoming.preferences?.defaultModelId, defaultReasoningPresetId: incoming.preferences?.defaultReasoningPresetId, aliasBaseModelIds: incoming.preferences?.aliasBaseModelIds, appearance: incoming.preferences?.appearance } }));
+    await writeConfigForUser(incoming, user, scope);
+    return await answer(accountById(user.id) || user, scope);
   } catch (error) {
     return NextResponse.json(
-      { error: error instanceof ZodError ? error.issues[0]?.message : error instanceof Error ? error.message : "설정을 저장하지 못했습니다." },
+      { error: error instanceof ZodError ? error.issues[0]?.message : error instanceof Error ? error.message : "설정을 저장하지 못했습니다.", ...(error instanceof AuthError && error.code ? { code: error.code } : {}) },
       { status: error && typeof error === "object" && "status" in error ? Number(error.status) : 400 },
     );
   }
