@@ -98,6 +98,7 @@ export async function startApp({ env = {}, data = path.join(tempFolder("data"), 
       }, { timeout: 90_000, every: 100 });
     },
     stop: signal => stopped(child, signal),
+    process: () => child,
 
     /** A body that is an object goes as JSON; bytes and forms go as they are. */
     request(route, method = "GET", body, { cookie = app.cookie, headers = {}, timeout = 60_000, redirect } = {}) {
