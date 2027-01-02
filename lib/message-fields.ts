@@ -56,6 +56,7 @@ export const MESSAGE_FIELDS = {
   modelName: { column: "model_name" },
   routedModel: { column: "routed_model" },
   providerFailures: { column: "provider_failures", json: true, read: readProviderFailures },
+  finishReason: { column: "finish_reason", read: value => value === "length" || value === "content_filter" ? value : undefined },
   agentKind: { column: "agent_kind", read: value => value === "notice" || value === "context" ? value : undefined },
   contextPrefix: { column: "context_prefix" },
   agentRunId: { column: "agent_run_id" },

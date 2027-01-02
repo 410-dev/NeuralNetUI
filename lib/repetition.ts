@@ -142,32 +142,46 @@ function stableStringify(value: unknown): string {
 }
 
 /**
- * Tool calls loop too: the same call made again and again counts like a repeated paragraph, and a sequence of calls
- * made again counts like a repeated paragraph group.
+ * Looking, acting and looking again is ordinary work, so a sequence of calls has to come back more often than a group of
+ * paragraphs before it counts as a loop.
  */
-export function detectToolCallRepetition(calls: Array<{ name: string; arguments?: unknown }>, settings: RepetitionSettings): RepetitionFinding | undefined {
-  const units = calls.map(call => `${call.name} ${stableStringify(call.arguments ?? {})}`);
-  if (units.length < 2) return undefined;
-  if (settings.paragraphGroup.enabled) {
-    let best = { count: 0, unit: "" };
-    const n = units.length;
-    for (let size = 2; size <= Math.min(MAX_GROUP_SIZE, Math.floor(n / 2)); size += 1) for (let start = 0; start + size * 2 <= n; start += 1) {
-      const block = units.slice(start, start + size);
-      if (block.every(item => item === block[0])) continue;
-      let count = 1;
-      while (start + (count + 1) * size <= n && block.every((item, offset) => units[start + count * size + offset] === item)) count += 1;
-      if (count > best.count) best = { count, unit: block.join("\n") };
-    }
-    if (best.count >= settings.paragraphGroup.threshold) return finding("tool", "paragraphGroup", best);
-  }
+export const MIN_TOOL_SEQUENCES = 4;
+export type FinishedCall = { name: string; arguments?: unknown; result?: unknown };
+
+/**
+ * Tool calls loop too: the same call made again and again counts like a repeated paragraph, and a sequence of calls
+ * made again counts like a repeated paragraph group. Only finished calls that also brought the same results count, and
+ * only a loop that is still going: it reaches the last call, and `next` (the call about to run) would continue it.
+ */
+export function detectToolCallRepetition(calls: FinishedCall[], settings: RepetitionSettings, next?: Omit<FinishedCall, "result">): RepetitionFinding | undefined {
+  const unitOf = (call: FinishedCall) => `${call.name} ${stableStringify(call.arguments ?? {})}`;
+  const units = calls.map(unitOf), results: string[] = [], n = units.length;
+  // Results can be long; they are read only where the calls already match.
+  const resultOf = (index: number) => results[index] ??= stableStringify(calls[index].result);
+  const same = (a: number, b: number) => units[a] === units[b] && resultOf(a) === resultOf(b);
+  const upcoming = next && unitOf(next);
+  /** How often the last `size` calls were made in a row, the last time included. */
+  const runs = (size: number) => {
+    if (size > n || upcoming !== undefined && units[n - size] !== upcoming) return 0;
+    let matched = 0;
+    while (n - 1 - matched - size >= 0 && same(n - 1 - matched, n - 1 - matched - size)) matched += 1;
+    return Math.floor(matched / size) + 1;
+  };
   if (settings.paragraph.enabled) {
-    const run = longestRun(units, () => true);
-    if (run.count >= settings.paragraph.threshold) return finding("tool", "paragraph", run);
+    const count = runs(1);
+    if (count >= settings.paragraph.threshold) return finding("tool", "paragraph", { count, unit: units[n - 1] });
+  }
+  if (settings.paragraphGroup.enabled) for (let size = 2; size <= Math.min(MAX_GROUP_SIZE, Math.floor(n / 2)); size += 1) {
+    const block = units.slice(n - size);
+    if (block.every(item => item === block[0])) continue;
+    const count = runs(size);
+    if (count >= Math.max(MIN_TOOL_SEQUENCES, settings.paragraphGroup.threshold)) return finding("tool", "paragraphGroup", { count, unit: block.join("\n") });
   }
   return undefined;
 }
 
 /** Text inside tool-call arguments is JSON-escaped while it streams; this turns escapes back into line breaks and quotes. */
 export function toolArgumentText(raw: string) {
-  return raw.replace(/\\n/g, "\n").replace(/\\t/g, "\t").replace(/\\"/g, "\"").replace(/\\\\/g, "\\");
+  // Only the tail is inspected, and an escape is at most two characters for one, so the rest need not be converted.
+  return raw.slice(-2 * TAIL_CHARACTERS).replace(/\\n/g, "\n").replace(/\\t/g, "\t").replace(/\\"/g, "\"").replace(/\\\\/g, "\\");
 }

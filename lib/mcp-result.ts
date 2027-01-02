@@ -9,6 +9,8 @@
  * - Each call's text is capped, with a note asking for a narrower request.
  */
 
+import { decodeEntities, readHtml } from "./html-text.ts";
+
 /** Characters of text one MCP call may hand the model (about 12-15k tokens). */
 export const MAX_MODEL_RESULT_CHARS = 50_000;
 const ENCODED_MIN_CHARS = 2_000;
@@ -16,28 +18,29 @@ const ENCODED_MIN_CHARS = 2_000;
 const HTML_KEYS = ["htmlBody", "html_body", "bodyHtml", "body_html"];
 const TEXT_KEYS = ["plaintextBody", "plainTextBody", "textBody", "text_body", "bodyText", "body_text"];
 
-const ENTITIES: Record<string, string> = { nbsp: " ", amp: "&", lt: "<", gt: ">", quot: "\"", apos: "'", zwnj: "", zwj: "", shy: "", ensp: " ", emsp: " ", thinsp: " ", hellip: "…", mdash: "—", ndash: "–", lsquo: "‘", rsquo: "’", ldquo: "“", rdquo: "”", middot: "·", copy: "©", reg: "®", trade: "™" };
+const NOT_TEXT = new Set(["head", "style", "script", "noscript", "title", "svg"]);
+const BREAKS = new Set(["br", "hr"]), CELLS = new Set(["td", "th"]);
+const BLOCKS = new Set(["p", "div", "tr", "li", "h1", "h2", "h3", "h4", "h5", "h6", "table", "blockquote", "section", "article", "header", "footer"]);
 
 /** Readable text of an HTML document: no head, styles, scripts, comments or tags; links keep their address. */
 export function htmlToText(html: string) {
-  return html
-    .replace(/<!--[\s\S]*?-->/g, "")
-    .replace(/<(head|style|script|noscript|title|svg)\b[\s\S]*?<\/\1\s*>/gi, "")
-    .replace(/<a\b[^>]*?\bhref\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)<\/a\s*>/gi, (_, href: string, label: string) => {
-      const text = label.replace(/<[^>]*>/g, "").trim();
-      return !text ? "" : /^(https?:|mailto:)/i.test(href) && !text.includes(href) && href.length <= 200 ? `${text} (${href})` : text;
-    })
-    .replace(/<(br|hr)\b[^>]*>/gi, "\n")
-    .replace(/<\/(p|div|tr|li|h[1-6]|table|blockquote|section|article|header|footer)\s*>/gi, "\n")
-    .replace(/<(td|th)\b[^>]*>/gi, " ")
-    .replace(/<[^>]*>/g, "")
-    .replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (entity, name: string) => {
-      if (name[0] === "#") {
-        const code = name[1].toLowerCase() === "x" ? parseInt(name.slice(2), 16) : parseInt(name.slice(1), 10);
-        return Number.isFinite(code) && code > 0 && code < 0x110000 ? String.fromCodePoint(code) : "";
+  const out: string[] = [];
+  let link: { href: string; from: number } | undefined;
+  readHtml(html, NOT_TEXT, piece => {
+    if ("text" in piece) { out.push(piece.text); return; }
+    const { tag, close, source } = piece;
+    if (tag === "a") {
+      if (link && close) {
+        const text = out.splice(link.from).join("").replace(/\s+/g, " ").trim(), { href } = link;
+        if (text) out.push(/^(https?:|mailto:)/i.test(href) && !text.includes(href) && href.length <= 200 ? `${text} (${href})` : text);
       }
-      return ENTITIES[name.toLowerCase()] ?? entity;
-    })
+      const href = close ? undefined : /\bhref\s*=\s*["']([^"']+)["']/i.exec(source.slice(0, 4000))?.[1];
+      link = href ? { href, from: out.length } : undefined;
+    }
+    else if (BREAKS.has(tag) || close && BLOCKS.has(tag)) out.push("\n");
+    else if (!close && CELLS.has(tag)) out.push(" ");
+  });
+  return decodeEntities(out.join(""))
     .replace(/[​-‍⁠﻿͏]/g, "")
     .replace(/[ \t\f\v ]+/g, " ")
     .replace(/ *\n */g, "\n")

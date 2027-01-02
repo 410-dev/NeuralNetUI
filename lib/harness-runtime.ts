@@ -5,7 +5,8 @@ import { chatFetcher, providerRequestBody, templateEffortFallback } from "./prov
 import { connectionEndpoints, routeConnection } from "./connection-routing";
 import { readPersonalSampling, resolveSampling, samplingRequestFields } from "./sampling-params";
 import { readUserPreferences } from "./auth";
-import { effectiveContextWindowTokens } from "./model-context";
+import { baseModelForAlias, effectiveContextWindowTokens } from "./model-context";
+import { aliasBaseModel, aliasWithBaseModel } from "./alias-base-model";
 import { keptTurnsStart } from "./context-state";
 import { reasoningEffort } from "./model-edits";
 import { modelResidency } from "./residency-runtime";
@@ -19,10 +20,14 @@ import { observeLmStudioPrefill } from "./lm-studio-progress";
 type Message = { role: string; content: unknown; tool_calls?: unknown };
 type Context = { config: AppConfig; model: ModelConfig; userId: string; sessionId?: string; signal: AbortSignal; onPhase: (phase: ChatWaitPhase) => void };
 
-function taskModel(ctx: Context, id: string) {
-  const model = id ? ctx.config.models.find(m => m.id === id) : ctx.config.models.find(m => !m.isAlias && (m.sourceModel === ctx.model.sourceModel || m.id === ctx.model.sourceModel) && connectionForModel(ctx.config.connections, m)?.id === connectionForModel(ctx.config.connections, ctx.model)?.id) || ctx.model;
-  if (!model || !canUseModel(model, { id: ctx.userId } as never)) throw new Error("Harness model is unavailable.");
-  return model;
+/** The model a harness task runs on and the served model behind it, which usage and limits are counted for. */
+function taskModel(ctx: Context, id: string): { model: ModelConfig; base: ModelConfig } {
+  const { models } = ctx.config;
+  const chosen = id ? models.find(m => m.id === id) : baseModelForAlias(ctx.model, models) || ctx.model;
+  if (!chosen || !canUseModel(chosen, { id: ctx.userId } as never)) throw new Error("Harness model is unavailable.");
+  // An alias picked in the settings runs on its own base; the chat's alias already has its base applied.
+  const base = chosen === ctx.model ? undefined : aliasBaseModel(chosen, models);
+  return { model: base ? aliasWithBaseModel(chosen, base, ctx.userId) : chosen, base: base || chosen };
 }
 
 export type HarnessResult = { text: string; reasoning: string; inputTokens?:number; outputTokens?:number };
@@ -59,8 +64,8 @@ async function readHarnessStream(response: Response, onUpdate: (result: HarnessR
 }
 
 export async function harnessCompletion(ctx: Context, id: string, effortValue: string, prompt: string, content: string, maxTokens: number, onUpdate?: (result: HarnessResult) => void, kind?: "compaction"): Promise<HarnessResult> {
-  const model = taskModel(ctx, id);
-  const chargeModelId=model.isAlias?(ctx.config.models.find(item=>!item.isAlias&&(item.id===model.sourceModel||item.sourceModel===model.sourceModel))?.id||model.sourceModel):model.id;
+  const { model, base: served } = taskModel(ctx, id);
+  const chargeModelId = served.id;
   const configured = connectionForModel(ctx.config.connections, model);
   if (!configured) throw new Error("Harness connection is unavailable.");
   const route = await routeConnection(configured, process.env.OPENAI_API_KEY || "");
@@ -91,7 +96,6 @@ export async function harnessCompletion(ctx: Context, id: string, effortValue: s
       ctx.onPhase("processing-prompt");
       stopPoll();
     }, headers.Authorization).catch(() => undefined);
-    const served = model.isAlias ? ctx.config.models.find(item => !item.isAlias && (item.id === model.sourceModel || item.sourceModel === model.sourceModel)) : model;
     const sampling = resolveSampling({ served, alias: model.isAlias ? model : undefined, modelId: model.id, personal: readPersonalSampling(readUserPreferences(ctx.userId).modelSamplingParams), userEditable: ctx.config.samplingUserEditable === true });
     const effort = reasoningEffort(model, { id: "harness", name: "Harness", kind: "builtin", effort: effortValue === "off" && model.reasoningEfforts?.includes("none") ? "none" : effortValue });
     const request = (value?: string) => chatFetcher(connection.driver)(chatEndpoint(connection.driver, connection.baseUrl), { method: "POST", headers, signal,
@@ -215,7 +219,7 @@ export async function prepareContext(ctx: Context, original: Message[], options:
 // Bound each summary request even when a single interrupted reasoning turn is huge.
 export async function summarizeContext(ctx: Context, data: unknown, onUpdate?: (record: CompactionUpdate) => void): Promise<{ summary: string; reasoning: string }> {
   const settings = ctx.config.harnessSettings || DEFAULT_HARNESS_SETTINGS;
-  const window = effectiveContextWindowTokens(taskModel(ctx, settings.compactModelId), ctx.config.models)
+  const window = effectiveContextWindowTokens(taskModel(ctx, settings.compactModelId).model, ctx.config.models)
     || effectiveContextWindowTokens(ctx.model, ctx.config.models)!;
   const output = Math.max(32, Math.min(2048, Math.floor(window * .15)));
   const serialized = JSON.stringify(summarySafe(data));
@@ -225,7 +229,8 @@ export async function summarizeContext(ctx: Context, data: unknown, onUpdate?: (
   while (offset < serialized.length) {
     ctx.signal.throwIfAborted();
     const budget = Math.floor(window * .9) - output - estimateTokens(settings.compactPrompt) - 64;
-    let low = 0, high = serialized.length - offset;
+    // A character weighs at least 0.3, so nothing longer than this can fit and the search need not measure it.
+    let low = 0, high = Math.min(serialized.length - offset, Math.max(0, Math.ceil(budget / .3)));
     while (low < high) {
       const mid = Math.ceil((low + high) / 2);
       if (estimateTokens(JSON.stringify({summary, fragment:serialized.slice(offset, offset + mid)})) <= budget) low = mid;

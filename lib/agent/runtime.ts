@@ -3,6 +3,7 @@ import { readUserPreferences } from "../auth";
 import { db } from "../database";
 import { permanentlyDeleteConversation, readConversation, writeConversation } from "../conversations";
 import { getChatJob, startChatJob, stopChatJob, type AgentJobOptions } from "../chat-runtime";
+import { compactionRunning } from "../context-store";
 import { planAgentAccess } from "../plans";
 import { requestApproval } from "../tools/approval";
 import { describeMcpApproval } from "../mcp-approval";
@@ -215,7 +216,7 @@ function messagesForJob(messages: StoredMessage[]) {
 
 function mainBusy(profile: AgentProfile) {
   const job = getChatJob(profile.conversationId, profile.userId);
-  return Boolean(job && (job.status === "running" || job.status === "waiting"));
+  return Boolean(job && (job.status === "running" || job.status === "waiting")) || compactionRunning(profile.conversationId);
 }
 
 /**
@@ -273,6 +274,8 @@ async function startMainTurn(profile: AgentProfile, conversation: Conversation, 
         void postToMain(userId, { content: ko(settings) ? `에이전트의 응답이 같은 내용을 계속 반복해서 ${LOOP_RETRIES}번 다시 생성했지만 해결되지 않았습니다. 요청을 바꾸거나 다른 모델로 다시 시도해 주세요.` : `The agent's reply kept repeating itself; it was regenerated ${LOOP_RETRIES} times without success. Rephrase the request or try another model.`, kind: "notice" });
         return;
       }
+      // Its tools had already run, so the reply was kept as it is instead of being written again.
+      if (result.loop && result.status === "error") void postToMain(userId, { content: ko(settings) ? "에이전트가 같은 내용을 계속 반복해서 멈췄습니다. 그때까지 한 작업은 위에 남아 있습니다. 이어서 하려면 메시지를 보내 주세요." : "The agent stopped because it kept repeating itself. What it did until then is kept above; send a message to go on.", kind: "notice" });
       if (result.status === "completed" && result.content.trim()) void notifyDevices(userId, result.content);
       setTimeout(() => void flushMain(userId).catch(error => console.error("The agent's inbox could not be delivered yet", error)), 50);
     },

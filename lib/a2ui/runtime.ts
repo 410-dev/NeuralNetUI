@@ -51,9 +51,23 @@ export function getAt(model: Json, pointer: string): Json | undefined {
   }
   return node;
 }
-/** Returns a copy with `value` placed at `pointer` (null deletes), creating containers on the way. */
+/** Lists end here, as in the Express SDK: one high index would make a list of billions of empty places. */
+export const MAX_LIST_INDEX = 10_000;
+/** The list index in `pointer` that cannot be written, if there is one. */
+export function badListIndex(model: Json, pointer: string): string | undefined {
+  let node: Json | undefined = model;
+  for (const token of pointerTokens(pointer)) {
+    const existing: Json[] | { [key: string]: Json } | undefined = node !== null && typeof node === "object" ? node : undefined;
+    const list = existing ? Array.isArray(existing) : /^\d+$/.test(token);
+    if (list && token !== "-" && (!/^(0|[1-9]\d*)$/.test(token) || Number(token) > MAX_LIST_INDEX)) return token;
+    node = !existing ? undefined : Array.isArray(existing) ? existing[Number(token)] : existing[token];
+  }
+  return undefined;
+}
+/** Returns a copy with `value` placed at `pointer` (null deletes), creating containers on the way. A list index out of range changes nothing. */
 export function setAt(model: Json, pointer: string, value: Json | undefined): Json {
   const tokens = pointerTokens(pointer);
+  if (badListIndex(model, pointer) !== undefined) return model;
   if (!tokens.length) return value === undefined ? {} : value;
   const write = (node: Json | undefined, index: number): Json => {
     const token = tokens[index];

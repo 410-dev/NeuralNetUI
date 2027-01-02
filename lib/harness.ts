@@ -16,6 +16,24 @@ export const DEFAULT_HARNESS_SETTINGS: HarnessSettings = {
   roleTurnsEnabled: false,
 };
 
+/**
+ * What a text weighs in tokens before rounding: a character outside ASCII counts as one, others as 0.3. Weights of pieces
+ * add up, so a growing text needs only its new piece counted. Reads char codes, without an array of every character.
+ */
+export function textWeight(text: string): number {
+  let wide = 0, plain = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if (code <= 127) plain += 1;
+    // The second half of a surrogate pair belongs to the character before it.
+    else if (code < 0xdc00 || code > 0xdfff) wide += 1;
+  }
+  return wide + plain * .3;
+}
+
+/** The estimate for a text of this weight; the eight are what surrounds any value in a request. */
+export const weightTokens = (weight: number) => Math.ceil(weight) + 8;
+
 // Conservative approximation for multilingual text; upstream usage remains authoritative.
 export function estimateTokens(value: unknown): number {
   if (Array.isArray(value)) return value.reduce((n, item) => n + estimateTokens(item), 0);
@@ -27,19 +45,24 @@ export function estimateTokens(value: unknown): number {
     }
     return Object.values(record).reduce<number>((n, item) => n + estimateTokens(item), 8);
   }
-  const text = typeof value === "string" ? value : String(value ?? "");
-  return Math.ceil([...text].reduce((n, c) => n + (c.charCodeAt(0) > 127 ? 1 : .3), 0)) + 8;
+  return weightTokens(textWeight(typeof value === "string" ? value : String(value ?? "")));
 }
 
+/** Leaves out the oldest turns until the rest fits. Every message is counted once, however many turns go. */
 export function rollingMessages<T extends { role: string; content: unknown; tool_calls?: unknown }>(messages: T[], budget: number): T[] {
-  const result = [...messages];
-  while (estimateTokens(result) > budget) {
-    const start = result.findIndex(m => m.role !== "system");
-    const next = result.findIndex((m, i) => i > start && m.role === "user");
-    if (start < 0 || next < 0) throw new Error("The latest turn exceeds the model context limit. Shorten the prompt or increase the context window.");
-    result.splice(start, next - start);
+  const sizes = messages.map(message => estimateTokens(message));
+  let total = sizes.reduce((sum, size) => sum + size, 0);
+  if (total <= budget) return [...messages];
+  const head = messages.findIndex(message => message.role !== "system");
+  let start = head;
+  while (total > budget) {
+    let next = start < 0 ? messages.length : start + 1;
+    while (next < messages.length && messages[next].role !== "user") next += 1;
+    if (next >= messages.length) throw new Error("The latest turn exceeds the model context limit. Shorten the prompt or increase the context window.");
+    for (let index = start; index < next; index += 1) total -= sizes[index];
+    start = next;
   }
-  return result;
+  return [...messages.slice(0, head), ...messages.slice(start)];
 }
 
 /** Marks the user message that carries images a tool returned, so it can be recognized as tool content later. */

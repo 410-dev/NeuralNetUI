@@ -4,11 +4,11 @@ import { progressEvent } from "./inference-progress";
 import { HIDDEN_MODEL_ERROR, modelHiddenFor } from "./hidden-models";
 import { readRoleTurns, wrapUserTurn, type RoleTurns } from "./role-turns";
 import { nativeChatResponse, observeLmStudioPrefill } from "./lm-studio-progress";
-import { blindOverflowStep, CONTINUE_AFTER_DROP_PROMPT, contextOverflowDetails, DEFAULT_HARNESS_SETTINGS, estimateTokens, measuredContextInput, onlyOutputTooLarge, outputRoom, projectedInputTokens, rollingMessages, contextThresholdReached, usesCompactionThreshold, VISUAL_TOOL_CONTENT_PREFIX } from "./harness";
+import { blindOverflowStep, CONTINUE_AFTER_DROP_PROMPT, contextOverflowDetails, DEFAULT_HARNESS_SETTINGS, estimateTokens, measuredContextInput, textWeight, weightTokens, onlyOutputTooLarge, outputRoom, projectedInputTokens, rollingMessages, contextThresholdReached, usesCompactionThreshold, VISUAL_TOOL_CONTENT_PREFIX } from "./harness";
 import { contextUsage } from "./context-usage";
 import { harnessCompletion, prepareContext, compactForResume, compactToolContext, dropContextDetails, rollContext, HISTORICAL_SUMMARY_PREFIX, type CompactionRecord, type CompactionUpdate } from "./harness-runtime";
 import { applyContextState, messageBeforeKeptTurns, type ContextState } from "./context-state";
-import { loadContextState, updateContextState } from "./context-store";
+import { compactionRunning, loadContextState, updateContextState } from "./context-store";
 import { effectiveContextWindowTokens } from "./model-context";
 import { db } from "./database";
 import { registerChatDisposal } from "./chat-disposal";
@@ -18,7 +18,7 @@ import { restoreToolHistory, settlePendingTools } from "./conversation-messages"
 import { readSsePayload } from "./stream-protocol";
 import { canUseModel, readConfig } from "./config";
 import { aliasBaseModel, aliasWithBaseModel } from "./alias-base-model";
-import { discardReply, readConversation, renameConversation, saveReply, setConversationSystemPrompts } from "./conversations";
+import { ChatConflictError, discardReply, readConversation, renameConversation, replyingChat, saveReply, setConversationSystemPrompts } from "./conversations";
 import { DEFAULT_REPETITION_SETTINGS, detectTextRepetition, detectToolCallRepetition, normalizeRepetitionSettings, toolArgumentText, type RepetitionFinding, type RepetitionSettings } from "./repetition.ts";
 import { readUpload, readUploadModelContent, saveGeneratedImage } from "./uploads";
 import { chatFolder, getFolder, setChatFolder, type FolderTarget } from "./drive-tree";
@@ -28,6 +28,7 @@ import type { ConnectionConfig, ConnectionDriver } from "./types";
 import { agentConversation } from "./agent/store";
 import { AGENT_UI_SKILL, BROWSER_ONLY_PROVIDERS } from "./agent/policy";
 import type { ToolGate, ToolProviderSource } from "./tools/types";
+import { describeModelError, ModelServerError, providerMessage } from "./model-errors";
 import { createStreamStats, describeStreamFailure, noteChunk, noteRecord } from "./stream-diagnostics";
 import { routedModelLabel, deleteRemoteLmfSession, forgetLmfSession, isLmfSessionGone, LMF_SESSION_HEADER, lmfChargedInput, lmfErrorFailures, lmfPayloadFailures, lmfSessionFrom, lmfSessionTtlMs, saveLmfSession, storedLmfSession, type LmfFailure } from "./lmf";
 import { connectionEndpoints, routeConnection } from "./connection-routing";
@@ -73,6 +74,8 @@ export type ChatJobSnapshot = {
   repetition?: RepetitionFinding;
   /** Server clock (epoch ms) when the current wait phase began, for a live "n seconds" label. */
   waitPhaseStartedAt?: number;
+  /** Tools this reply goes without because their server or computer does not answer; the model was told as well. */
+  unavailableTools?: Array<{ name: string; reason: string }>;
   /** Server clock when this snapshot was made, so the browser can correct for its own clock. */
   serverTime: number;
 };
@@ -124,7 +127,10 @@ export type AgentJobOptions = {
   gate?: ToolGate;
   /** A running tool call is cancelled after this long (time spent waiting for approval does not count). */
   toolTimeoutMs?: number;
-  /** Called once when the reply ends, however it ends. `looped` means it was stopped for repeating itself and discarded. */
+  /**
+   * Called once when the reply ends, however it ends. `looped` means it was stopped for repeating itself before any tool
+   * had run, and was discarded: it can be written again. With `loop` alone the reply, with what its tools did, was kept.
+   */
   onSettled?: (result: { status: JobStatus; content: string; error?: string; looped?: boolean; loop?: RepetitionFinding; usage?: { input: number; output: number }; modelName?: string }) => void;
   /** Set when a scheduled task started this subagent run. */
   scheduledRun?: { scheduleId: string; runId: string };
@@ -139,11 +145,28 @@ export type ScheduledJobOptions = {
   onSettled?: (result: { status: JobStatus; content: string; error?: string; messageId: string }) => void;
 };
 
+const requestLanguage = (client: StartChatJobInput["clientContext"]) => client?.language === "ko" || client?.locale?.toLowerCase().startsWith("ko") ? "ko" : "en";
+
+/** One open connection that watches a reply. */
+type Viewer = {
+  controller: ReadableStreamDefaultController<Uint8Array>;
+  /** It has not read the last frame yet, and newer ones were left out since `stalledAt`. */
+  stalledAt?: number;
+};
+
 type ChatJob = {
   agent?: AgentJobOptions;
   scheduled?: ScheduledJobOptions;
   /** Set when an agent reply was stopped for repeating itself: it is dropped from the chat so it can be regenerated. */
   agentLoop?: RepetitionFinding;
+  /** The loop found in the answer being streamed, in an agent reply whose tools already ran: only that answer is asked for again. */
+  turnLoop?: RepetitionFinding;
+  /** Where the answer being streamed starts in the message's texts. */
+  turnStart?: { content: number; reasoning: number };
+  /** Gives the model slot back while a person is asked; the next request takes one again. */
+  releaseSlot?: () => void;
+  /** Providers whose tools this reply goes without, e.g. a computer that is off. */
+  unavailableTools?: Array<{ name: string; reason: string }>;
   /** Tokens every request of this reply used, as the server reported them (input includes cache reads). */
   usageTotals?: { input: number; output: number };
   /** One controller per running tool call, so a single call can be cancelled without stopping the reply. */
@@ -157,7 +180,9 @@ type ChatJob = {
   message: StoredMessage;
   conversation: Conversation;
   controller: AbortController;
-  subscribers: Set<ReadableStreamDefaultController<Uint8Array>>;
+  viewers: Set<Viewer>;
+  /** Size (bytes) and time of the last frame, which set the pace of the next. */
+  lastFrame: { size: number; at: number };
   waiting: Map<string, (value: unknown) => void>;
   error?: string;
   waitPhase?: ChatWaitPhase;
@@ -167,6 +192,7 @@ type ChatJob = {
   expiryTimer?: ReturnType<typeof setTimeout>;
   persistTimer?: ReturnType<typeof setTimeout>;
   broadcastTimer?: ReturnType<typeof setTimeout>;
+  broadcastDue?: number;
   repetitionRules: RepetitionSettings;
   /** Start/end pairs that mark reasoning inside the model's text, from the served model. */
   thinkingTags?: ThinkingTag[];
@@ -187,7 +213,7 @@ const jobs = globalThis.neuralChatJobs ?? new Map<string, ChatJob>();
 globalThis.neuralChatJobs = jobs;
 const encoder = new TextEncoder();
 
-function parseArguments(value: string) { try { return JSON.parse(value || "{}"); } catch { return { _invalidJson: value }; } }
+function parseArguments(value: string) { try { return JSON.parse(value || "{}") ?? {}; } catch { return { _invalidJson: value }; } }
 function token(value: unknown) { return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : undefined; }
 function usageFrom(payload: Record<string, unknown>) {
   const value = payload.usage as Record<string, unknown> | undefined; if (!value) return {};
@@ -219,6 +245,9 @@ export function cancelChatTool(job: ChatJob, toolCallId: string, reason = "cance
   return true;
 }
 
+/** An agent whose tool switches were never saved has every tool at its default, as its settings show. */
+const TOOL_DEFAULTS: ToolState = { version: 2, providers: {} };
+
 /** A scheduled chat run keeps the chat's tools except those only a watching browser can answer. */
 function scheduledToolState(state: ToolState): ToolState {
   return { version: 2, providers: { ...state.providers, ...Object.fromEntries([...BROWSER_ONLY_PROVIDERS].map(id => [id, { ...state.providers[id], enabled: false }])) } };
@@ -244,7 +273,7 @@ function withChatFolder(state: ToolState, job: Pick<ChatJob, "agent" | "input">)
 
 /** A generated picture is the reply itself, so it is always kept: in the chat's folder when it may write there, else in the root. */
 function generatedImageFolder(job: ChatJob): FolderTarget | undefined {
-  const scope = withChatFolder(job.agent?.toolState ?? requestToolState(job.input.tools), job).providers.storage?.folder;
+  const scope = withChatFolder(job.agent ? job.agent.toolState ?? TOOL_DEFAULTS : requestToolState(job.input.tools), job).providers.storage?.folder;
   return scope?.access === "write" && getFolder(job.userId, scope.id) ? { folderId: scope.id } : undefined;
 }
 
@@ -348,34 +377,42 @@ function beginToolCompaction(job: ChatJob) {
 }
 
 function snapshot(job: ChatJob): ChatJobSnapshot {
-  return { conversationId: job.input.conversationId, branchId: job.input.branchId, status: job.status, message: job.message, waitPhase: job.waitPhase, waitProgress: job.waitProgress, ...(job.repetition ? { repetition: job.repetition } : {}), ...(job.waitPhase && job.waitPhaseStartedAt ? { waitPhaseStartedAt: job.waitPhaseStartedAt } : {}), serverTime: Date.now(), ...(job.error ? { error: job.error } : {}), ...(job.error && job.lmf?.router && job.message.providerFailures?.length ? { errorInCard: true } : {}) };
+  return { conversationId: job.input.conversationId, branchId: job.input.branchId, status: job.status, message: job.message, waitPhase: job.waitPhase, waitProgress: job.waitProgress, ...(job.repetition ? { repetition: job.repetition } : {}), ...(job.unavailableTools?.length ? { unavailableTools: job.unavailableTools } : {}), ...(job.waitPhase && job.waitPhaseStartedAt ? { waitPhaseStartedAt: job.waitPhaseStartedAt } : {}), serverTime: Date.now(), ...(job.error ? { error: job.error } : {}), ...(job.error && job.lmf?.router && job.message.providerFailures?.length ? { errorInCard: true } : {}) };
 }
+
+/** Whether a tool of this reply has run. From then on the reply is never written again from the start: its effects are real. */
+const toolsRan = (job: ChatJob) => (job.message.toolEvents || []).some(event => event.completedAt);
+const finishedCalls = (job: ChatJob) => (job.message.toolEvents || []).filter(event => event.completedAt).map(event => ({ name: event.name, arguments: event.arguments, result: event.result }));
 
 /**
  * Looks for a loop in the reasoning, the answer, the tool calls made so far and the arguments of calls still
- * streaming. Runs at most every 120 new characters or second; a new or grown finding is broadcast.
+ * streaming. Runs at most every 120 new characters or second; a new or grown finding is broadcast. An agent's reply has
+ * no one to press "retry": it stops here, and true means that the answer being streamed has to be cut.
  */
-function inspectRepetition(job: ChatJob, streamingCalls: ToolCall[] = [], force = false) {
+function inspectRepetition(job: ChatJob, streamingCalls: Iterable<ToolCall> = [], force = false): boolean {
   const rules = job.repetitionRules;
-  if (job.agentLoop || job.discarded || !Object.values(rules).some(rule => rule.enabled)) return;
-  const argumentText = streamingCalls.map(call => toolArgumentText(call.function.arguments)).join("\n\n");
-  const size = job.message.content.length + (job.message.reasoning?.length || 0) + argumentText.length + (job.message.toolEvents?.length || 0) * 1000;
+  if (job.agentLoop || job.discarded || !Object.values(rules).some(rule => rule.enabled)) return false;
+  const calls = [...streamingCalls];
+  const size = job.message.content.length + (job.message.reasoning?.length || 0) + calls.reduce((sum, call) => sum + call.function.arguments.length, 0) + (job.message.toolEvents?.length || 0) * 1000;
   const now = Date.now();
-  if (!force && size - job.repetitionCheck.size < 120 && now - job.repetitionCheck.at < 1000) return;
+  if (!force && size - job.repetitionCheck.size < 120 && now - job.repetitionCheck.at < 1000) return false;
   job.repetitionCheck = { size, at: now };
-  const found = detectTextRepetition(job.message.reasoning || "", "reasoning", rules)
-    || detectTextRepetition(job.message.content, "content", rules)
-    || detectToolCallRepetition((job.message.toolEvents || []).map(event => ({ name: event.name, arguments: event.arguments })), rules)
+  const argumentText = calls.map(call => toolArgumentText(call.function.arguments)).join("\n\n");
+  // What an agent says again in each round of tools is not a loop; its repeated calls are judged by their results.
+  const from = job.agent ? job.turnStart : undefined;
+  const found = detectTextRepetition((job.message.reasoning || "").slice(from?.reasoning ?? 0), "reasoning", rules)
+    || detectTextRepetition(job.message.content.slice(from?.content ?? 0), "content", rules)
+    || (job.agent ? undefined : detectToolCallRepetition(finishedCalls(job), rules))
     || (argumentText ? detectTextRepetition(argumentText, "tool", rules) : undefined);
-  if (!found || found.id === job.repetition?.id && found.count === job.repetition.count) return;
-  // The agent has no one to press "retry": the looping reply is discarded and the agent runtime regenerates it.
-  if (job.agent) {
-    // The discarded reply is not saved anywhere, so the loop is logged for diagnosis.
-    console.warn(`Agent reply discarded for repeating itself (${job.input.conversationId}): ${found.segment}/${found.kind} x${found.count}: ${JSON.stringify(found.sample)}`
-      + ` · tools so far: ${(job.message.toolEvents || []).map(event => event.name).join(", ") || "none"}`);
-    job.agentLoop = found; job.controller.abort(); return;
-  }
-  job.repetition = found; broadcast(job, true);
+  if (!found || found.id === job.repetition?.id && found.count === job.repetition.count) return false;
+  if (!job.agent) { job.repetition = found; broadcast(job, true); return false; }
+  // The cut text is not saved anywhere, so the loop is logged for diagnosis.
+  console.warn(`Agent reply stopped for repeating itself (${job.input.conversationId}): ${found.segment}/${found.kind} x${found.count}: ${JSON.stringify(found.sample)}`
+    + ` · tools so far: ${(job.message.toolEvents || []).map(event => event.name).join(", ") || "none"}`);
+  if (toolsRan(job)) { job.turnLoop = found; return true; }
+  // Nothing has happened yet: the whole reply is discarded and the agent runtime writes it again.
+  job.agentLoop = found; job.controller.abort();
+  return false;
 }
 
 function setWaitPhase(job: ChatJob, phase?: ChatWaitPhase) {
@@ -395,21 +432,58 @@ function setWaitProgress(job: ChatJob, phase: ChatWaitPhase, progress: number) {
   broadcast(job, true);
 }
 
-function send(controller: ReadableStreamDefaultController<Uint8Array>, value: ChatJobSnapshot | "done") {
-  controller.enqueue(encoder.encode(`data: ${value === "done" ? "[DONE]" : JSON.stringify(value)}\n\n`));
+const frameOf = (value: ChatJobSnapshot | "done") => encoder.encode(`data: ${value === "done" ? "[DONE]" : JSON.stringify(value)}\n\n`);
+const inProgress = (job: ChatJob) => job.status === "running" || job.status === "waiting";
+
+const FRAME_MS = 80, MAX_FRAME_MS = 2_000, MAX_URGENT_FRAME_MS = 500;
+/** Every frame is the whole reply, so a long one is sent less often: about this much per second to each viewer. */
+const FRAME_BYTES_PER_SECOND = 300_000, SMALL_FRAME_BYTES = 20_000;
+/** Connections that watch one reply, and how long one may leave a frame unread before it is closed (it can connect again). */
+const MAX_VIEWERS = 32, STALLED_VIEWER_MS = 60_000;
+
+/** When the next frame is due. Urgent ones (a phase, a tool, a card) do not wait unless the reply is large. */
+function frameDue(job: ChatJob, urgent: boolean, now = Date.now()) {
+  const { size, at } = job.lastFrame, pace = size / FRAME_BYTES_PER_SECOND * 1000;
+  if (urgent) return size < SMALL_FRAME_BYTES ? now : Math.max(now, at + Math.min(MAX_URGENT_FRAME_MS, pace));
+  return Math.max(now + FRAME_MS, at + Math.min(MAX_FRAME_MS, pace));
 }
 
 function broadcast(job: ChatJob, immediate = false) {
   if (job.discarded) return;
-  if (job.status === "running" || job.status === "waiting") schedulePersist(job);
-  if (!immediate) {
-    if (!job.broadcastTimer) job.broadcastTimer = setTimeout(() => { job.broadcastTimer = undefined; broadcast(job, true); }, 80);
-    return;
+  if (inProgress(job)) {
+    schedulePersist(job);
+    const now = Date.now(), due = frameDue(job, immediate, now);
+    if (due > now) {
+      if (job.broadcastTimer && job.broadcastDue! <= due) return;
+      if (job.broadcastTimer) clearTimeout(job.broadcastTimer);
+      job.broadcastDue = due;
+      job.broadcastTimer = setTimeout(() => { job.broadcastTimer = undefined; publish(job); }, due - now);
+      return;
+    }
   }
   if (job.broadcastTimer) { clearTimeout(job.broadcastTimer); job.broadcastTimer = undefined; }
-  const value = snapshot(job);
-  for (const subscriber of [...job.subscribers]) {
-    try { send(subscriber, value); } catch { job.subscribers.delete(subscriber); }
+  publish(job);
+}
+
+/** The frame for the reply as it is now; every viewer gets the same bytes. */
+function currentFrame(job: ChatJob) {
+  const frame = frameOf(snapshot(job));
+  job.lastFrame = { size: frame.length, at: Date.now() };
+  return frame;
+}
+
+/**
+ * Sends the reply to everyone who reads along. A viewer that has not read its last frame is passed over, so that nothing
+ * piles up for it: it gets the newest state once it reads again (see subscribeToChatJob), and is closed if it never does.
+ */
+function publish(job: ChatJob) {
+  if (job.discarded || !job.viewers.size) return;
+  const frame = currentFrame(job), now = Date.now();
+  for (const viewer of [...job.viewers]) {
+    try {
+      if ((viewer.controller.desiredSize ?? 0) > 0) { viewer.controller.enqueue(frame); viewer.stalledAt = undefined; }
+      else if (now - (viewer.stalledAt ??= now) > STALLED_VIEWER_MS) { job.viewers.delete(viewer); viewer.controller.error(new Error("The viewer stopped reading.")); }
+    } catch { job.viewers.delete(viewer); }
   }
 }
 
@@ -435,7 +509,8 @@ function upstreamError(job: ChatJob, detail: string, status: number) {
       if (typeof message === "string" && message.trim()) return new Error(message.trim());
     } catch { /* not JSON: the body as it is */ }
   }
-  return new Error(detail || `Model server responded with ${status}`);
+  console.warn(`The model server refused a request of ${job.input.conversationId} (HTTP ${status}): ${detail.slice(0, 4000)}`);
+  return new ModelServerError(detail || `Model server responded with ${status}`, status, detail);
 }
 
 async function persist(job: ChatJob) {
@@ -451,11 +526,15 @@ function schedulePersist(job: ChatJob) {
   job.persistTimer = setTimeout(() => { job.persistTimer = undefined; void persist(job).catch(() => undefined); }, 350);
 }
 
-function finishSubscribers(job: ChatJob) {
-  for (const subscriber of [...job.subscribers]) {
-    try { send(subscriber, "done"); subscriber.close(); } catch { /* disconnected browser */ }
+function finishViewers(job: ChatJob) {
+  for (const { controller, stalledAt } of job.viewers) {
+    try {
+      // The last state is for everyone, also for one that is still behind.
+      if (stalledAt !== undefined && !job.discarded) controller.enqueue(currentFrame(job));
+      controller.enqueue(frameOf("done")); controller.close();
+    } catch { /* disconnected browser */ }
   }
-  job.subscribers.clear();
+  job.viewers.clear();
 }
 
 async function upstreamMessages(input: StartChatJobInput, userId: string, systemPrompt: string, settings: ToolSettings, model: ModelConfig, roleTurns?: RoleTurns): Promise<UpstreamMessage[]> {
@@ -487,6 +566,8 @@ async function materializeImageFiles(body: Record<string, unknown>) {
   }));
   return { ...body, messages:converted };
 }
+
+const EMPTY_CALL_TOKENS = estimateTokens({ id: "", type: "function", function: { name: "", arguments: "" } });
 
 async function streamTurn(job: ChatJob, body: Record<string, unknown>, headers: Record<string, string>, native?: { baseUrl: string; effort?: string; sampling?: SamplingParams }, allowProgress = false, threshold?: number, baseInput?: number, chargeModelId?: string, pollLmStudioStatus = false) {
   const turnController = new AbortController();
@@ -551,7 +632,9 @@ async function streamTurn(job: ChatJob, body: Record<string, unknown>, headers: 
   let visibleStarted: number | undefined; let visibleEnded: number | undefined; let reasoningStarted: number | undefined; let reasoningEnded: number | undefined;
   let compact = false;
   const inputEstimate = projectedInputTokens(estimateTokens(body.messages) + estimateTokens(body.tools || []), baseInput);
-  let terminated = false; let sawPayload = false; let finishReason = false;
+  let terminated = false; let sawPayload = false; let finishReason: string | undefined;
+  // Running weights of what was written: counting the whole text again for every token made long replies slow.
+  let writtenWeight = 0; let callWeight = 0;
   // Servers that omit usage are charged the local estimate; a live copy feeds manual usage refreshes.
   let chargedUsage = { inputTokens: 0, outputTokens: 0 };
   const thinking = createThinkingSplitter(job.thinkingTags ?? effectiveThinkingTags(undefined), { cross: job.thinkingTagsCross });
@@ -559,7 +642,7 @@ async function streamTurn(job: ChatJob, body: Record<string, unknown>, headers: 
     const now = performance.now();
     if (contentDelta || reasoningDelta) { visibleStarted ??= now; visibleEnded = now; }
     if (reasoningDelta) { reasoningStarted ??= now; reasoningEnded = now; }
-    content += contentDelta; reasoning += reasoningDelta;
+    content += contentDelta; reasoning += reasoningDelta; writtenWeight += textWeight(contentDelta) + textWeight(reasoningDelta);
     if (contentDelta || reasoningDelta) {
       outputStarted = true; stopStatusPoll();
       setWaitPhase(job, undefined);
@@ -595,7 +678,7 @@ async function streamTurn(job: ChatJob, body: Record<string, unknown>, headers: 
     if (!prefillSeen && !outputStarted) setWaitPhase(job, "preparing-response");
     usage = { ...usage, ...usageFrom(payload) };
     const choices = Array.isArray(payload.choices) ? payload.choices as Array<{ delta?: Record<string, unknown>; finish_reason?: string | null }> : [];
-    if (choices[0]?.finish_reason) finishReason = true;
+    if (choices[0]?.finish_reason) finishReason = String(choices[0].finish_reason);
     const delta = choices[0]?.delta || {};
     const rawContent = typeof delta.content === "string" ? delta.content : "";
     const rawReasoning = typeof (delta.reasoning_content ?? delta.reasoning) === "string" ? String(delta.reasoning_content ?? delta.reasoning) : "";
@@ -607,16 +690,14 @@ async function streamTurn(job: ChatJob, body: Record<string, unknown>, headers: 
       const index = typeof part.index === "number" ? part.index : calls.size;
       const fn = part.function as Record<string, unknown> | undefined;
       const previous = calls.get(index) || { id: "", type: "function" as const, function: { name: "", arguments: "" } };
-      calls.set(index, {
-        id: `${previous.id}${typeof part.id === "string" ? part.id : ""}` || `tool-${crypto.randomUUID()}`,
-        type: "function",
-        function: { name: `${previous.function.name}${typeof fn?.name === "string" ? fn.name : ""}`, arguments: `${previous.function.arguments}${typeof fn?.arguments === "string" ? fn.arguments : ""}` },
-      });
+      const id = typeof part.id === "string" ? part.id : "", name = typeof fn?.name === "string" ? fn.name : "", args = typeof fn?.arguments === "string" ? fn.arguments : "";
+      callWeight += textWeight(id) + textWeight(name) + textWeight(args);
+      calls.set(index, { id: `${previous.id}${id}` || `tool-${crypto.randomUUID()}`, type: "function", function: { name: `${previous.function.name}${name}`, arguments: `${previous.function.arguments}${args}` } });
       // One phase per delta: clearing and re-setting it would broadcast twice for every argument token.
       setWaitPhase(job, streamingPhaseFor(calls.get(index)?.function.name || ""));
     }
-    if (rawContent || rawReasoning || Array.isArray(delta.tool_calls)) inspectRepetition(job, [...calls.values()]);
-    const outputEstimate = estimateTokens(content) + estimateTokens(reasoning) + estimateTokens([...calls.values()]);
+    if ((rawContent || rawReasoning || Array.isArray(delta.tool_calls)) && inspectRepetition(job, calls.values())) { terminated = true; turnController.abort(); }
+    const outputEstimate = weightTokens(writtenWeight) + weightTokens(0) + Math.ceil(callWeight) + calls.size * EMPTY_CALL_TOKENS;
     const used = Math.max(inputEstimate, measuredContextInput(usage, inputEstimate, !!job.lmf) ?? 0) + Math.max(outputEstimate, usage.outputTokens ?? 0, usage.reasoningTokens ?? 0);
     chargedUsage = { inputTokens: job.lmf ? lmfChargedInput(job.lmf.connection, usage.inputTokens ?? inputEstimate, usage.cachedTokens) : usage.inputTokens ?? inputEstimate, outputTokens: usage.outputTokens ?? outputEstimate };
     if (chargeModelId) setLiveTokenUsage(job.userId, job.message.id, chargeModelId, chargedUsage.inputTokens, chargedUsage.outputTokens);
@@ -667,7 +748,7 @@ async function streamTurn(job: ChatJob, body: Record<string, unknown>, headers: 
     await reader.cancel().catch(() => undefined); reader.releaseLock();
   }
   return {
-    content, reasoning, calls: [...calls.values()], usage, chargedUsage, compact,
+    content, reasoning, calls: [...calls.values()], usage, chargedUsage, compact, finishReason,
     visibleDurationSeconds: visibleStarted === undefined ? undefined : Math.max(.001, ((visibleEnded || performance.now()) - visibleStarted) / 1000),
     reasoningDurationSeconds: reasoningStarted === undefined ? 0 : Math.max(.001, ((reasoningEnded || performance.now()) - reasoningStarted) / 1000),
   };
@@ -682,7 +763,17 @@ function addToolEvent(job: ChatJob, call: ToolCall): ToolEvent {
     arguments: parseArguments(call.function.arguments),
     startedAt: new Date().toISOString(),
   };
-  job.message = { ...job.message, toolEvents: [...(job.message.toolEvents || []), event] }; broadcast(job, true); inspectRepetition(job, [], true); return event;
+  job.message = { ...job.message, toolEvents: [...(job.message.toolEvents || []), event] }; broadcast(job, true); return event;
+}
+
+/** Some servers number their calls anew in every answer. An id used before in this chat would name two calls at once. */
+function uniqueCallIds(job: ChatJob, calls: ToolCall[]): ToolCall[] {
+  const used = new Set([...job.conversation.branches.flatMap(branch => branch.messages), job.message].flatMap(message => message.toolEvents || []).map(event => event.id));
+  return calls.map(call => {
+    const id = used.has(call.id) ? `tool-${crypto.randomUUID()}` : call.id;
+    used.add(id);
+    return id === call.id ? call : { ...call, id };
+  });
 }
 
 function updateToolEvent(job: ChatJob, id: string, patch: Partial<ToolEvent>) {
@@ -691,6 +782,8 @@ function updateToolEvent(job: ChatJob, id: string, patch: Partial<ToolEvent>) {
 
 function waitForBrowser(job: ChatJob, call: ToolCall) {
   job.controller.signal.throwIfAborted();
+  // A person may take hours to answer, and others wait for the model meanwhile.
+  job.releaseSlot?.();
   job.status = "waiting"; updateToolEvent(job, call.id, { status: "waiting" });
   return new Promise<unknown>((resolve, reject) => {
     const abort = () => { job.waiting.delete(call.id); reject(new DOMException("Stopped", "AbortError")); };
@@ -704,10 +797,14 @@ function waitForBrowser(job: ChatJob, call: ToolCall) {
   });
 }
 
+/** How often one agent reply may be caught repeating itself before it ends. */
+const MAX_LOOP_CUTS = 3;
+
 async function run(job: ChatJob) {
   const requestStartedAt = performance.now(); let reasoningSeconds = 0;
   let releaseModel: (() => void) | undefined;
   let releaseRoute: (() => void) | undefined;
+  job.releaseSlot = () => { releaseModel?.(); releaseModel = undefined; };
   try {
     let config = await readConfig();
     // The agent compacts at its own threshold and never retitles its chats.
@@ -718,7 +815,7 @@ async function run(job: ChatJob) {
     job.thinkingTags = effectiveThinkingTags(normalizeThinkingTags(model.thinkingTags)); job.thinkingTagsCross = model.thinkingTagsCross === true;
     // Whether earlier reasoning goes back to the model is the administrator's per-model choice, never the request's.
     job.input = { ...job.input, sendReasoning: (selected.rememberReasoning ?? base.rememberReasoning) === true };
-    const chargeModelId=model.isAlias?(config.models.find(item=>!item.isAlias&&(item.id===model.sourceModel||item.sourceModel===model.sourceModel))?.id||model.sourceModel):model.id;
+    const chargeModelId = base.id;
     const configured = connectionForModel(config.connections, model);
     if (!configured) throw new Error("The selected model's connection is unavailable.");
     if (configured.disabled) throw new Error("The selected model's server is disabled.");
@@ -771,7 +868,7 @@ async function run(job: ChatJob) {
       recordTokenUsage(job.userId, chargeModelId, generated.usage.inputTokens, generated.usage.outputTokens);
       route.record(generated.usage.inputTokens, generated.usage.outputTokens);
       trackPhase(job); stampTotalDuration(job); job.waitPhase = undefined; job.waitProgress = undefined; job.status = "completed";
-      await persist(job); broadcast(job, true); finishSubscribers(job); return;
+      await persist(job); broadcast(job, true); finishViewers(job); return;
     }
     // What the person told every model, after the model's own prompt (and the agent's).
     const personal = personalPlan({
@@ -804,7 +901,7 @@ async function run(job: ChatJob) {
     const harnessContext = { config, model, userId: job.userId, sessionId: job.input.conversationId, signal: job.controller.signal, onPhase: (phase: ChatWaitPhase) => setWaitPhase(job, phase) };
     const toolRequest: ToolRequestContext = {
       userId: job.userId, role: job.userRole, conversationId: job.input.conversationId,
-      locale: job.input.clientContext?.language === "ko" || job.input.clientContext?.locale?.toLowerCase().startsWith("ko") ? "ko" : "en",
+      locale: requestLanguage(job.input.clientContext),
       clientContext: job.input.clientContext, config, model, signal: job.controller.signal,
       history: () => [...job.conversation.branches.flatMap(branch => branch.messages), job.message].flatMap(message => message.toolEvents || []),
       services: { complete: (modelId, effort, prompt, input, maxTokens) => harnessCompletion(harnessContext, modelId || job.input.modelId, effort, prompt, input, maxTokens) },
@@ -817,9 +914,10 @@ async function run(job: ChatJob) {
     // Every provider the request switched on and the server allows, fixed for the whole reply. A scheduled run has no
     // browser to answer questions, report a location or run code in.
     const levels = accountLevels(job.userId);
-    const requestedState = withChatFolder(job.agent ? agentToolState(withAccountSwitches(job.agent.toolState ?? requestToolState(job.input.tools), levels), job.agent.autonomous, job.agent.mode) : job.scheduled ? scheduledToolState(withAccountSwitches(requestToolState(job.input.tools), levels)) : withAccountSwitches(requestToolState(job.input.tools), levels), job);
+    const requestedState = withChatFolder(job.agent ? agentToolState(withAccountSwitches(job.agent.toolState ?? TOOL_DEFAULTS, levels), job.agent.autonomous, job.agent.mode) : job.scheduled ? scheduledToolState(withAccountSwitches(requestToolState(job.input.tools), levels)) : withAccountSwitches(requestToolState(job.input.tools), levels), job);
     toolRequest.toolState = requestedState;
     const resolvedTools = await resolveTools(toolRequest, requestedState, [...toolSources(), ...(job.agent?.sources ?? []), personal.source]);
+    job.unavailableTools = resolvedTools.unavailable;
     for (const dropped of resolvedTools.rejected) console.warn(`Tool ${dropped.name} from ${dropped.provider} was not offered: ${dropped.reason}.`);
     // Enabled skills teach the model how to use their functions: their instructions follow the system prompt.
     const skillPrompt = resolvedTools.instructions.join("\n\n");
@@ -900,8 +998,9 @@ async function run(job: ChatJob) {
     const compactionError = () => new Error(config.preferences.language === "ko"
       ? "출력 중 컨텍스트 압축 재개 횟수를 초과했습니다. 압축 임계값이 너무 낮거나 모델의 컨텍스트 길이가 너무 짧습니다. 하네스 설정에서 임계값·재개 횟수 또는 모델 컨텍스트 길이를 늘려 주세요."
       : "Context compaction resume limit exceeded. The compaction threshold is too low or the model context window is too short. Increase the threshold, resume limit, or context window.");
-    /** `said` is the model server's own text, given when it named no numbers to show instead. */
-    const overflowError = (details?: ReturnType<typeof contextOverflowDetails>, said?: string) => {
+    /** `raw` is the model server's own text, given when it named no numbers to show instead. */
+    const overflowError = (details?: ReturnType<typeof contextOverflowDetails>, raw?: string) => {
+      const said = raw && providerMessage(raw);
       const ko = config.preferences.language === "ko", browsing = messages.some(message => Array.isArray(message.tool_calls) && JSON.stringify(message.tool_calls).includes("browser_"));
       const estimate = estimateTokens(messages) + estimateTokens(tools), limit = effectiveContextWindowTokens(model, config.models), blind = said && !details?.promptTokens;
       const tip = browsing ? (ko ? " 전체 페이지 대신 현재 화면을 캡처하거나 페이지를 나누어 탐색해 주세요." : " Capture the current viewport or browse the page in smaller sections.") : (ko ? " 새 채팅에서 이어 가거나 모델의 컨텍스트 길이를 늘려 주세요." : " Continue in a new chat or give the model a longer context.");
@@ -915,6 +1014,14 @@ async function run(job: ChatJob) {
     let blindOverflows = 0, outputRefusals = 0, outputCap = Infinity;
     let detectedContextWindow: number | undefined;
     let skipToolCompactionOnce = false;
+    // An agent's answer that repeated itself is asked for again, and a call that did is answered with a note, this often.
+    let loopCuts = 0, loopNote: UpstreamMessage | undefined;
+    const loopError = (loop: RepetitionFinding) => {
+      job.turnLoop = loop;
+      return new Error(config.preferences.language === "ko"
+        ? `같은 내용을 계속 반복해서 멈췄습니다 (${loop.segment}/${loop.kind} ×${loop.count}: "${loop.sample}"). 그때까지 실행한 도구와 결과는 그대로 남아 있습니다.`
+        : `Stopped for repeating the same thing (${loop.segment}/${loop.kind} x${loop.count}: "${loop.sample}"). The tools that ran and their results are kept.`);
+    };
     for (let turn = 0; turn < config.toolSettings.maxToolRounds; turn += 1) {
       const configuredContextWindow = effectiveContextWindowTokens(model, config.models);
       const contextWindow = configuredContextWindow && detectedContextWindow ? Math.min(configuredContextWindow, detectedContextWindow) : configuredContextWindow || detectedContextWindow;
@@ -950,8 +1057,8 @@ async function run(job: ChatJob) {
       job.message.contextTokens = projectedInput;
       job.message.toolDefinitionTokens = tools.length ? estimateTokens(tools) : undefined;
       const remainingTokens = contextWindow ? Math.min(outputCap, outputRoom(contextWindow, projectedInput)) : 0;
-      assertPlanAccess(job.userId,model.id,model.sourceModel);
-      const planOutputLimit=remainingPlanOutputTokens(job.userId,chargeModelId);
+      const planStatus = assertPlanAccess(job.userId, model.id, model.sourceModel);
+      const planOutputLimit = remainingPlanOutputTokens(job.userId, chargeModelId, planStatus);
       const configuredOutputLimit = harness.maxOutputTokens > 0
         ? (remainingTokens ? Math.min(harness.maxOutputTokens, remainingTokens) : harness.maxOutputTokens)
         : remainingTokens;
@@ -959,8 +1066,10 @@ async function run(job: ChatJob) {
       // 0 from the configured side means "no cap"; only an exhausted plan allowance stops the request.
       if(planOutputLimit!==undefined&&planOutputLimit<=0)throw new Error("토큰 출력 한도에 도달했습니다.");
       if (!releaseModel) releaseModel = await acquireModel();
-      const body: Record<string, unknown> = { _endpoint: chatEndpoint(connection.driver, connection.baseUrl), _driver: connection.driver, model: model.sourceModel, messages, ...(outputLimit ? { max_tokens: outputLimit } : {}), stream: true, stream_options: { include_usage: true }, ...samplingRequestFields(sampling, connection.driver), ...(effort ? { reasoning_effort: effort } : {}), ...(tools.length ? { tools, tool_choice: "auto" } : {}) };
+      const body: Record<string, unknown> = { _endpoint: chatEndpoint(connection.driver, connection.baseUrl), _driver: connection.driver, model: model.sourceModel, messages: loopNote ? [...messages, loopNote] : messages, ...(outputLimit ? { max_tokens: outputLimit } : {}), stream: true, stream_options: { include_usage: true }, ...samplingRequestFields(sampling, connection.driver), ...(effort ? { reasoning_effort: effort } : {}), ...(tools.length ? { tools, tool_choice: "auto" } : {}) };
       let result: Awaited<ReturnType<typeof streamTurn>>;
+      const before = job.message;
+      job.turnStart = { content: before.content.length, reasoning: before.reasoning?.length || 0 };
       try {
         const configuredThreshold = contextWindow ? Math.floor(contextWindow * harness.compactThreshold / 100) : undefined;
         const streamThreshold = configuredThreshold && projectedInput >= configuredThreshold && contextWindow ? Math.floor(contextWindow * .95) : configuredThreshold;
@@ -1033,6 +1142,16 @@ async function run(job: ChatJob) {
       route.record(result.chargedUsage.inputTokens,result.chargedUsage.outputTokens);
       const contextInput = measuredContextInput(result.usage, estimateTokens(messages) + estimateTokens(tools), !!job.lmf);
       const serverMeasuredInput = contextInput ? contextInput + (result.usage.outputTokens || 0) : undefined;
+      if (job.turnLoop) {
+        // Only this answer is written again. The tools before it ran once, and their results stay in `messages`.
+        const loop = job.turnLoop; job.turnLoop = undefined;
+        if (++loopCuts > MAX_LOOP_CUTS) throw loopError(loop);
+        job.message = { ...job.message, content: before.content, reasoning: before.reasoning, steps: before.steps };
+        job.repetitionCheck = { size: 0, at: 0 };
+        loopNote = { role: "user", content: "[Automatic note] Your last answer was cut off because it kept repeating the same text. Everything before it still stands, including the tools you ran. Go on from there without repeating yourself." };
+        broadcast(job, true); turn -= 1; continue;
+      }
+      loopNote = undefined;
       if (result.compact) {
         job.controller.signal.throwIfAborted();
         releaseModel?.(); releaseModel = undefined;
@@ -1071,6 +1190,7 @@ async function run(job: ChatJob) {
           ? { ...event, result: { ...(event.result as Record<string, unknown>), contextTokensConsumed: true } } : event);
         job.message = { ...job.message, ...(toolEvents ? { toolEvents } : {}), ...result.usage, contextTokens: (contextInput ?? estimateTokens(messages)) + (result.usage.outputTokens ?? estimateTokens(result.content)), reasoningDurationSeconds: job.message.reasoning ? Math.max(1, reasoningSeconds) : undefined,
           completionDurationSeconds: result.visibleDurationSeconds,
+          ...(result.finishReason === "length" || result.finishReason === "content_filter" ? { finishReason: result.finishReason } : {}),
           timeToFirstTokenSeconds: Math.max(0, (performance.now() - requestStartedAt - (result.visibleDurationSeconds || 0) * 1000) / 1000) };
         // The donut calibrates its estimate with this reply's real context (see StoredMessage.contextCalibration).
         if (contextInput) {
@@ -1087,18 +1207,33 @@ async function run(job: ChatJob) {
         }
         releaseModel?.(); releaseModel = undefined;
         if (harness.titleTiming === "after") await generateTitle();
-        trackPhase(job); stampTotalDuration(job); job.waitPhase = undefined; job.waitProgress = undefined; job.status = "completed"; await persist(job); broadcast(job, true); finishSubscribers(job); return;
+        trackPhase(job); stampTotalDuration(job); job.waitPhase = undefined; job.waitProgress = undefined; job.status = "completed"; await persist(job); broadcast(job, true); finishViewers(job); return;
       }
-      messages.push({ role: "assistant", content: result.content, ...(result.reasoning ? { reasoning_content: result.reasoning } : {}), tool_calls: result.calls });
+      // A call cut off in the middle stays in the history as valid JSON, which every server can read.
+      const calls = uniqueCallIds(job, result.calls).map(call => {
+        const args = parseArguments(call.function.arguments), cutOff = typeof args === "object" && "_invalidJson" in args;
+        return { args, cutOff, call: cutOff ? { ...call, function: { ...call.function, arguments: JSON.stringify(args) } } : call };
+      });
+      messages.push({ role: "assistant", content: result.content, ...(result.reasoning ? { reasoning_content: result.reasoning } : {}), tool_calls: calls.map(item => item.call) });
       if (serverMeasuredInput) { measuredInput = serverMeasuredInput; measuredEstimate = estimateTokens(messages) + estimateTokens(tools); }
       closeReasoningStep(job, result.reasoningDurationSeconds);
-      pushStep(job, { kind: "tools", ids: result.calls.map(call => call.id) });
+      pushStep(job, { kind: "tools", ids: calls.map(({ call }) => call.id) });
       broadcast(job, true);
       const visualToolContent: ModelContentPart[] = [];
-      for (const call of result.calls) {
+      for (const { call, args, cutOff } of calls) {
         // A reply stopped mid-way (the person, or the agent's loop detection) runs none of its remaining calls.
         if (job.controller.signal.aborted) throw Object.assign(new Error("The reply was stopped."), { name: "AbortError" });
+        const loop = job.agent && detectToolCallRepetition(finishedCalls(job), job.repetitionRules, { name: call.function.name, arguments: args });
         addToolEvent(job, call); let execution: ToolExecution;
+        const refused = cutOff
+          ? { executed: false, error: `The arguments were not valid JSON${result.finishReason === "length" ? " because your output reached its length limit in the middle of the call" : ""}, so the tool was not run. Call it again with complete arguments${result.finishReason === "length" ? ", shorter or split over several calls" : ""}.` }
+          : loop ? { executed: false, error: `Not run: you made the same call${loop.kind === "paragraph" ? "" : "s"} ${loop.count} times in a row with the same results. Do something else, or finish with what you have.` } : undefined;
+        if (refused) {
+          updateToolEvent(job, call.id, { status: "error", result: refused, completedAt: new Date().toISOString() });
+          messages.push({ role: "tool", tool_call_id: call.id, name: call.function.name, content: JSON.stringify(refused) });
+          if (loop && ++loopCuts > MAX_LOOP_CUTS) throw loopError(loop);
+          continue;
+        }
         // Some providers wait for approval or run their own model call (their own model calls). Do not hold
         // this chat's residency lease through either (a serial residency policy would self-deadlock).
         if (resolvedTools.releasesModel(call.function.name)) { releaseModel?.(); releaseModel = undefined; }
@@ -1114,7 +1249,7 @@ async function run(job: ChatJob) {
           if (usedMs >= limit) cancelChatTool(job, call.id, `stopped after the ${Math.round(limit / 60_000)}-minute time limit`);
         }, 5000) : undefined;
         try {
-          execution = await Promise.race([resolvedTools.execute(call.function.name, parseArguments(call.function.arguments), { callId: call.id, rawArguments: call.function.arguments, signal: AbortSignal.any([job.controller.signal, toolAbort.controller.signal]), updateEvent: patch => updateToolEvent(job, call.id, patch), waitForUser: () => waitForBrowser(job, call), setWaitPhase: phase => setWaitPhase(job, phase) }), cancelled]);
+          execution = await Promise.race([resolvedTools.execute(call.function.name, args, { callId: call.id, rawArguments: call.function.arguments, signal: AbortSignal.any([job.controller.signal, toolAbort.controller.signal]), updateEvent: patch => updateToolEvent(job, call.id, patch), waitForUser: () => waitForBrowser(job, call), setWaitPhase: phase => setWaitPhase(job, phase) }), cancelled]);
           if (toolAbort.controller.signal.aborted) { job.waiting.delete(call.id); updateToolEvent(job, call.id, { status: "error", result: execution.result, completedAt: new Date().toISOString() }); job.status = "running"; }
           else updateToolEvent(job, call.id, { status: "completed", result: execution.result, completedAt: new Date().toISOString() });
         }
@@ -1138,14 +1273,15 @@ async function run(job: ChatJob) {
     trackPhase(job); stampTotalDuration(job);
     job.message = settlePendingTools([job.message])[0];
     job.waitPhase = undefined; job.waitProgress = undefined;
-    job.status = stopped ? "stopped" : "error"; job.error = stopped ? undefined : error instanceof Error ? error.message : "Chat generation failed.";
+    job.status = stopped ? "stopped" : "error";
+    job.error = stopped ? undefined : describeModelError(error, { admin: job.userRole !== "user", language: requestLanguage(job.input.clientContext) });
     if (job.message.reasoning) job.message.reasoningDurationSeconds ||= Math.max(1, reasoningSeconds);
-    await persist(job).catch(() => undefined); broadcast(job, true); finishSubscribers(job);
+    await persist(job).catch(() => undefined); broadcast(job, true); finishViewers(job);
   } finally {
     if (!job.agent && !job.scheduled) releasePlanAdmission(job.userId);
     try { job.scheduled?.onSettled?.({ status: job.status, content: job.message.content, error: job.error, messageId: job.message.id }); }
     catch (error) { console.error("Scheduled task settle handler failed", error); }
-    try { job.agent?.onSettled?.({ status: job.status, content: job.message.content, error: job.error, looped: Boolean(job.agentLoop), loop: job.agentLoop, usage: job.usageTotals, modelName: job.message.routedModel || job.message.modelName }); }
+    try { job.agent?.onSettled?.({ status: job.status, content: job.message.content, error: job.error, looped: Boolean(job.agentLoop), loop: job.agentLoop ?? job.turnLoop, usage: job.usageTotals, modelName: job.message.routedModel || job.message.modelName }); }
     catch (error) { console.error("Agent settle handler failed", error); }
     releaseModel?.();
     releaseRoute?.();
@@ -1162,27 +1298,44 @@ async function run(job: ChatJob) {
 }
 
 /**
- * A person's second request joins the reply in progress. An unattended run cannot: its own reply would never start and
- * its settle handler never be called, which left it "running" for good.
+ * The reply already being written here, for a request that asks for that very reply again (a page that reconnects).
+ * Anything else is refused: it would neither be answered nor saved. An unattended run is always refused, since its own
+ * reply would never start and its settle handler never be called.
  */
-function refuseSecondRun(options: { agent?: AgentJobOptions; scheduled?: ScheduledJobOptions }) {
-  if (options.scheduled || options.agent?.mode === "sub") throw new Error("Another reply started in this chat first.");
+function runningReply(input: StartChatJobInput, userId: string, unattended: boolean): ChatJob | undefined {
+  if (compactionRunning(input.conversationId)) throw new ChatConflictError("replying", "이 채팅의 컨텍스트를 압축하고 있습니다. 끝난 뒤 다시 시도해 주세요.");
+  const existing = jobs.get(input.conversationId);
+  if (!existing || existing.userId !== userId || !inProgress(existing)) return undefined;
+  if (unattended) throw new Error("Another reply started in this chat first.");
+  if (existing.message.id !== input.assistantMessageId) throw replyingChat();
+  return existing;
 }
 
 export async function startChatJob(input: StartChatJobInput, userId: string, userRole: UserRole = "user", options: { agent?: AgentJobOptions; scheduled?: ScheduledJobOptions } = {}) {
   // The agent's own sessions start only through the agent runtime, which supplies their tools and rules.
   if (!options.agent && agentConversation(input.conversationId)) throw new Error("This chat belongs to the agent. Send messages from the agent screen.");
-  let existing = jobs.get(input.conversationId);
-  if (existing && existing.userId === userId && ["running", "waiting"].includes(existing.status)) { refuseSecondRun(options); return snapshot(existing); }
+  const unattended = Boolean(options.scheduled) || options.agent?.mode === "sub";
+  const joined = runningReply(input, userId, unattended);
+  if (joined) return snapshot(joined);
   const conversation = await readConversation(input.conversationId, userId);
   if (!conversation) throw new Error("Conversation not found.");
   if (!conversation.branches.some((branch) => branch.id === input.branchId)) throw new Error("Conversation branch not found.");
-  existing = jobs.get(input.conversationId);
-  if (existing && existing.userId === userId && ["running", "waiting"].includes(existing.status)) { refuseSecondRun(options); return snapshot(existing); }
+  const config = await readConfig();
+  // From here to the new job nothing waits, so no second reply can slip in between.
+  const meanwhile = runningReply(input, userId, unattended);
+  if (meanwhile) return snapshot(meanwhile);
   assertRoomForChat(userId);
-  const config=await readConfig();const {base}=runtimeModel(config,input,userId);
+  const { base } = runtimeModel(config, input, userId);
   // Agent sessions run beside the person's own chats, so they do not take the one-reply-at-a-time slot; limits still apply.
-  if (options.agent || options.scheduled) assertPlanAccess(userId, base.id, base.sourceModel); else acquirePlanAdmission(userId,base.id,base.sourceModel);
+  const takesSlot = !options.agent && !options.scheduled;
+  if (takesSlot) acquirePlanAdmission(userId, base.id, base.sourceModel); else assertPlanAccess(userId, base.id, base.sourceModel);
+  try { return beginJob(input, userId, userRole, options, conversation, config); }
+  // run() gives the slot back when the reply ends; one that never began has to do it here.
+  catch (error) { if (takesSlot) releasePlanAdmission(userId); throw error; }
+}
+
+function beginJob(input: StartChatJobInput, userId: string, userRole: UserRole, options: { agent?: AgentJobOptions; scheduled?: ScheduledJobOptions }, conversation: Conversation, config: Awaited<ReturnType<typeof readConfig>>) {
+  const existing = jobs.get(input.conversationId);
   // The folder chosen before a chat's first message arrives with that message; from then on the stored one counts. A
   // scheduled task hands its folder to the chat it opens, but does not give one to a chat that is already going.
   const opening = !conversation.branches.some(branch => branch.messages.some(message => message.role === "assistant"));
@@ -1193,7 +1346,7 @@ export async function startChatJob(input: StartChatJobInput, userId: string, use
   if (input.systemPromptOverrides) setConversationSystemPrompts(input.conversationId, userId, input.systemPromptOverrides);
   if (!options.agent && input.personalization !== undefined) setChatSwitches(userId, input.conversationId, input.personalization);
   const job: ChatJob = {
-    agent: options.agent, scheduled: options.scheduled, userId, userRole, input, conversation: input.systemPromptOverrides ? { ...conversation, systemPromptOverrides: readSystemPromptOverrides(input.systemPromptOverrides) } : conversation, status: "running", waitPhase: "preparing-response", controller: new AbortController(), subscribers: new Set(), waiting: new Map(),
+    agent: options.agent, scheduled: options.scheduled, userId, userRole, input, conversation: input.systemPromptOverrides ? { ...conversation, systemPromptOverrides: readSystemPromptOverrides(input.systemPromptOverrides) } : conversation, status: "running", waitPhase: "preparing-response", controller: new AbortController(), viewers: new Set(), lastFrame: { size: 0, at: 0 }, waiting: new Map(),
     repetitionRules: agentRepetitionRules(normalizeRepetitionSettings(config.harnessSettings?.repetitionDetection), Boolean(options.agent)), repetitionCheck: { size: 0, at: 0 },
     startedAt: Date.now(), waitPhaseStartedAt: Date.now(),
     message: { id: input.assistantMessageId, revisionGroupId: input.revisionGroupId, role: "assistant", content: "", reasoning: "", toolEvents: [], createdAt: new Date().toISOString(), ...(options.scheduled?.mark ? { scheduledTask: options.scheduled.mark } : {}) },
@@ -1209,7 +1362,7 @@ function discardJob(job: ChatJob) {
   if (job.persistTimer) clearTimeout(job.persistTimer);
   if (job.broadcastTimer) clearTimeout(job.broadcastTimer);
   if (job.expiryTimer) clearTimeout(job.expiryTimer);
-  finishSubscribers(job); job.waiting.clear(); job.unregister?.();
+  finishViewers(job); job.waiting.clear(); job.unregister?.();
   if (jobs.get(job.input.conversationId) === job) jobs.delete(job.input.conversationId);
 }
 
@@ -1223,15 +1376,23 @@ export function chatReplying(conversationId: string) {
 }
 
 export function subscribeToChatJob(job: ChatJob) {
-  let activeController: ReadableStreamDefaultController<Uint8Array> | undefined;
+  let viewer: Viewer;
   return new ReadableStream<Uint8Array>({
     start(controller) {
-      activeController = controller;
-      send(controller, snapshot(job));
-      if (["completed", "stopped", "error"].includes(job.status)) { send(controller, "done"); controller.close(); return; }
-      job.subscribers.add(controller);
+      viewer = { controller };
+      controller.enqueue(currentFrame(job));
+      if (!inProgress(job)) { controller.enqueue(frameOf("done")); controller.close(); return; }
+      // The oldest connection makes room; a page that lost its connection comes back with a new one.
+      const [oldest] = job.viewers;
+      if (job.viewers.size >= MAX_VIEWERS) { job.viewers.delete(oldest); try { oldest.controller.close(); } catch { /* gone already */ } }
+      job.viewers.add(viewer);
     },
-    cancel() { if (activeController) job.subscribers.delete(activeController); },
+    pull(controller) {
+      // Everything sent so far was read. One that fell behind gets the state it missed.
+      if (viewer.stalledAt === undefined || !job.viewers.has(viewer)) return;
+      viewer.stalledAt = undefined; controller.enqueue(currentFrame(job));
+    },
+    cancel() { job.viewers.delete(viewer); },
   });
 }
 
@@ -1252,7 +1413,7 @@ export async function estimateRequestOverhead(userId: string, userRole: UserRole
   const config = await readConfig();
   const { model } = runtimeModel(config, { modelId: input.modelId, aliasBaseModelId: input.aliasBaseModelId }, userId);
   const levels = accountLevels(userId);
-  const plain = input.agent ? agentToolState(withAccountSwitches(input.agent.toolState ?? requestToolState(input.tools), levels), false) : withAccountSwitches(requestToolState(input.tools), levels);
+  const plain = input.agent ? agentToolState(withAccountSwitches(input.agent.toolState ?? TOOL_DEFAULTS, levels), false) : withAccountSwitches(requestToolState(input.tools), levels);
   const folder = !input.agent && input.conversationId ? chatFolder(input.conversationId) : undefined;
   const state = folder ? setStorageFolder(plain, folder) : plain;
   const conversation = input.conversationId ? await readConversation(input.conversationId, userId).catch(() => undefined) : undefined;
@@ -1269,7 +1430,7 @@ export async function estimateRequestOverhead(userId: string, userRole: UserRole
   try {
     const request: ToolRequestContext = {
       userId, role: userRole, conversationId: input.conversationId || "",
-      locale: input.clientContext?.language === "ko" || input.clientContext?.locale?.toLowerCase().startsWith("ko") ? "ko" : "en",
+      locale: requestLanguage(input.clientContext),
       clientContext: input.clientContext, config, model, signal: controller.signal,
       history: () => history,
       services: { complete: async () => ({ text: "" }) },

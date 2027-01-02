@@ -1,6 +1,6 @@
 import { recordedCall } from "./computer-calls";
 import { isLinked, vmCallerId, vmDefaultPolicy, vmFetch } from "./vm";
-import { ComputerError, removeComputer } from "./computers";
+import { ComputerError, computerOnline, removeComputer } from "./computers";
 import { isVmFileTool, runVmFileTool, VM_FILE_TOOLS } from "./vm-files";
 import { randomUUID } from "node:crypto";
 import { Client, StreamableHTTPClientTransport, type AuthProvider, type Tool } from "@modelcontextprotocol/client";
@@ -93,6 +93,12 @@ function oauthRecord(input: z.infer<typeof oauthSchema>, url: string, previous?:
   return { oauth: JSON.stringify(keepTokens && before ? { ...next, refreshToken: before.refreshToken, expiresAt: before.expiresAt, account: before.account } : next), keepTokens };
 }
 
+/** The saved key, for the server it was entered for. Sent to another one, it would show a key that is never shown again. */
+function savedCredential(saved: McpRow, url: string): string {
+  if (saved.credential && new URL(saved.url).origin !== new URL(url).origin) throw new AuthError("서버 주소가 바뀌었습니다. 저장된 키는 이전 서버의 것이므로 토큰 또는 API 키를 다시 입력해 주세요.", 400);
+  return saved.credential;
+}
+
 export function mcpEntitlement(userId: string): McpEntitlement {
   const row = db.prepare(`SELECT p.mcp_enabled AS enabled,p.max_mcp_connections AS maximum,
     (SELECT COUNT(*) FROM mcp_connections m WHERE m.user_id=u.id AND m.kind='user') AS used
@@ -146,7 +152,7 @@ export function updateMcpConnection(userId: string, id: string, input: unknown):
   const oauth = value.authType === "oauth" && value.oauth ? oauthRecord(value.oauth, value.url, previous.auth_type === "oauth" ? previous : undefined) : undefined;
   // OAuth without a sign-in method is a pasted token: the old sign-in record (and its token) go.
   const pasted = value.authType === "oauth" && !oauth;
-  const credential = value.authType === "none" ? "" : oauth ? (oauth.keepTokens ? previous.credential : "") : value.credential.trim() || (value.authType === previous.auth_type && !(pasted && previous.oauth) ? previous.credential : "");
+  const credential = value.authType === "none" ? "" : oauth ? (oauth.keepTokens ? previous.credential : "") : value.credential.trim() || (value.authType === previous.auth_type && !(pasted && previous.oauth) ? savedCredential(previous, value.url) : "");
   if (value.authType !== "none" && !oauth && !credential) throw new AuthError("선택한 인증 방식의 토큰 또는 API 키를 입력해 주세요.", 400);
   try {
     db.prepare("UPDATE mcp_connections SET name=?,description=?,url=?,auth_type=?,credential=?,enabled=?,tool_timeout_seconds=?,oauth=?,tool_definitions=?,updated_at=? WHERE id=? AND user_id=?")
@@ -192,8 +198,39 @@ function guardedFetchFor(userId: string, maxBytes?: number): typeof fetch {
 }
 configureOAuthNetwork(userId => guardedFetchFor(userId, 1024 * 1024));
 
+/**
+ * What each connection offered last, so that a reply does not ask its servers again every time. The key changes with the
+ * connection (its address, key or sign-in). A server that kept us waiting for nothing is remembered too, for a minute, or
+ * each reply would wait for it again; one that refuses at once is simply asked again.
+ */
+type Listing = { updatedAt: string; until: number; tools?: Tool[]; failure?: unknown };
+declare global { var neuralMcpListings: Map<string, Listing> | undefined; }
+const listings = globalThis.neuralMcpListings ??= new Map<string, Listing>();
+const LISTING_MS = 5 * 60_000, SLOW_FAILURE_MS = 5_000, FAILURE_MS = 60_000;
+
+async function offeredTools(row: McpRow, signal?: AbortSignal): Promise<Tool[]> {
+  // A linked computer says itself whether it is there.
+  if (row.kind === "vm" && isLinked(row.url) && !computerOnline(new URL(row.url).hostname)) return listServerTools(row, signal);
+  const known = listings.get(row.id), started = Date.now();
+  if (known && known.updatedAt === row.updated_at && known.until > started) { if (known.tools) return known.tools; throw known.failure; }
+  try { return await listServerTools(row, signal); }
+  catch (failure) {
+    if (!signal?.aborted && Date.now() - started > SLOW_FAILURE_MS) listings.set(row.id, { updatedAt: row.updated_at, until: Date.now() + FAILURE_MS, failure });
+    throw failure;
+  }
+}
+
 /** The server's tools, through the stateless transport (Google's Workspace servers) or an MCP session. */
 async function listServerTools(row: McpRow, signal?: AbortSignal): Promise<Tool[]> {
+  const tools = await askServerForTools(row, signal);
+  // Listing may have renewed the sign-in, which changes the connection's record; a tested, unsaved address has none.
+  const saved = db.prepare("SELECT url, credential, updated_at FROM mcp_connections WHERE id=?").get(row.id) as Pick<McpRow, "url" | "credential" | "updated_at"> | undefined;
+  for (const [id, listing] of listings) if (listing.until <= Date.now()) listings.delete(id);
+  if (saved && row.updated_at && saved.url === row.url) listings.set(row.id, { updatedAt: saved.updated_at, until: Date.now() + LISTING_MS, tools });
+  return tools;
+}
+
+async function askServerForTools(row: McpRow, signal?: AbortSignal): Promise<Tool[]> {
   if (usesStatelessProtocol(row.url)) {
     await assertNetworkTarget(row.user_id, row.url);
     return await statelessListTools(row.url, await connectionToken(row), { fetch: guardedFetchFor(row.user_id), signal: requestSignal(signal) }) as unknown as Tool[];
@@ -267,7 +304,7 @@ export async function testMcpConnection(userId: string, input: unknown & { id?: 
       return { toolCount: tools.length, tools: tools.slice(0, 20).map(tool => tool.name) };
     });
   }
-  const credential = value.authType === "none" ? "" : value.credential.trim() || (previous?.auth_type === value.authType ? previous.credential : "");
+  const credential = value.authType === "none" ? "" : value.credential.trim() || (previous?.auth_type === value.authType ? savedCredential(previous, value.url) : "");
   if (value.authType !== "none" && !credential) throw new AuthError("연결 테스트에 사용할 토큰 또는 API 키를 입력해 주세요.", 400);
   const row: McpRow = { id: previous?.id || "test", user_id: userId, name: value.name, description: value.description, url: value.url, auth_type: value.authType, credential, enabled: 1, tool_timeout_seconds: value.toolTimeoutSeconds ?? VM_TOOL_TIMEOUT_SECONDS, kind: value.kind, created_at: "", updated_at: "" };
   return talkToServer(row.url, signal, async () => {
@@ -286,7 +323,7 @@ export async function mcpConnectionBindings(userId: string, connectionId: string
   const row = ownedRow(userId, connectionId);
   if (row.kind !== "vm") assertEntitled(userId);
   if (row.enabled !== 1) return [];
-  const tools = await talkToServer(row.url, signal, () => listServerTools(row, signal));
+  const tools = await talkToServer(row.url, signal, () => offeredTools(row, signal));
   const policies = toolPolicies(row.id);
   const bindings = new Map<string, McpToolBinding>();
   for (const tool of tools) {
@@ -385,11 +422,12 @@ function formatBytes(bytes: number) {
  * server's copy is deleted after a successful save.
  */
 async function saveLinkToStorage(row: McpRow, userId: string, link: McpStorageLink, toolTimeoutMs: number, signal: AbortSignal | undefined, onProgress?: (update: McpToolProgress) => void, scope?: FolderScope) {
-  const headers: Record<string, string> = row.auth_type === "none" || !row.credential ? {} : { authorization: `Bearer ${row.credential}` };
+  // Asked for each request: the tool may have run for longer than the token it started with was valid.
+  const authorized = async (): Promise<Record<string, string>> => { const token = await connectionToken(row); return token ? { authorization: `Bearer ${token}` } : {}; };
   try {
     const folder = saveTarget(userId, scope);
     const send = guardedFetchFor(userId, Infinity);
-    const response = await send(link.url, { headers, ...(signal ? { signal } : {}) });
+    const response = await send(link.url, { headers: await authorized(), ...(signal ? { signal } : {}) });
     if (!response.ok || !response.body) { await response.body?.cancel().catch(() => undefined); throw new Error(`The MCP server answered ${response.status} for the file.`); }
     let reported = 0;
     const stored = await importStreamToStorage({
@@ -397,7 +435,7 @@ async function saveLinkToStorage(row: McpRow, userId: string, link: McpStorageLi
       idleTimeoutMs: Math.max(60_000, toolTimeoutMs), ...(signal ? { signal } : {}),
       onProgress: received => { const now = Date.now(); if (now - reported < 1000 && received < link.size) return; reported = now; onProgress?.({ stage: "storage", progress: received, total: link.size, name: link.name }); },
     });
-    void send(link.url, { method: "DELETE", headers }).catch(() => undefined);
+    void authorized().then(headers => send(link.url, { method: "DELETE", headers })).catch(() => undefined);
     const escaped = stored.name.replace(/([\\\]])/g, "\\$1");
     const markdown = `[${escaped}](${stored.url}?download=1)`;
     return {

@@ -7,8 +7,12 @@
 export const A2UI_VERSION = "1.0";
 export const BASIC_CATALOG_ID = "https://a2ui.org/specification/v1_0/catalogs/basic/catalog.json";
 
-/** How a property is checked. Dynamic kinds accept a literal, {"@path"} or {"@call"}. */
+/**
+ * How a property is checked. Dynamic kinds accept a literal, {"@path"} or {"@call"}; a mediaUrl only a literal, since an
+ * address computed from the data model would carry what the person types to another server.
+ */
 export type PropKind =
+  | "mediaUrl"
   | "string" | "number" | "boolean" | "integer"
   | "dynString" | "dynNumber" | "dynBoolean" | "dynStringList" | "dynValue"
   | "child" | "childList" | "action" | "checks" | "icon" | "tabs" | "options" | "weight";
@@ -28,10 +32,10 @@ export const ICON_NAMES = ["accountCircle", "add", "arrowBack", "arrowForward", 
 
 export const COMPONENTS: Record<string, ComponentSpec> = {
   Text: { props: { text: "dynString", variant: "string", ...common }, required: ["text"], enums: { variant: ["caption", "body"] }, summary: "text (simple Markdown: headings #, **bold**, lists; no HTML/images/links). variant caption|body." },
-  Image: { props: { url: "dynString", description: "dynString", fit: "string", variant: "string", ...common }, required: ["url"], enums: { fit: ["contain", "cover", "fill", "none", "scaleDown"], variant: ["icon", "avatar", "smallFeature", "mediumFeature", "largeFeature", "header"] }, summary: "url, description (alt), fit, variant (size/shape)." },
+  Image: { props: { url: "mediaUrl", description: "dynString", fit: "string", variant: "string", ...common }, required: ["url"], enums: { fit: ["contain", "cover", "fill", "none", "scaleDown"], variant: ["icon", "avatar", "smallFeature", "mediumFeature", "largeFeature", "header"] }, summary: "url (fixed string, never a binding or call), description (alt), fit, variant (size/shape)." },
   Icon: { props: { name: "icon", ...common }, required: ["name"], summary: `name: one of ${ICON_NAMES.join(", ")} (or {"svgPath": "M..."}).` },
-  Video: { props: { url: "dynString", posterUrl: "dynString", ...common }, required: ["url"], summary: "url, posterUrl." },
-  AudioPlayer: { props: { url: "dynString", description: "dynString", ...common }, required: ["url"], summary: "url, description." },
+  Video: { props: { url: "mediaUrl", posterUrl: "mediaUrl", ...common }, required: ["url"], summary: "url, posterUrl (fixed strings)." },
+  AudioPlayer: { props: { url: "mediaUrl", description: "dynString", ...common }, required: ["url"], summary: "url (fixed string), description." },
   Row: { props: { children: "childList", justify: "string", align: "string", ...common }, required: ["children"], enums: { justify: ["center", "end", "spaceAround", "spaceBetween", "spaceEvenly", "start", "stretch"], align: ["start", "center", "end", "stretch"] }, summary: "horizontal layout. children, justify, align." },
   Column: { props: { children: "childList", justify: "string", align: "string", ...common }, required: ["children"], enums: { justify: ["start", "center", "end", "spaceBetween", "spaceAround", "spaceEvenly", "stretch"], align: ["center", "end", "start", "stretch"] }, summary: "vertical layout. children, justify, align." },
   List: { props: { children: "childList", direction: "string", align: "string", ...common }, required: ["children"], enums: { direction: ["vertical", "horizontal"], align: ["start", "center", "end", "stretch"] }, summary: "scrollable list; children is usually a template {componentId, path}. direction vertical|horizontal." },

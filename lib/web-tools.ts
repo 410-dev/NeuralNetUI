@@ -3,6 +3,7 @@ import path from "node:path";
 import { existsSync, promises as fs } from "node:fs";
 import os from "node:os";
 import { classifyDocument, cleanupTemporaryDocuments, decodeTextDocument, pdfModelContent, sniffDocument, sniffRasterMimeType, type ModelContentPart } from "./document-processing.ts";
+import { decodeEntities, readHtml } from "./html-text.ts";
 import { OutboundError, outboundFetch } from "./net/outbound.ts";
 import { pageVisitHeaders } from "./page-visit-request.ts";
 import type { ToolSettings } from "./types.ts";
@@ -105,13 +106,21 @@ async function limitedBuffer(response: Response, limit: number, allowTruncation:
   return { buffer: Buffer.from(joined), truncated };
 }
 
-function cleanHtml(html: string, characterLimit: number) {
-  const title = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1] || "";
-  const withoutNoise = html.replace(/<(script|style|noscript|svg|canvas|template)[^>]*>[\s\S]*?<\/\1>/gi, " ")
-    .replace(/<!--([\s\S]*?)-->/g, " ").replace(/<[^>]+>/g, " ");
-  const decode = (value: string) => value.replace(/&nbsp;/gi, " ").replace(/&amp;/gi, "&").replace(/&lt;/gi, "<").replace(/&gt;/gi, ">").replace(/&quot;/gi, '"').replace(/&#39;|&apos;/gi, "'").replace(/&#(\d+);/g, (_, code) => String.fromCharCode(Number(code)));
-  const text = decode(withoutNoise).replace(/\s+/g, " ").trim();
-  return { title: decode(title).replace(/\s+/g, " ").trim(), text: text.slice(0, characterLimit), truncated: text.length > characterLimit };
+const PAGE_NOISE = new Set(["script", "style", "noscript", "svg", "canvas", "template"]);
+
+/** A page's title and its text as one line; the text stops at the limit. */
+export function cleanHtml(html: string, characterLimit: number) {
+  const parts: string[] = [], title: string[] = [];
+  let inTitle = false, titled = false;
+  readHtml(html, PAGE_NOISE, piece => {
+    if ("text" in piece) { parts.push(piece.text); if (inTitle) title.push(piece.text); return; }
+    // A tag separates words.
+    parts.push(" ");
+    if (piece.tag === "title" && !titled) { inTitle = !piece.close; titled = piece.close; }
+  });
+  const line = (pieces: string[]) => decodeEntities(pieces.join("")).replace(/\s+/g, " ").trim();
+  const text = line(parts);
+  return { title: titled ? line(title) : "", text: text.slice(0, characterLimit), truncated: text.length > characterLimit };
 }
 
 export async function internetSearch(query: string, maxResults = 5, signal?: AbortSignal) {
