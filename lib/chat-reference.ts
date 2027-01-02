@@ -1,10 +1,9 @@
-import { connectionForModel } from "./connection-drivers";
 import { canUseModel } from "./config";
 import { chatsHolding, excerptAround, holdsForm, searchForms } from "./conversation-search";
 import { readConversation } from "./conversations";
 import { db } from "./database";
 import { estimateTokens } from "./harness";
-import { effectiveContextWindowTokens } from "./model-context";
+import { baseModelForAlias, effectiveContextWindowTokens } from "./model-context";
 import { assertPlanAccess } from "./plans";
 import { defaultSummaryPrompt, type PersonalizationSettings } from "./personalization";
 import type { ToolCallContext } from "./tools/types";
@@ -79,8 +78,7 @@ function summaryModel(ctx: ToolCallContext, settings: PersonalizationSettings): 
     if (!chosen || !canUseModel(chosen, { id: userId } as never)) throw new Error("The model set for summarizing chats (Personalization) is no longer available. Ask the user to choose another one.");
     return chosen;
   }
-  const connection = connectionForModel(config.connections, model)?.id;
-  return config.models.find(item => !item.isAlias && item.sourceModel === model.sourceModel && connectionForModel(config.connections, item)?.id === connection) || model;
+  return baseModelForAlias(model, config.models) || model;
 }
 
 export async function readPastChat(ctx: ToolCallContext, settings: PersonalizationSettings, locale: Locale, input: { chatId: string; focus?: string }) {
@@ -91,7 +89,7 @@ export async function readPastChat(ctx: ToolCallContext, settings: Personalizati
   const branch = chat?.branches.find(item => item.id === chat.activeBranchId) || chat?.branches[0];
   const turns = chatTranscript(branch?.messages || [], locale);
   if (!chat || !turns.length) return { chat_id: input.chatId, title: chat?.title, summary: locale === "ko" ? "이 채팅에는 읽을 내용이 없습니다." : "This chat has no text." };
-  const model = summaryModel(ctx, settings), served = model.isAlias ? config.models.find(item => !item.isAlias && (item.id === model.sourceModel || item.sourceModel === model.sourceModel)) || model : model;
+  const model = summaryModel(ctx, settings), served = baseModelForAlias(model, config.models) || model;
   assertPlanAccess(userId, served.id, served.sourceModel);
   const prompt = settings.summaryPrompt.trim() || defaultSummaryPrompt(locale);
   const window = effectiveContextWindowTokens(model, config.models) || 32_000, output = Math.max(512, Math.min(4096, Math.floor(window * .1)));

@@ -88,26 +88,52 @@ export async function installUploadedExecutable(body: WebReadableStream<Uint8Arr
   }
 }
 
+/** What a program may know of this server's environment. The rest holds the keys of model providers, among other things. */
+const PASSED_ON = /^(PATH|HOME|USER|LOGNAME|SHELL|TMPDIR|TMP|TEMP|TZ|LANG|LANGUAGE|LC_\w+|XDG_\w+|FONTCONFIG_\w+|(HTTP|HTTPS|ALL|NO|FTP)_PROXY|SSL_CERT_(FILE|DIR)|CURL_CA_BUNDLE|REQUESTS_CA_BUNDLE|NODE_EXTRA_CA_CERTS|LD_LIBRARY_PATH|DYLD_\w+|PYTHON(PATH|HOME|UTF8|IOENCODING)|VIRTUAL_ENV|OBSCURA_\w+|NEURAL_CHAT_PYTHON)$/i;
+export const toolEnvironment = (extra: Record<string, string> = {}, from: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv =>
+  ({ ...Object.fromEntries(Object.entries(from).filter(([name]) => PASSED_ON.test(name))), ...extra }) as NodeJS.ProcessEnv;
+
+/**
+ * Starts a program, never through a shell, in a process group of its own. Single-file builds (yt-dlp) start a worker and
+ * that one starts others, so stopping means stopping the group: the worker would go on alone. `done` gives the exit code;
+ * it rejects with the reason as soon as the program was stopped.
+ */
+export function startTool(file: string, args: string[], options: { cwd?: string; env?: Record<string, string>; timeoutMs?: number; signal?: AbortSignal } = {}) {
+  const child = spawn(file, args, { cwd: options.cwd, env: toolEnvironment(options.env), stdio: ["pipe", "pipe", "pipe"], detached: true });
+  let failure: Error | undefined;
+  const stop = (reason: Error) => {
+    if (failure) return;
+    failure = reason;
+    try { process.kill(-child.pid!, "SIGKILL"); } catch { child.kill("SIGKILL"); }
+  };
+  const abort = () => stop(options.signal?.reason instanceof Error ? options.signal.reason : new Error("Stopped."));
+  const timer = options.timeoutMs ? setTimeout(() => stop(new Error(`${path.basename(file)} did not finish within ${Math.round(options.timeoutMs! / 1000)} seconds.`)), options.timeoutMs) : undefined;
+  const done = new Promise<number | null>((resolve, reject) => {
+    child.on("error", reject);
+    // "close" waits for everything that holds the output; after a stop there is nothing left to wait for.
+    child.on("exit", () => { if (failure) { child.stdout.destroy(); child.stderr.destroy(); reject(failure); } });
+    child.on("close", code => failure ? reject(failure) : resolve(code));
+  }).finally(() => { clearTimeout(timer); options.signal?.removeEventListener("abort", abort); });
+  done.catch(() => undefined);
+  // A program that ends without reading its input is not an error of ours.
+  child.stdin.on("error", () => undefined);
+  options.signal?.addEventListener("abort", abort, { once: true });
+  if (options.signal?.aborted) abort();
+  return { child, stop, done };
+}
+
 export type RunResult = { code: number | null; stdout: string; stderr: string };
 
-/** Runs an executable with a time limit and bounded output. Never goes through a shell. */
-export function runExecutable(file: string, args: string[], options: { timeoutMs?: number; signal?: AbortSignal; env?: NodeJS.ProcessEnv; maxOutput?: number } = {}): Promise<RunResult> {
+/** Runs an executable with a time limit and bounded output. `input` is written to it, else its input is empty. */
+export async function runExecutable(file: string, args: string[], options: { timeoutMs?: number; signal?: AbortSignal; maxOutput?: number; input?: string } = {}): Promise<RunResult> {
   const maxOutput = options.maxOutput ?? 1024 * 1024;
-  return new Promise((resolve, reject) => {
-    const child = spawn(file, args, { env: options.env ?? process.env, stdio: ["ignore", "pipe", "pipe"] });
-    let stdout = "", stderr = "", settled = false;
-    const finish = (error?: Error, code: number | null = null) => {
-      if (settled) return; settled = true; clearTimeout(timer); options.signal?.removeEventListener("abort", abort);
-      if (error) reject(error); else resolve({ code, stdout, stderr });
-    };
-    const abort = () => { child.kill("SIGKILL"); finish(options.signal?.reason instanceof Error ? options.signal.reason : new Error("Stopped.")); };
-    const timer = setTimeout(() => { child.kill("SIGKILL"); finish(new Error(`${path.basename(file)} did not finish within ${Math.round((options.timeoutMs ?? 30_000) / 1000)} seconds.`)); }, options.timeoutMs ?? 30_000);
-    options.signal?.addEventListener("abort", abort, { once: true });
-    child.stdout.on("data", (chunk: Buffer) => { if (stdout.length < maxOutput) stdout += chunk.toString("utf8"); });
-    child.stderr.on("data", (chunk: Buffer) => { if (stderr.length < maxOutput) stderr += chunk.toString("utf8"); });
-    child.on("error", error => finish(error));
-    child.on("close", code => finish(undefined, code));
-  });
+  const { child, done } = startTool(file, args, { timeoutMs: options.timeoutMs ?? 30_000, signal: options.signal });
+  let stdout = "", stderr = "";
+  child.stdout.setEncoding("utf8").on("data", (text: string) => { if (stdout.length < maxOutput) stdout += text; });
+  child.stderr.setEncoding("utf8").on("data", (text: string) => { if (stderr.length < maxOutput) stderr += text; });
+  child.stdin.end(options.input ?? "");
+  const code = await done;
+  return { code, stdout, stderr };
 }
 
 export async function fileExists(file: string) {

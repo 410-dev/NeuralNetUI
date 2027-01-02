@@ -298,3 +298,12 @@ test("old transcripts are cleared, recent and open ones stay, and none count tow
   assert.equal(store.getAgentRun(userId, chats.get("old")!)?.result, "kept");
   await assert.rejects(agent.replyToAgentRun(userId, chats.get("old")!, { content: "hi" }), { status: 409 }, "its transcript is gone");
 });
+
+test("an agent whose tools were never set has the ones its settings show as on", async () => {
+  const userId = await user();
+  assert.equal(store.readAgentProfile(userId)!.settings.toolState, undefined);
+  await agent.sendAgentMessage(userId, { content: "what time is it?" });
+  await until("answered", async () => (await mainChat(userId)).length === 2);
+  const tools = offered(requests.at(-1)!);
+  assert.ok(tools.includes("get_current_time") && tools.includes("storage_access"), tools.join());
+});

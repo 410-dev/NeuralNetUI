@@ -36,13 +36,14 @@ export type McpOAuthConfig = {
   /** How the token endpoint wants the client to authenticate. */
   tokenAuthMethod?: "none" | "client_secret_post" | "client_secret_basic";
 };
-type Pending = { userId: string; connectionId: string; verifier: string; redirectUri: string; expiresAt: number };
+type Pending = { userId: string; connectionId: string; verifier: string; redirectUri: string; expiresAt: number; browser: string; issuer?: string };
 /** A fetch that only reaches what this account may reach (the MCP network rules); set by lib/mcp.ts. */
 type NetworkGuard = (userId: string) => typeof fetch;
 type OAuthState = { pending: Map<string, Pending>; refreshing: Map<string, Promise<string>>; guard?: NetworkGuard };
 declare global { var neuralMcpOAuth: OAuthState | undefined; }
 const state: OAuthState = globalThis.neuralMcpOAuth ??= { pending: new Map(), refreshing: new Map() };
-const PENDING_MS = 10 * 60_000, REFRESH_MARGIN_MS = 90_000, FETCH_MS = 15_000;
+export const OAUTH_SIGN_IN_MS = 10 * 60_000;
+const REFRESH_MARGIN_MS = 90_000, FETCH_MS = 15_000;
 
 export function configureOAuthNetwork(guard: NetworkGuard) { state.guard = guard; }
 
@@ -60,15 +61,16 @@ export function readOAuthConfig(raw: unknown): McpOAuthConfig | undefined {
   } catch { return undefined; }
 }
 
-function store(connectionId: string, config: McpOAuthConfig, credential?: string) {
-  if (credential === undefined) db.prepare("UPDATE mcp_connections SET oauth=?, updated_at=? WHERE id=?").run(JSON.stringify(config), new Date().toISOString(), connectionId);
-  else db.prepare("UPDATE mcp_connections SET credential=?, oauth=?, updated_at=? WHERE id=?").run(credential, JSON.stringify(config), new Date().toISOString(), connectionId);
+/**
+ * Writes the record unless it changed since `read`: the answer of a token endpoint can take seconds, and a sign-in or an
+ * edit made meanwhile counts more than it. Returns whether it was written.
+ */
+function store(connectionId: string, read: string | null, config: McpOAuthConfig, credential: string) {
+  return db.prepare("UPDATE mcp_connections SET credential=?, oauth=?, updated_at=? WHERE id=? AND oauth IS ?").run(credential, JSON.stringify(config), new Date().toISOString(), connectionId, read).changes > 0;
 }
 
-function saveTokens(connectionId: string, config: McpOAuthConfig, tokens: { access_token: string; refresh_token?: string; expires_in?: number }) {
-  const next: McpOAuthConfig = { ...config, refreshToken: tokens.refresh_token || config.refreshToken, expiresAt: Date.now() + Math.max(60, Number(tokens.expires_in) || 3600) * 1000 };
-  store(connectionId, next, tokens.access_token);
-  return next;
+function saveTokens(connectionId: string, read: string | null, config: McpOAuthConfig, tokens: { access_token: string; refresh_token?: string; expires_in?: number }) {
+  return store(connectionId, read, { ...config, refreshToken: tokens.refresh_token || config.refreshToken, expiresAt: Date.now() + Math.max(60, Number(tokens.expires_in) || 3600) * 1000 }, tokens.access_token);
 }
 
 /** A fetch to an OAuth endpoint: checked against the account's network rules, no redirects, bounded in time. */
@@ -111,6 +113,16 @@ function wellKnown(base: URL, name: string) {
   return [...(path ? [`${base.origin}/.well-known/${name}${path}`] : []), `${base.origin}/.well-known/${name}`];
 }
 
+/** Whether tokens for `resource` may be asked for on behalf of this MCP server: the same origin, and a path that leads to it (RFC 9728 §3.3). */
+export function resourceMatches(resource: string, mcpUrl: string): boolean {
+  let named: URL;
+  try { named = new URL(resource); } catch { return false; }
+  const target = new URL(mcpUrl), slash = (path: string) => path.endsWith("/") ? path : `${path}/`;
+  return named.origin === target.origin && slash(target.pathname).startsWith(slash(named.pathname));
+}
+/** Two spellings of one issuer differ at most by a slash at the end. */
+const sameIssuer = (a: string, b: string) => a.replace(/\/$/, "") === b.replace(/\/$/, "");
+
 export type DiscoveredOAuth = { resource: string; issuer: string; authorizationUrl: string; tokenUrl: string; registrationUrl?: string; scopes: string[]; tokenAuthMethods: string[] };
 
 /** Finds the authorization server of an MCP server and its endpoints. */
@@ -130,6 +142,8 @@ export async function discoverOAuth(userId: string, mcpUrl: string): Promise<Dis
     if (resourceMeta && Array.isArray(resourceMeta.authorization_servers) && resourceMeta.authorization_servers.length) break;
     resourceMeta = undefined;
   }
+  // A server that names another service as its resource would get a token for that service.
+  if (resourceMeta && typeof resourceMeta.resource === "string" && resourceMeta.resource && !resourceMatches(resourceMeta.resource, mcpUrl)) throw new McpOAuthError(`이 MCP 서버는 다른 서비스(${resourceMeta.resource.slice(0, 200)})의 로그인을 요구합니다. 그 서비스의 토큰이 이 서버로 전달될 수 있어 로그인을 중단했습니다. MCP 주소를 확인해 주세요.`, 400);
   // Older servers (2025-03-26) act as their own authorization server at the MCP server's origin.
   const issuer = resourceMeta ? endpoint((resourceMeta.authorization_servers as unknown[])[0], "인증 서버 주소") : target.origin;
   const issuerUrl = new URL(issuer);
@@ -141,6 +155,7 @@ export async function discoverOAuth(userId: string, mcpUrl: string): Promise<Dis
   }
   if (!serverMeta && !resourceMeta) serverMeta = { authorization_endpoint: `${target.origin}/authorize`, token_endpoint: `${target.origin}/token`, registration_endpoint: `${target.origin}/register` };
   if (!serverMeta) throw new McpOAuthError("MCP 서버의 인증 서버 정보를 찾지 못했습니다. 고급에서 클라이언트 ID와 주소를 직접 입력해 주세요.", 400);
+  if (typeof serverMeta.issuer === "string" && !sameIssuer(serverMeta.issuer, issuer)) throw new McpOAuthError(`인증 서버가 알려 준 이름(${serverMeta.issuer.slice(0, 200)})이 주소(${issuer.slice(0, 200)})와 달라 로그인을 중단했습니다.`, 400);
   const scopes = challenge.scope ? challenge.scope.split(/\s+/).filter(Boolean) : Array.isArray(resourceMeta?.scopes_supported) ? (resourceMeta!.scopes_supported as unknown[]).filter((item): item is string => typeof item === "string") : [];
   return {
     resource: typeof resourceMeta?.resource === "string" && resourceMeta.resource ? resourceMeta.resource : `${target.origin}${target.pathname}`,
@@ -189,25 +204,27 @@ function connectionRow(connectionId: string, userId?: string) {
 }
 
 /**
- * Starts a sign-in: the authorization URL to open, with a one-time state bound to this account and connection. An
- * automatic connection discovers its server and registers first (again when the redirect URI or the server changed).
+ * Starts a sign-in: the authorization URL to open, with a one-time state bound to this account and connection, and to the
+ * browser that asked for it (`browser` is the secret in its cookie): the address could be sent to somebody else, whose
+ * account would then end up in this connection. An automatic connection discovers its server and registers first (again
+ * when the redirect URI or the server changed).
  */
-export async function startOAuth(userId: string, connectionId: string, redirectUri: string) {
+export async function startOAuth(userId: string, connectionId: string, redirectUri: string, browser: string) {
   const row = connectionRow(connectionId, userId);
   if (!row) throw new McpOAuthError("MCP 연결을 찾을 수 없습니다.", 404);
   let config = readOAuthConfig(row.oauth);
   if (!config) throw new McpOAuthError("OAuth 클라이언트 ID와 인증·토큰 주소를 먼저 저장해 주세요.", 400);
-  if (config.auto && (!config.clientId || config.redirectUri !== redirectUri || !config.authorizationUrl || !config.tokenUrl)) {
+  if (config.auto && (!config.clientId || config.redirectUri !== redirectUri || !config.authorizationUrl || !config.tokenUrl || config.resource && !resourceMatches(config.resource, row.url))) {
     const found = await discoverOAuth(userId, row.url);
     const client = await registerClient(userId, found, redirectUri);
     // A new client starts signed out: the old refresh token belongs to the old client.
     config = { auto: true, clientId: client.clientId, clientSecret: client.clientSecret, tokenAuthMethod: client.tokenAuthMethod, authorizationUrl: found.authorizationUrl, tokenUrl: found.tokenUrl, registrationUrl: found.registrationUrl, scopes: found.scopes, resource: found.resource, issuer: found.issuer, redirectUri };
-    store(connectionId, config, "");
+    if (!store(connectionId, row.oauth, config, "")) throw new McpOAuthError("로그인을 준비하는 동안 연결 설정이 바뀌었습니다. 다시 시도해 주세요.", 409);
     console.info(`MCP OAuth: registered connection ${connectionId} with ${found.issuer} as ${client.clientId}`);
   }
   for (const [key, item] of state.pending) if (item.expiresAt < Date.now()) state.pending.delete(key);
   const verifier = randomBytes(48).toString("base64url"), id = randomBytes(24).toString("base64url");
-  state.pending.set(id, { userId, connectionId, verifier, redirectUri, expiresAt: Date.now() + PENDING_MS });
+  state.pending.set(id, { userId, connectionId, verifier, redirectUri, expiresAt: Date.now() + OAUTH_SIGN_IN_MS, browser, ...(config.issuer ? { issuer: config.issuer } : {}) });
   const url = new URL(config.authorizationUrl);
   url.searchParams.set("response_type", "code");
   url.searchParams.set("client_id", config.clientId);
@@ -221,19 +238,33 @@ export async function startOAuth(userId: string, connectionId: string, redirectU
   return url.toString();
 }
 
-/** Finishes a sign-in from the provider's redirect: exchanges the code and stores the tokens. */
-export async function finishOAuth(stateId: string, code: string) {
+/**
+ * Finishes a sign-in from the provider's redirect: exchanges the code and stores the tokens. `issuer` is the redirect's
+ * `iss`, with which an authorization server says that the code is its own (RFC 9207).
+ */
+export async function finishOAuth(stateId: string, code: string, { browser, issuer }: { browser: string | null; issuer?: string | null }) {
   const pending = state.pending.get(stateId);
+  // Somebody else's browser changes nothing: the one that started can still finish.
+  if (pending && (!browser || pending.browser !== browser)) throw new McpOAuthError("로그인을 시작한 브라우저가 아닙니다. 이 브라우저에서 NeuralNetUI를 열고 MCP 설정에서 로그인을 다시 시작해 주세요. 앱에서 시작한 로그인은 여기서 끝낼 수 없습니다.", 400);
   state.pending.delete(stateId);
   if (!pending || pending.expiresAt < Date.now()) throw new McpOAuthError("로그인 요청이 만료되었습니다. 다시 시도해 주세요.", 400);
+  if (issuer && pending.issuer && !sameIssuer(issuer, pending.issuer)) throw new McpOAuthError("로그인 응답이 다른 인증 서버에서 왔습니다. 다시 시도해 주세요.", 400);
   const userId = pending.userId;
   const row = connectionRow(pending.connectionId, userId);
   const config = row ? readOAuthConfig(row.oauth) : undefined;
   if (!config || !config.clientId) throw new McpOAuthError("MCP 연결의 OAuth 설정을 찾을 수 없습니다.", 404);
   const tokens = await tokenRequest(userId, config, { grant_type: "authorization_code", code, redirect_uri: pending.redirectUri, code_verifier: pending.verifier });
   if (!tokens.refresh_token && !config.refreshToken) console.warn(`MCP connection ${pending.connectionId}: the provider returned no refresh token; it will need signing in again when the access token expires.`);
-  saveTokens(pending.connectionId, config, tokens);
+  // A renewal of the old sign-in may have been stored meanwhile; only another server or client makes these tokens useless.
+  const now = connectionRow(pending.connectionId, userId), current = readOAuthConfig(now?.oauth);
+  if (!now || !current || current.clientId !== config.clientId || current.tokenUrl !== config.tokenUrl || !saveTokens(pending.connectionId, now.oauth, config, tokens)) throw new McpOAuthError("로그인하는 동안 연결 설정이 바뀌었습니다. 다시 로그인해 주세요.", 409);
   return pending.connectionId;
+}
+
+/** The token of a sign-in that was finished while an old one was being renewed. */
+function changedMeanwhile(connectionId: string, read?: string | null): string | undefined {
+  const row = connectionRow(connectionId);
+  return row && row.oauth !== read ? row.credential || undefined : undefined;
 }
 
 /** The access token to send: renewed with the refresh token shortly before it expires (one renewal at a time). */
@@ -249,11 +280,12 @@ export async function oauthAccessToken(connectionId: string): Promise<string | u
   const running = state.refreshing.get(connectionId);
   if (running) return running;
   const refresh = tokenRequest(row.user_id, config, { grant_type: "refresh_token", refresh_token: config.refreshToken })
-    .then(tokens => { saveTokens(connectionId, config, tokens); return tokens.access_token; })
+    .then(tokens => saveTokens(connectionId, row.oauth, config, tokens) ? tokens.access_token : changedMeanwhile(connectionId) ?? tokens.access_token)
     .catch(error => {
       // A refused refresh token (or a client the server no longer knows) cannot be used again: sign in afresh.
-      const code = (error as { oauthError?: string }).oauthError;
-      if (code === "invalid_grant" || code === "invalid_client") store(connectionId, { ...config, refreshToken: undefined, expiresAt: undefined, ...(code === "invalid_client" && config.auto ? { clientId: "", clientSecret: undefined } : {}) }, "");
+      const code = (error as { oauthError?: string }).oauthError, newer = changedMeanwhile(connectionId, row.oauth);
+      if (newer) return newer;
+      if (code === "invalid_grant" || code === "invalid_client") store(connectionId, row.oauth, { ...config, refreshToken: undefined, expiresAt: undefined, ...(code === "invalid_client" && config.auto ? { clientId: "", clientSecret: undefined } : {}) }, "");
       throw new McpOAuthError(`로그인을 갱신하지 못했습니다. MCP 설정에서 다시 로그인해 주세요. (${error instanceof Error ? error.message : String(error)})`, 401);
     })
     .finally(() => state.refreshing.delete(connectionId));

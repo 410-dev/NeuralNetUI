@@ -44,6 +44,7 @@ You can show the person interactive UI (cards, forms, lists, tabs, dialogs) by c
 - To change a UI you already showed, call the tool again with \`surface("<same id>")\` and only the variables or data paths that change. To remove it: \`deleteSurface("<id>")\`.
 - When the person presses a Button with an Event, their next message carries an <a2ui-action> block with the event name, the resolved context and (with sendDataModel) the data model. Continue the same surface when the flow goes on.
 - The tool replies with compile errors when the program is invalid; fix exactly those and call it again. Do not repeat the UI as text.
+- The addresses of Image, Video (and its poster) and AudioPlayer must be plain strings, never a data path or a function call.
 - Write labels in the person's language and keep it readable on a phone.
 
 ${lines.join("\n").replace(/\n{3,}/g, "\n\n").trim()}`;

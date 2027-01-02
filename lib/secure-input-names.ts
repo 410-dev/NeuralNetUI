@@ -10,4 +10,6 @@ export function secureInputTool(name: string): "request" | "fill" | undefined {
 
 export type SecureInputKind = "text" | "email" | "username" | "password" | "otp";
 export type SecureInputField = { id: string; label: string; kind: SecureInputKind; ref?: string; selector?: string; submit?: boolean };
+/** The website open in the chat's browser when the card was made, in the call's arguments as `_page` (null: none, or not known). */
+export type SecureInputPage = { host: string; secure: boolean };
 export const SECRET_KINDS: readonly SecureInputKind[] = ["password", "otp"];

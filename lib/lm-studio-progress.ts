@@ -123,7 +123,8 @@ export async function nativeChatResponse(options: {
           signal.throwIfAborted();
           if (toolError) throw toolError;
           if (["failed", "modelUnloaded", "userStopped"].includes(result.stats.stopReason)) throw new Error(`Model prediction ended: ${result.stats.stopReason}`);
-          emit({ choices: [{ delta: {}, finish_reason: "stop" }], usage: {
+          const cut = ["maxPredictedTokensReached", "contextLengthReached"].includes(result.stats.stopReason);
+          emit({ choices: [{ delta: {}, finish_reason: cut ? "length" : "stop" }], usage: {
             prompt_tokens: result.stats.promptTokensCount, completion_tokens: result.stats.predictedTokensCount, total_tokens: result.stats.totalTokensCount,
             completion_tokens_details: { reasoning_tokens: Math.min(reasoningTokens, result.stats.predictedTokensCount ?? reasoningTokens) },
           } });

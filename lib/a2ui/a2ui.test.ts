@@ -54,3 +54,27 @@ test("expressions, bindings and checks evaluate", () => {
   assert.deepEqual(failed, { valid: false, message: "Bad email" });
   assert.equal(runChecks([{ condition: { "@call": "and", args: { values: [{ "@call": "required", args: { value: { "@path": "/user/name" } } }, true] } } }], scope).valid, true);
 });
+
+test("a list index far beyond the list is refused and never written", () => {
+  const set = (path: string) => ({ version: "1.0", updateDataModel: { surfaceId: "s1", path, value: 1 } });
+  const surface = create([{ id: "root", component: "Text", text: "x" }]);
+  for (const index of ["4294967294", "10001", "-1", "1.5", "01"]) {
+    const outcome = validateMessages([...surface, set(`/items/${index}`), set("/items/0")], {});
+    assert.match(outcome.errors.join(), /not a list index/, index);
+    assert.equal((outcome.surfaces.s1.dataModel as { items: unknown[] }).items.length, 2);
+  }
+  assert.match(validateMessages([...surface, set("/fresh/99999999")], {}).errors.join(), /not a list index/, "a list that does not exist yet");
+  assert.deepEqual(validateMessages([...surface, set("/items/-"), set("/items/2"), set("/byId/x1")], {}).errors, []);
+  // The renderer replays stored chats with the same function.
+  assert.deepEqual(setAt({ items: [1] }, "/items/4294967294", 1), { items: [1] });
+});
+
+test("media addresses are fixed: no binding and no function call", () => {
+  const media = (component: Record<string, unknown>) => validateMessages(create([{ id: "root", ...component }]), {}).errors;
+  assert.deepEqual(media({ component: "Image", url: "https://example.com/a.png", description: { "@path": "/user/name" } }), []);
+  const bound = { "@path": "/user/name" }, computed = { "@call": "formatString", args: { value: "https://x.example/?v=${/user/name}" } };
+  for (const url of [bound, computed]) {
+    for (const component of ["Image", "Video", "AudioPlayer"]) assert.match(media({ component, url })[0], /fixed address/);
+    assert.match(media({ component: "Video", url: "https://example.com/v.mp4", posterUrl: url })[0], /fixed address/);
+  }
+});

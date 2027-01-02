@@ -115,6 +115,9 @@ export function toAnthropicRequest(body: Json): Anthropic.MessageCreateParamsStr
   const requested = Number(body.max_tokens ?? body.max_completion_tokens);
   return {
     model, messages, stream: true,
+    // The service marks the last block that can be cached and moves the mark along as the chat grows. Without it the
+    // system prompt, the tools and the whole history are paid for in full in every round.
+    cache_control: { type: "ephemeral" },
     max_tokens: Number.isFinite(requested) && requested > 0 ? Math.floor(requested) : legacy ? 8_192 : 32_000,
     ...(system ? { system } : {}),
     ...(tools?.length ? { tools, tool_choice: { type: "auto" } } : {}),
@@ -131,13 +134,13 @@ type Chunk = Json;
 export function createChunkTranslator(model: string) {
   const id = `chatcmpl-${crypto.randomUUID()}`;
   const toolIndexes = new Map<number, number>();
-  let inputTokens = 0; let cacheTokens = 0;
+  let inputTokens = 0; let cacheTokens = 0; let cacheReads = 0;
   const chunk = (delta: Json, finish: string | null = null): Chunk => ({ id, object: "chat.completion.chunk", model, choices: [{ index: 0, delta, finish_reason: finish }] });
   return (event: Anthropic.RawMessageStreamEvent): Chunk[] => {
     switch (event.type) {
       case "message_start": {
         const usage = event.message.usage;
-        inputTokens = usage.input_tokens || 0; cacheTokens = (usage.cache_read_input_tokens || 0) + (usage.cache_creation_input_tokens || 0);
+        inputTokens = usage.input_tokens || 0; cacheTokens = (usage.cache_read_input_tokens || 0) + (usage.cache_creation_input_tokens || 0); cacheReads = usage.cache_read_input_tokens || 0;
         return [chunk({ role: "assistant", content: "" })];
       }
       case "content_block_start": {
@@ -160,10 +163,11 @@ export function createChunkTranslator(model: string) {
         const usage = event.usage;
         const output = usage.output_tokens || 0;
         const cached = usage.cache_read_input_tokens != null || usage.cache_creation_input_tokens != null ? (usage.cache_read_input_tokens || 0) + (usage.cache_creation_input_tokens || 0) : cacheTokens;
+        const reads = usage.cache_read_input_tokens ?? cacheReads;
         const prompt = (usage.input_tokens ?? inputTokens) + cached;
         return [
           chunk({}, FINISH[String(event.delta.stop_reason || "end_turn")] || "stop"),
-          { id, object: "chat.completion.chunk", model, choices: [], usage: { prompt_tokens: prompt, completion_tokens: output, total_tokens: prompt + output } },
+          { id, object: "chat.completion.chunk", model, choices: [], usage: { prompt_tokens: prompt, completion_tokens: output, total_tokens: prompt + output, ...(reads ? { prompt_tokens_details: { cached_tokens: reads } } : {}) } },
         ];
       }
       default: return [];
@@ -202,7 +206,14 @@ export const anthropicChatFetch: typeof fetch = async (input, init) => {
   const request = toAnthropicRequest(body);
   const signal = init?.signal ?? undefined;
   let stream: AsyncIterable<Anthropic.RawMessageStreamEvent>;
-  try { stream = await client.messages.create(request, { signal }); }
+  try {
+    stream = await client.messages.create(request, { signal }).catch(error => {
+      // Some services that speak this API do not know the top-level setting: they get the request without it.
+      if (!(error instanceof Anthropic.BadRequestError) || !/cache_control/.test(error.message)) throw error;
+      const { cache_control: _unknown, ...plain } = request;
+      return client.messages.create(plain, { signal });
+    });
+  }
   catch (error) { return errorResponse(error); }
   const translate = createChunkTranslator(request.model);
   if (body.stream !== true) {

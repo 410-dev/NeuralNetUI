@@ -1,15 +1,14 @@
-import { spawn } from "node:child_process";
-import { createWriteStream, promises as fs } from "node:fs";
+import { promises as fs } from "node:fs";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
 import { Client } from "@modelcontextprotocol/client";
 import { getDefaultEnvironment, StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { recordedCall } from "./computer-calls.ts";
 import { vmBaseUrl, vmConnection, vmFetch, vmHeaders, type VmConnection } from "./vm.ts";
 import { dataDir } from "./database.ts";
-import { fileExists, readExecutableTarget, runExecutable, targetMatchesHost, toolsDir, describeTarget, hostTarget } from "./managed-binaries.ts";
+import { fileExists, readExecutableTarget, runExecutable, startTool, targetMatchesHost, toolsDir, describeTarget, hostTarget } from "./managed-binaries.ts";
 import { remainingStorageBytes, saveHostFile } from "./uploads.ts";
+import { newWorkFolder, saveStream } from "./work-files.ts";
 import type { FolderTarget } from "./drive-tree.ts";
 
 /**
@@ -74,13 +73,13 @@ export async function obscuraAvailable() {
 export async function removeObscuraBinary(kind: ObscuraBinaryKind) {
   await closeAllObscuraSessions();
   await fs.unlink(obscuraBinaryPath(kind)).catch(error => { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; });
-  versionCache = undefined; catalogCache = undefined;
+  versionCache = undefined; catalogs.clear();
 }
 
 /** Called after a binary was replaced: running sessions still use the old file, so they are stopped. */
 export async function obscuraBinaryChanged() {
   await closeAllObscuraSessions();
-  versionCache = undefined; catalogCache = undefined;
+  versionCache = undefined; catalogs.clear();
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -130,10 +129,13 @@ function startRemoteSession(userId: string, conversationId: string, vm: VmConnec
 
 function globalArgs(settings: ObscuraSettings) { return settings.stealth ? ["--stealth"] : []; }
 
+/** Takes a session out of the list, unless another one has taken its place. */
+function forget(session: Session) { const { sessions } = broker(); if (sessions.get(session.key) === session) sessions.delete(session.key); }
+
 async function closeSession(session: Session) {
   if (session.closed) return;
   session.closed = true;
-  broker().sessions.delete(session.key);
+  forget(session);
   // Closing stdin lets Obscura flush the profile (cookies, localStorage) before it exits; the transport kills it if not.
   await session.client.close().catch(() => undefined);
 }
@@ -171,7 +173,7 @@ export function configureObscura(settings: Partial<ObscuraSettings>) {
   };
 }
 
-function startSession(userId: string, conversationId: string, settings: ObscuraSettings): Session {
+function startSession(userId: string, conversationId: string, settings: ObscuraSettings, after?: Promise<void>): Session {
   const profile = obscuraProfileDir(userId, conversationId);
   const transport = new StdioClientTransport({
     command: obscuraBinaryPath("obscura"), args: [...globalArgs(settings), "mcp"], cwd: obscuraDir, stderr: "ignore",
@@ -183,58 +185,64 @@ function startSession(userId: string, conversationId: string, settings: ObscuraS
     ready: Promise.resolve(), lastUsed: Date.now(), busy: 0, queue: Promise.resolve(), closed: false,
   };
   session.ready = (async () => {
+    await after;
+    if (!await fileExists(obscuraBinaryPath("obscura"))) throw new Error("The browser is not installed. An administrator has to add the Obscura binaries in Harness settings.");
     await fs.mkdir(profile, { recursive: true, mode: 0o700 });
     await client.connect(transport);
   })();
-  transport.onclose = () => { if (!session.closed) { session.closed = true; broker().sessions.delete(session.key); } };
+  transport.onclose = () => { if (!session.closed) { session.closed = true; forget(session); } };
   session.ready.catch(() => { void closeSession(session); });
   return session;
 }
 
-/** The conversation's running session, started when there is none. Makes room by stopping the least recently used idle one. */
-async function acquireSession(userId: string, conversationId: string): Promise<Session> {
+/**
+ * The conversation's running session, started when there is none. Makes room by stopping the least recently used idle one.
+ * Nothing waits between looking for a session and putting the new one on the list (the caller waits for `ready`), so two
+ * requests at the same moment share one browser.
+ */
+function openSession(userId: string, conversationId: string): Session {
   const state = broker();
   const key = sessionKey(userId, conversationId);
   const vm = vmConnection(userId);
   const existing = state.sessions.get(key);
   if (existing && !existing.closed && existing.flags === flagsFor(state.settings, vm)) return existing;
-  if (existing) await closeSession(existing);
-  if (vm) {
-    const remote = startRemoteSession(userId, conversationId, vm);
-    state.sessions.set(key, remote);
-    await remote.ready;
-    return remote;
-  }
-  if (!await fileExists(obscuraBinaryPath("obscura"))) throw new Error("The browser is not installed. An administrator has to add the Obscura binaries in Harness settings.");
-  while (state.sessions.size >= state.settings.maxSessions) {
+  const replaced = existing && closeSession(existing);
+  if (!vm) while (state.sessions.size >= state.settings.maxSessions) {
     const idle = [...state.sessions.values()].filter(session => session.busy === 0).sort((a, b) => a.lastUsed - b.lastUsed)[0];
     if (!idle) throw new Error("Every browser session on this server is busy. Try again in a moment.");
-    await closeSession(idle);
+    void closeSession(idle);
   }
-  const session = startSession(userId, conversationId, state.settings);
+  // The old browser writes its cookies into the profile while it ends; the new one reads them from there.
+  const session = vm ? startRemoteSession(userId, conversationId, vm) : startSession(userId, conversationId, state.settings, replaced);
   state.sessions.set(key, session);
-  await session.ready;
   return session;
 }
 
 /** Runs `work` on the conversation's session after every earlier call on it has finished. */
 async function withSession<T>(userId: string, conversationId: string, work: (session: Session) => Promise<T>): Promise<T> {
-  const session = await acquireSession(userId, conversationId);
+  const session = openSession(userId, conversationId);
+  // From here on it is in use, also while it starts: nobody else may close it to make room.
   session.busy += 1; session.lastUsed = Date.now();
-  const run = session.queue.then(() => work(session), () => work(session));
-  session.queue = run.catch(() => undefined);
-  try { return await run; }
-  finally { session.busy -= 1; session.lastUsed = Date.now(); }
+  try {
+    await session.ready;
+    const run = session.queue.then(() => work(session), () => work(session));
+    session.queue = run.catch(() => undefined);
+    return await run;
+  } finally { session.busy -= 1; session.lastUsed = Date.now(); }
 }
 
-let catalogCache: { flags: string; tools: ToolInfo[] } | undefined;
+/** Tool lists by kind of browser: this server's two and one for each connected computer, of which there can be many. */
+const catalogs = new Map<string, ToolInfo[]>();
+const MAX_CATALOGS = 50;
 
 /** Obscura's tool list. It is the same for every session, so it is read once per binary and kept. */
 export async function obscuraTools(userId: string, conversationId: string): Promise<ToolInfo[]> {
   const flags = flagsFor(broker().settings, vmConnection(userId));
-  if (catalogCache?.flags === flags) return catalogCache.tools;
+  const known = catalogs.get(flags);
+  if (known) return known;
   const tools = await withSession(userId, conversationId, async session => (await session.client.listTools()).tools as ToolInfo[]);
-  catalogCache = { flags, tools };
+  if (catalogs.size >= MAX_CATALOGS) catalogs.delete(catalogs.keys().next().value!);
+  catalogs.set(flags, tools);
   return tools;
 }
 
@@ -277,72 +285,50 @@ export async function downloadWithObscura(input: { userId: string; conversationI
   if (limit <= 0) throw new Error("Private storage is full, so nothing can be downloaded.");
   const vm = vmConnection(input.userId);
   if (vm) return recordedCall(vm.id, "browser_download_file", () => downloadThroughVm(vm, input, url, limit), () => false);
-  const work = path.join(dataDir, "tmp", `obscura-${randomUUID()}`);
+  const work = await newWorkFolder("obscura");
   const profile = path.join(work, "profile");
   const output = path.join(work, "download.bin");
-  await fs.mkdir(work, { recursive: true, mode: 0o700 });
   try {
     await fs.cp(obscuraProfileDir(input.userId, input.conversationId), profile, { recursive: true }).catch(() => fs.mkdir(profile, { recursive: true }));
     const args = [...globalArgs(input.settings), "fetch", url.toString(), "--dump", "original", "--quiet", "--storage-dir", profile, "--timeout", String(input.timeoutSeconds ?? 60)];
-    const size = await new Promise<number>((resolve, reject) => {
-      const child = spawn(obscuraBinaryPath("obscura"), args, { cwd: obscuraDir, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, RUST_LOG: "error" } });
-      const file = createWriteStream(output, { mode: 0o600 });
-      let received = 0, stderr = "", failure: Error | undefined, reported = 0;
-      const stop = (error: Error) => { if (!failure) { failure = error; child.kill("SIGKILL"); } };
-      const abort = () => stop(input.signal.reason instanceof Error ? input.signal.reason : new Error("The download was stopped."));
-      input.signal.addEventListener("abort", abort, { once: true });
-      child.stdout.on("data", (chunk: Buffer) => {
-        received += chunk.length;
-        if (received > limit) { stop(new Error(`The file is larger than the ${formatBytes(limit)} left in private storage, so it was not saved.`)); return; }
-        file.write(chunk);
-        const now = Date.now(); if (now - reported >= 1000) { reported = now; input.onProgress?.(received, limit); }
-      });
-      child.stderr.on("data", (chunk: Buffer) => { if (stderr.length < 4000) stderr += chunk.toString("utf8"); });
-      child.on("error", error => stop(error));
-      child.on("close", code => {
-        input.signal.removeEventListener("abort", abort);
-        file.end(() => {
-          if (failure) return reject(failure);
-          if (code !== 0) return reject(new Error(`The download failed${stderr.trim() ? `: ${stderr.trim().split(/\r?\n/).slice(-3).join(" ")}` : ` (exit ${code}).`}`));
-          if (!received) return reject(new Error("The server returned an empty response."));
-          resolve(received);
-        });
-      });
-    });
-    const name = (input.name || "").replace(/[\\/\0]/g, "").trim().slice(0, 200) || filenameFromUrl(url) || `download-${new Date().toISOString().replace(/[:.]/g, "-")}`;
-    await assertNotChallengePage(output, url, name);
-    const stored = await saveHostFile(output, input.userId, name, input.folder);
-    return { id: stored.metadata.id, name: stored.metadata.name, size, mimeType: stored.metadata.mimeType, url: stored.metadata.url, markdown: stored.markdown };
+    const tool = startTool(obscuraBinaryPath("obscura"), args, { cwd: obscuraDir, env: { RUST_LOG: "error" }, signal: input.signal });
+    tool.child.stdin.end();
+    let stderr = "";
+    tool.child.stderr.setEncoding("utf8").on("data", (text: string) => { if (stderr.length < 4000) stderr += text; });
+    // Whatever stops the writing (the limit, a full disk) also stops the program.
+    const saving = saveStream(tool.child.stdout, output, downloadLimits(input, limit)).catch(error => { tool.stop(error); throw error; });
+    const [code, size] = await Promise.all([tool.done, saving]);
+    if (code !== 0) throw new Error(`The download failed${stderr.trim() ? `: ${stderr.trim().split(/\r?\n/).slice(-3).join(" ")}` : ` (exit ${code}).`}`);
+    return await storeDownload(input, url, output, size);
   } finally {
     await fs.rm(work, { recursive: true, force: true }).catch(() => undefined);
   }
 }
 
+type DownloadInput = { userId: string; conversationId: string; name?: string; signal: AbortSignal; folder?: FolderTarget; onProgress?: (bytes: number, limit: number) => void };
+
+const downloadLimits = (input: DownloadInput, limit: number) => ({
+  limit, signal: input.signal, onProgress: (bytes: number) => input.onProgress?.(bytes, limit),
+  tooLarge: () => new Error(`The file is larger than the ${formatBytes(limit)} left in private storage, so it was not saved.`),
+});
+
+async function storeDownload(input: DownloadInput, url: URL, file: string, size: number): Promise<ObscuraDownload> {
+  if (!size) throw new Error("The server returned an empty response.");
+  const name = (input.name || "").replace(/[\\/\0]/g, "").trim().slice(0, 200) || filenameFromUrl(url) || `download-${new Date().toISOString().replace(/[:.]/g, "-")}`;
+  await assertNotChallengePage(file, url, name);
+  const stored = await saveHostFile(file, input.userId, name, input.folder);
+  return { id: stored.metadata.id, name: stored.metadata.name, size, mimeType: stored.metadata.mimeType, url: stored.metadata.url, markdown: stored.markdown };
+}
+
 /** The same download, fetched by Obscura on the virtual computer with the conversation's cookies there. */
-async function downloadThroughVm(vm: VmConnection, input: { userId: string; conversationId: string; name?: string; signal: AbortSignal; folder?: FolderTarget; onProgress?: (bytes: number, limit: number) => void }, url: URL, limit: number): Promise<ObscuraDownload> {
-  const work = path.join(dataDir, "tmp", `obscura-${randomUUID()}`);
+async function downloadThroughVm(vm: VmConnection, input: DownloadInput, url: URL, limit: number): Promise<ObscuraDownload> {
+  const work = await newWorkFolder("obscura");
   const output = path.join(work, "download.bin");
-  await fs.mkdir(work, { recursive: true, mode: 0o700 });
   try {
     const response = await vmFetch(vm, Infinity)(`${vmBaseUrl(vm.url)}/browser-download?session=${encodeURIComponent(safeSegment(input.conversationId))}&url=${encodeURIComponent(url.toString())}`, { headers: vmHeaders(vm), signal: input.signal });
     if (!response.ok || !response.body) throw new Error((await response.text().catch(() => "")) || `The virtual computer answered ${response.status}.`);
-    const file = createWriteStream(output, { mode: 0o600 });
-    const reader = response.body.getReader(); let received = 0, reported = 0;
-    try {
-      for (;;) {
-        const { value, done } = await reader.read(); if (done) break;
-        received += value.length;
-        if (received > limit) throw new Error(`The file is larger than the ${formatBytes(limit)} left in private storage, so it was not saved.`);
-        if (!file.write(value)) await new Promise<void>(resolve => file.once("drain", () => resolve()));
-        const now = Date.now(); if (now - reported >= 1000) { reported = now; input.onProgress?.(received, limit); }
-      }
-    } catch (error) { reader.cancel().catch(() => undefined); throw error instanceof TypeError ? new Error("The download stopped before it finished.") : error; }
-    finally { await new Promise<void>(resolve => file.end(() => resolve())); }
-    if (!received) throw new Error("The server returned an empty response.");
-    const name = (input.name || "").replace(/[\\/\0]/g, "").trim().slice(0, 200) || filenameFromUrl(url) || `download-${new Date().toISOString().replace(/[:.]/g, "-")}`;
-    await assertNotChallengePage(output, url, name);
-    const stored = await saveHostFile(output, input.userId, name, input.folder);
-    return { id: stored.metadata.id, name: stored.metadata.name, size: received, mimeType: stored.metadata.mimeType, url: stored.metadata.url, markdown: stored.markdown };
+    const size = await saveStream(response.body, output, downloadLimits(input, limit)).catch(error => { throw error instanceof TypeError ? new Error("The download stopped before it finished.") : error; });
+    return await storeDownload(input, url, output, size);
   } finally { await fs.rm(work, { recursive: true, force: true }).catch(() => undefined); }
 }
 
@@ -371,8 +357,7 @@ async function assertNotChallengePage(file: string, url: URL, name: string) {
 /** Saves bytes a browser tool returned (a PDF export) into private storage. */
 export async function saveObscuraBytes(userId: string, bytes: Buffer, name: string, folder?: FolderTarget): Promise<ObscuraDownload> {
   if (bytes.length > remainingStorageBytes(userId)) throw new Error("Private storage does not have room for this file.");
-  const work = path.join(dataDir, "tmp", `obscura-${randomUUID()}`);
-  await fs.mkdir(work, { recursive: true, mode: 0o700 });
+  const work = await newWorkFolder("obscura");
   try {
     const file = path.join(work, "file.bin");
     await fs.writeFile(file, bytes, { mode: 0o600 });

@@ -45,6 +45,20 @@ export function updateContextState(branchId: string, change: (state: ContextStat
   return next;
 }
 
+// On globalThis, so that every route bundle in the server process sees the same compactions.
+declare global { var neuralCompactions: Map<string, string> | undefined; }
+const compactions = globalThis.neuralCompactions ??= new Map<string, string>();
+
+/** Whether /compact is working on this chat; no reply starts in it meanwhile. */
+export const compactionRunning = (conversationId: string) => compactions.has(conversationId);
+
+/** Marks a chat as being compacted, one at a time per account. Returns what ends it, or nothing when one runs already. */
+export function beginCompaction(userId: string, conversationId: string): (() => void) | undefined {
+  if (compactions.has(conversationId) || [...compactions.values()].includes(userId)) return undefined;
+  compactions.set(conversationId, userId);
+  return () => { compactions.delete(conversationId); };
+}
+
 export function branchOwnedBy(branchId: string, conversationId: string, userId: string) {
   return Boolean(db.prepare("SELECT 1 FROM branches b JOIN conversations c ON c.id = b.conversation_id WHERE b.id = ? AND c.id = ? AND c.user_id = ? AND c.deleted_at IS NULL").get(branchId, conversationId, userId));
 }

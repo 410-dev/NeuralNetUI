@@ -29,7 +29,7 @@ const code = (expected: string) => (error: unknown) => (error as { code?: string
 const everything: Required<Omit<StoredMessage, "attachments">> = {
   id: "full", revisionGroupId: "group", role: "assistant", content: "answer", reasoning: "why", reasoningDurationSeconds: 1.5, inputTokens: 1, outputTokens: 2, reasoningTokens: 3, totalTokens: 6,
   completionDurationSeconds: 2.5, timeToFirstTokenSeconds: .5, contextTokens: 9, toolDefinitionTokens: 4, promptProcessingSeconds: .25, totalDurationSeconds: 3.25, modelName: "Model", routedModel: "a/b",
-  providerFailures: [{ provider: "p", label: "P", error: "no", auth: true }], agentKind: "notice", contextPrefix: "[now]", agentRunId: "run", scheduledTask: { id: "t", title: "T", runId: "r", mode: "wake" },
+  providerFailures: [{ provider: "p", label: "P", error: "no", auth: true }], finishReason: "length", agentKind: "notice", contextPrefix: "[now]", agentRunId: "run", scheduledTask: { id: "t", title: "T", runId: "r", mode: "wake" },
   contextCalibration: { real: 3, estimated: 2, counted: 1 }, steps: [{ kind: "content", text: "answer" }], toolEvents: [{ id: "e", name: "n", status: "completed", arguments: { a: 1 }, result: "r", startedAt: stamp, completedAt: stamp }], createdAt: stamp,
 };
 

@@ -1,13 +1,14 @@
+import { agentConversation } from "./agent/store";
 import { AuthError } from "./auth";
-import { getChatJob, runtimeModel } from "./chat-runtime";
+import { chatReplying, runtimeModel } from "./chat-runtime";
 import { applyContextState, messageBeforeKeptTurns, type ContextState } from "./context-state";
-import { loadContextState, saveContextState } from "./context-store";
+import { beginCompaction, loadContextState, updateContextState } from "./context-store";
 import { readConfig } from "./config";
 import { readConversation } from "./conversations";
 import { DEFAULT_HARNESS_SETTINGS, estimateTokens } from "./harness";
 import { summarizeContext } from "./harness-runtime";
 import { effectiveContextWindowTokens } from "./model-context";
-import { assertPlanAccess } from "./plans";
+import { acquirePlanAdmission, assertPlanAccess, releasePlanAdmission } from "./plans";
 import type { StoredMessage } from "./types";
 
 /**
@@ -33,13 +34,20 @@ function modelView(messages: StoredMessage[], state: ContextState, includeReason
   return { summary: applied.summary || "", history };
 }
 
-export async function compactConversation(input: { userId: string; conversationId: string; branchId: string; mode: CompactMode; modelId?: string; aliasBaseModelId?: string; signal: AbortSignal; onUpdate?: (update: { summary: string; reasoning: string }) => void }): Promise<CompactResult> {
+type CompactInput = { userId: string; conversationId: string; branchId: string; mode: CompactMode; modelId?: string; aliasBaseModelId?: string; signal: AbortSignal; onUpdate?: (update: { summary: string; reasoning: string }) => void };
+
+export async function compactConversation(input: CompactInput): Promise<CompactResult> {
+  const end = beginCompaction(input.userId, input.conversationId);
+  if (!end) throw new AuthError("이 계정에서 다른 컨텍스트 압축이 진행 중입니다. 끝난 뒤 다시 시도해 주세요.", 409);
+  try { return await compact(input); } finally { end(); }
+}
+
+async function compact(input: CompactInput): Promise<CompactResult> {
   const startedAt = Date.now();
   const conversation = await readConversation(input.conversationId, input.userId);
   const branch = conversation?.branches.find(item => item.id === input.branchId);
   if (!conversation || !branch) throw new AuthError("대화를 찾을 수 없습니다.", 404);
-  const job = getChatJob(input.conversationId, input.userId);
-  if (job && (job.status === "running" || job.status === "waiting")) throw new AuthError("응답을 생성하는 동안에는 컨텍스트를 압축할 수 없습니다.", 409);
+  if (chatReplying(input.conversationId)) throw new AuthError("응답을 생성하는 동안에는 컨텍스트를 압축할 수 없습니다.", 409);
   const messages = branch.messages;
   if (!messages.length) throw new AuthError("압축할 대화가 없습니다.", 400);
   const config = await readConfig();
@@ -52,27 +60,34 @@ export async function compactConversation(input: { userId: string; conversationI
   const size = (state: ContextState) => estimateTokens(modelView(messages, state, includeReasoning));
   const original = loadContextState(input.branchId);
   const before = size(original);
+  const change: Partial<ContextState> = {};
   let next = original;
   let method: CompactResult["method"] = "none";
   let reasoning = "";
   if (input.mode === "default" && (harness.dropDetailsFirst || harness.contextMode === "rolling")) {
-    next = { ...next, droppedThroughMessageId: lastId };
+    change.droppedThroughMessageId = lastId;
+    next = { ...next, ...change };
     if (size(next) < before) method = "drop";
   }
   const window = effectiveContextWindowTokens(model, config.models);
   const trigger = window ? window * harness.compactThreshold / 100 : 0;
   const summarize = input.mode === "summarize" || harness.contextMode === "compacting" && (!harness.dropDetailsFirst || !trigger || size(next) >= trigger);
   if (summarize) {
-    assertPlanAccess(input.userId, model.id, model.sourceModel);
     const through = messages.findIndex(message => message.id === lastId);
     const view = modelView(messages.slice(0, through + 1), next, includeReasoning);
     if (!view.history.length && !view.summary) throw new AuthError("요약할 대화가 없습니다.", 400);
-    const compaction = await summarizeContext({ config, model, userId: input.userId, sessionId: input.conversationId, signal: input.signal, onPhase: () => undefined }, view, input.onUpdate);
+    // It asks the model like a reply does, so it takes the account's one-reply slot; the agent's chats stand beside it.
+    const takesSlot = !agentConversation(input.conversationId);
+    if (takesSlot) acquirePlanAdmission(input.userId, model.id, model.sourceModel); else assertPlanAccess(input.userId, model.id, model.sourceModel);
+    const compaction = await summarizeContext({ config, model, userId: input.userId, sessionId: input.conversationId, signal: input.signal, onPhase: () => undefined }, view, input.onUpdate)
+      .finally(() => { if (takesSlot) releasePlanAdmission(input.userId); });
     reasoning = compaction.reasoning;
-    next = { ...next, summary: { text: compaction.summary, throughMessageId: lastId } };
+    change.summary = { text: compaction.summary, throughMessageId: lastId };
+    next = { ...next, ...change };
     method = "summary";
   }
-  saveContextState(input.branchId, next);
-  return { state: next, method, savedTokens: Math.max(0, before - size(next)), startedAt, seconds: Math.max(1, Math.round((Date.now() - startedAt) / 1000)),
+  // Only what the compaction decided is written: the context view may have changed the rest in the meantime.
+  const state = updateContextState(input.branchId, current => ({ ...current, ...change }));
+  return { state, method, savedTokens: Math.max(0, before - size(next)), startedAt, seconds: Math.max(1, Math.round((Date.now() - startedAt) / 1000)),
     ...(method === "summary" && next.summary ? { summary: next.summary.text } : {}), ...(reasoning ? { reasoning } : {}) };
 }

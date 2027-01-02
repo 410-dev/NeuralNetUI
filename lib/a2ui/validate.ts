@@ -1,5 +1,5 @@
 import { A2UI_VERSION, BASIC_CATALOG_ID, COMMON_PROPS, COMPONENTS, FUNCTIONS, ICON_NAMES, type PropKind } from "./catalog.ts";
-import { applyMessages, type AgentMessage, type SurfaceState } from "./runtime.ts";
+import { applyMessages, badListIndex, MAX_LIST_INDEX, type AgentMessage, type SurfaceState } from "./runtime.ts";
 
 /**
  * Checks a batch of A2UI v1.0 agent-to-renderer messages against the basic catalog and the surfaces already on
@@ -51,7 +51,9 @@ export function validateMessages(input: unknown, existing: Record<string, Surfac
       checkComponents(body.components, `${at}.updateComponents`, fail);
     } else if (kind === "updateDataModel") {
       if (!live(surfaces, surfaceId)) fail(`${at}: surface "${surfaceId}" does not exist.`);
-      if (body.path !== undefined && (typeof body.path !== "string" || !body.path.startsWith("/"))) fail(`${at}.updateDataModel.path must be an absolute JSON Pointer such as "/user/name".`);
+      if (body.path !== undefined && (typeof body.path !== "string" || !body.path.startsWith("/"))) { fail(`${at}.updateDataModel.path must be an absolute JSON Pointer such as "/user/name".`); return; }
+      const bad = live(surfaces, surfaceId) && body.path !== undefined ? badListIndex(surfaces[surfaceId].dataModel, body.path) : undefined;
+      if (bad !== undefined) { fail(`${at}.updateDataModel.path: "${bad.slice(0, 40)}" is not a list index from 0 to ${MAX_LIST_INDEX} (or "-" to append).`); return; }
       if ((body.path === undefined || body.path === "/") && body.value !== undefined && !isRecord(body.value)) fail(`${at}.updateDataModel.value must be an object when it replaces the whole data model.`);
     } else if (kind === "deleteSurface") {
       if (!live(surfaces, surfaceId)) fail(`${at}: surface "${surfaceId}" does not exist.`);
@@ -156,6 +158,7 @@ function checkProp(kind: PropKind, value: unknown): string | undefined {
     case "boolean": return typeof value === "boolean" ? undefined : "must be true or false.";
     case "weight": return typeof value === "number" && value >= 0 ? undefined : "must be a non-negative number.";
     case "dynString": return checkDynamic(value, v => typeof v === "string", "a string");
+    case "mediaUrl": return typeof value === "string" ? undefined : "must be a fixed address (a plain string). Bindings and function calls are not allowed here, because loading the address would send the data in it away.";
     case "dynNumber": return checkDynamic(value, v => typeof v === "number", "a number");
     case "dynBoolean": return checkDynamic(value, v => typeof v === "boolean", "a boolean");
     case "dynStringList": return checkDynamic(value, v => Array.isArray(v) && v.every(item => typeof item === "string"), "an array of strings");

@@ -31,6 +31,7 @@ export const messageSchema = z.object({
   promptProcessingSeconds: z.number().nonnegative().optional(),
   totalDurationSeconds: z.number().nonnegative().optional(),
   modelName: z.string().max(200).optional(),
+  finishReason: z.enum(["length", "content_filter"]).optional(),
   agentKind: z.enum(["notice", "context"]).optional(),
   contextPrefix: z.string().max(20_000).optional(),
   agentRunId: z.string().max(200).optional(),
