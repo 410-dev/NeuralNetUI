@@ -203,6 +203,8 @@ export function callFunction(name: string, rawArgs: Record<string, unknown>, sco
   const arg = (key: string) => resolveValue(rawArgs[key], scope);
   const text = (key: string) => resolveString(rawArgs[key], scope);
   const num = (key: string) => { const value = arg(key); return value === undefined || value === null || value === "" ? undefined : Number(value); };
+  // Intl throws on a count outside its range, and a model may ask for any.
+  const decimalPlaces = () => { const value = num("decimals"); return value === undefined || Number.isNaN(value) ? undefined : Math.min(20, Math.max(0, Math.round(value))); };
   switch (name) {
     case "@index": return (scope.index ?? 0) + (Number(arg("offset")) || 0);
     case "required": return { valid: !empty(arg("value")), message: "This field is required." };
@@ -225,12 +227,12 @@ export function callFunction(name: string, rawArgs: Record<string, unknown>, sco
     case "formatString": return interpolate(String(rawArgs.value ?? ""), scope);
     case "formatNumber": {
       const value = Number(arg("value")); if (!Number.isFinite(value)) return "";
-      const decimals = num("decimals"); const grouping = rawArgs.grouping === undefined ? true : resolveBoolean(rawArgs.grouping, scope);
+      const decimals = decimalPlaces(); const grouping = rawArgs.grouping === undefined ? true : resolveBoolean(rawArgs.grouping, scope);
       return new Intl.NumberFormat(scope.locale, { ...(decimals !== undefined ? { minimumFractionDigits: decimals, maximumFractionDigits: decimals } : {}), useGrouping: grouping }).format(value);
     }
     case "formatCurrency": {
       const value = Number(arg("value")); if (!Number.isFinite(value)) return "";
-      const decimals = num("decimals"); const grouping = rawArgs.grouping === undefined ? true : resolveBoolean(rawArgs.grouping, scope);
+      const decimals = decimalPlaces(); const grouping = rawArgs.grouping === undefined ? true : resolveBoolean(rawArgs.grouping, scope);
       try { return new Intl.NumberFormat(scope.locale, { style: "currency", currency: text("currency") || "USD", ...(decimals !== undefined ? { minimumFractionDigits: decimals, maximumFractionDigits: decimals } : {}), useGrouping: grouping }).format(value); }
       catch { return `${value} ${text("currency")}`; }
     }

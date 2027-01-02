@@ -1,5 +1,6 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { coverElements } from "./modal-stack";
 
 export const MODAL_TRANSITION_MS = 190;
 
@@ -11,9 +12,7 @@ export function useModalFocus(onClose: () => void) {
     const root = layer.current;
     if (!root) return;
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const siblings = [...document.body.children].filter((element): element is HTMLElement => element instanceof HTMLElement && element !== root);
-    const inert = siblings.map(element => element.inert);
-    siblings.forEach(element => { element.inert = true; });
+    const uncover = coverElements([...document.body.children].filter((element): element is HTMLElement => element instanceof HTMLElement && element !== root));
     const focusable = () => [...root.querySelectorAll<HTMLElement>('button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), a[href], [tabindex="0"]')]
       .filter(element => element.tabIndex >= 0 && element.getClientRects().length > 0);
     // Header controls come first in the markup, so a search or editing dialog would open with the
@@ -43,7 +42,7 @@ export function useModalFocus(onClose: () => void) {
     focusFirst();
     return () => {
       document.removeEventListener("keydown", keydown, true); document.removeEventListener("focusin", focusin);
-      siblings.forEach((element, index) => { element.inert = inert[index]; });
+      uncover();
       // Legacy callers can still unmount immediately after invoking their close callback. Leave a
       // non-interactive visual snapshot behind for one shared exit beat so every independent modal
       // closes as smoothly as the settings panel while those callers migrate to useModalTransition.
@@ -54,7 +53,10 @@ export function useModalFocus(onClose: () => void) {
         document.body.append(snapshot);
         window.setTimeout(() => snapshot.remove(), MODAL_TRANSITION_MS);
       }
-      if (previous?.isConnected) previous.focus();
+      if (!previous?.isConnected) return;
+      previous.focus();
+      // A dialog inside this one that leaves in the same moment may still cover the opener: try again once both are gone.
+      if (document.activeElement !== previous) queueMicrotask(() => { if (document.activeElement === document.body && previous.isConnected) previous.focus(); });
     };
   }, []);
   return layer;

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { BASIC_CATALOG_ID } from "./catalog.ts";
-import { a2uiSurfaces, interpolate, resolveString, runChecks, setAt, getAt } from "./runtime.ts";
+import { a2uiSurfaces, callFunction, interpolate, resolveString, runChecks, setAt, getAt } from "./runtime.ts";
 import { validateMessages } from "./validate.ts";
 import type { ToolEvent } from "../types.ts";
 
@@ -53,4 +53,11 @@ test("expressions, bindings and checks evaluate", () => {
   const failed = runChecks([{ condition: { "@call": "email", args: { value: { "@path": "/email" } } }, message: "Bad email" }], scope);
   assert.deepEqual(failed, { valid: false, message: "Bad email" });
   assert.equal(runChecks([{ condition: { "@call": "and", args: { values: [{ "@call": "required", args: { value: { "@path": "/user/name" } } }, true] } } }], scope).valid, true);
+});
+
+test("numbers asked for with an impossible count of decimals are still written", () => {
+  const scope = { model: {}, scope: "", locale: "en-US" };
+  assert.equal(callFunction("formatNumber", { value: 1.5, decimals: 101 }, scope), "1.50000000000000000000");
+  assert.equal(callFunction("formatNumber", { value: 1.5, decimals: -3 }, scope), "2");
+  assert.equal(callFunction("formatNumber", { value: 1.5, decimals: "many" }, scope), "1.5");
 });
