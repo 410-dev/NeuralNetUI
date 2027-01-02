@@ -188,13 +188,14 @@ await write(page, 'also check Tuesday'); await visible(page, 'also check Tuesday
 release('agent'); await until(async () => (await thread(page).getByText(/^Answer to .*also check Tuesday/s).count()) > 0, 'the agent answers it'); assert.equal(await thread(page).getByText('also check Tuesday', { exact: true }).count(), 1); await idle(page);
 await page.goBack(); await visible(page, 'from the old copy'); step('the agent');
 
+// The page may load the chat again at any time, so the changed answer stands until the end of this part.
 // ---- an answer that was cut off says so and goes on with a click; a tool that did not answer is named
 await page.getByRole('button', { name: 'New Chat' }).first().click(); await write(page, 'a long story'); await visible(page, 'Answer to a long story'); await idle(page); const cutId = page.url().split('/').pop();
 await page.route(new RegExp(`/api/conversations/${cutId}$`), async route => { if (route.request().method() !== 'GET') return route.continue(); const response = await route.fetch(), body = await response.json(); const answer = body.branches[0].messages[1]; answer.finishReason = 'length'; await route.fulfill({ response, json: body }); });
-await page.reload(); await thread(page).getByText('The answer reached the length limit and was cut off.').waitFor(); await shot(page, 'cut-off'); await page.unroute(new RegExp(`/api/conversations/${cutId}$`));
+await page.reload(); await thread(page).getByText('The answer reached the length limit and was cut off.').waitFor(); await shot(page, 'cut-off');
 await page.route(new RegExp(`/api/chat/${cutId}$`), async route => { const response = await route.fetch(); await route.fulfill({ response, body: (await response.text()).replaceAll('"conversationId":', '"unavailableTools":[{"name":"Calendar","reason":"The server did not answer."}],"conversationId":') }); });
 await thread(page).getByRole('button', { name: 'Continue' }).click(); await visible(page, 'Answer to Continue exactly where you stopped.'); await idle(page); await thread(page).locator('details.reply-note').getByText('Calendar').first().waitFor(); await shot(page, 'missing-tool');
-assert.equal(await thread(page).getByRole('button', { name: 'Continue' }).count(), 0); await page.unroute(new RegExp(`/api/chat/${cutId}$`)); step('cut off answers, missing tools');
+assert.equal(await thread(page).getByRole('button', { name: 'Continue' }).count(), 0); for (const part of ['conversations', 'chat']) await page.unroute(new RegExp(`/api/${part}/${cutId}$`)); step('cut off answers, missing tools');
 
 // ---- two servers with the same model: a custom model stays on the one it was made for
 { const settings = await json('/api/config'), second = { ...settings.connections[0], id: 'twin-two', name: 'Second', baseUrl: `http://localhost:${mock.address().port}/v1` }; await json('/api/config', 'PUT', { ...settings, connections: [...settings.connections, second] }); }
