@@ -802,7 +802,7 @@ export default function Home() {
   const routingRequestRef = useRef(0);
   async function refreshRouting(modelId: string | undefined, aliasBaseModelId: string | undefined, conversationId: string | undefined, when: "next" | "current") {
     const model = config.models.find((item) => item.id === modelId);
-    const base = model?.isAlias ? config.models.find((item) => !item.isAlias && (aliasBaseModelId ? item.id === aliasBaseModelId : item.id === model.sourceModel || item.sourceModel === model.sourceModel)) : model;
+    const base = model?.isAlias ? aliasBaseModel(model, config.models, aliasBaseModelId) : model;
     const request = ++routingRequestRef.current;
     if (!modelId || !base?.routerModel) { setRouting(null); setLmfCache(null); return; }
     try {
@@ -1606,11 +1606,11 @@ export default function Home() {
 
   // Messages are drawn again only when something about them changes, so what they call stays the same object.
   const latestActions = useRef<MessageActions>(undefined);
-  latestActions.current = { onToolInput: submitToolInput, onEdit: editMessage, onEditArtifact: editArtifact, onRegenerate: chat.regenerateMessage, onDelete: deleteUserMessage, onRevision: showBranch };
+  latestActions.current = { onToolInput: submitToolInput, onEdit: editMessage, onEditArtifact: editArtifact, onRegenerate: chat.regenerateMessage, onDelete: deleteUserMessage, onRevision: showBranch, onContinue: () => void sendMessage(undefined, { text: c.continueRequest }) };
   const messageActions = useMemo<MessageActions>(() => ({
     onToolInput: (...args) => latestActions.current!.onToolInput(...args), onEdit: (...args) => latestActions.current!.onEdit(...args),
     onEditArtifact: (...args) => latestActions.current!.onEditArtifact(...args), onRegenerate: id => latestActions.current!.onRegenerate(id),
-    onDelete: id => latestActions.current!.onDelete(id), onRevision: id => latestActions.current!.onRevision(id),
+    onDelete: id => latestActions.current!.onDelete(id), onRevision: id => latestActions.current!.onRevision(id), onContinue: () => latestActions.current!.onContinue(),
   }), []);
   const openChatRef = useRef(chat); openChatRef.current = chat;
   const cancelTool = useCallback((toolCallId: string) => {
@@ -1765,7 +1765,7 @@ export default function Home() {
                 {contextViewOpen ? <ContextView ko={locale === "ko"} messages={messages} state={branchContext} includeReasoning={rememberReasoning} systemPrompt={selectedSystemPrompt} own={chatPrompt.own} hidden={Boolean(hiddenRecord)} outdated={!chatPrompt.own && (chatPrompt.outdated || hiddenRecord?.outdated === true)} onRefresh={() => void changeRecord("refresh", selectedModel?.id || "", selectedPreset?.id)} records={promptRecords.filter(record => record !== chatPrompt.record)} onUseRecord={canEditSystemPrompt ? record => usePromptHere(record.prompt) : undefined} sections={contextSections} onPersonalization={() => showPersonalization()} summaryEditing={contextSummaryEditing} setSummaryEditing={setContextSummaryEditing} onSave={saveContextState} confirm={askConfirm} onClose={() => setContextViewOpen(false)} /> : <>
                 {agentOpen && !visibleTranscript.length && <div className="agent-empty welcome"><h1>{locale === "ko" ? "무엇을 맡길까요?" : "What should I take care of?"}</h1><p>{locale === "ko" ? "일정·메일 확인, 알림 예약, 사이트·채널 추적처럼 계속 돌봐야 하는 일을 맡겨 보세요." : "Hand over ongoing work: checking schedules and mail, reminders, watching sites and channels."}</p></div>}
                 {hiddenMessageCount > 0 && <button className="load-earlier" onClick={loadEarlierMessages}>{c.loadEarlier} · {hiddenMessageCount}</button>}
-                <ScheduledTaskOpener.Provider value={openScheduledTask}><AgentThreadProvider value={agentOpen ? agentThread : null}><A2uiConversation value={a2uiConversation}>{renderedMessages.map(message => <Message key={message.id} c={c} locale={locale} message={message} actions={messageActions} agentMode={agentOpen} agentRunId={agentRunOf.get(message.id)} waitPhase={isGenerating && pendingWait?.messageId === message.id ? pendingWait.phase : undefined} waitProgress={pendingWait?.messageId === message.id ? pendingWait.progress : undefined} waitStartedAt={pendingWait?.messageId === message.id ? pendingWait.startedAt : undefined} renderStrikethrough={config.preferences.renderStrikethrough !== false} appearance={appearance} pending={isGenerating && message.id === chat.liveReplyId} locked={isGenerating} revisions={messageRevisions.get(message.revisionGroupId || message.id) || NO_REVISIONS} />)}</A2uiConversation></AgentThreadProvider></ScheduledTaskOpener.Provider>
+                <ScheduledTaskOpener.Provider value={openScheduledTask}><AgentThreadProvider value={agentOpen ? agentThread : null}><A2uiConversation value={a2uiConversation}>{renderedMessages.map(message => <Message key={message.id} c={c} locale={locale} message={message} actions={messageActions} agentMode={agentOpen} agentRunId={agentRunOf.get(message.id)} waitPhase={isGenerating && pendingWait?.messageId === message.id ? pendingWait.phase : undefined} waitProgress={pendingWait?.messageId === message.id ? pendingWait.progress : undefined} waitStartedAt={pendingWait?.messageId === message.id ? pendingWait.startedAt : undefined} renderStrikethrough={config.preferences.renderStrikethrough !== false} appearance={appearance} pending={isGenerating && message.id === chat.liveReplyId} locked={isGenerating} last={message.id === messages[messages.length - 1]?.id} missingTools={chat.missingTools?.messageId === message.id ? chat.missingTools.tools : undefined} revisions={messageRevisions.get(message.revisionGroupId || message.id) || NO_REVISIONS} />)}</A2uiConversation></AgentThreadProvider></ScheduledTaskOpener.Provider>
                 {chat.compaction?.key === contextKey && <div className="message-row assistant-message manual-compaction"><CompactionStep c={c} locale={locale} step={chat.compaction.step} live={chat.compaction.live} /></div>}
                 </>}
               </div>

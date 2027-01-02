@@ -21,7 +21,7 @@ import { chatWaitLabel } from "@/lib/chat-progress";
 import {
   ArrowDown, Lightbulb, Check, ChevronDown, ChevronLeft, ChevronRight, Copy, FileText, GitBranch, LoaderCircle,
   Pencil, RefreshCw, Search, Trash2, X, Globe2, Link2, Braces, Clock3, ListChecks, Wrench, LocateFixed, HardDrive,
-  Minimize2, Cable, Code2, Video, Bot, BellRing, Monitor, LayoutTemplate, AlarmClock, History, Brain,
+  Minimize2, Cable, Code2, Video, Bot, BellRing, Monitor, LayoutTemplate, AlarmClock, History, Brain, ArrowRight,
 } from "lucide-react";
 import { createContext, ReactNode, useContext, useEffect, useLayoutEffect, useRef, useState, memo } from "react";
 import { createPortal } from "react-dom";
@@ -35,7 +35,7 @@ import { copyTextToClipboard } from "@/lib/client-clipboard";
 import { useModalTransition } from "@/lib/use-modal-focus";
 import { A2uiDrawing, A2uiEventCard } from "./a2ui-surface";
 import type { CopySet } from "./chat-copy";
-import type { MessageRevision } from "@/lib/open-chat";
+import type { MessageRevision, MissingTool } from "@/lib/open-chat";
 import { ChatMarkdown } from "./chat-markdown";
 import { formatTokens, StructuredJson, useLongPress, serverClock, useLiveFollow } from "./chat-parts";
 
@@ -223,14 +223,14 @@ function ToolActivityGroup({ c, locale, events }: { c: CopySet; locale: Locale; 
 export type MessageActions = {
   onToolInput: (toolCallId: string, value: unknown) => Promise<boolean>; onEdit: (id: string, text: string) => void;
   onEditArtifact: (id: string, eventId: string, artifact: ArtifactDocument) => void; onRegenerate: (id: string) => void;
-  onDelete: (id: string) => void; onRevision: (branchId: string) => void;
+  onDelete: (id: string) => void; onRevision: (branchId: string) => void; onContinue: () => void;
 };
 
 /** Memoised: typing and the reply being written redraw Home many times a second, and a long answer is slow to draw. */
-export const Message = memo(function Message({ c, locale, message, waitPhase, waitStartedAt, waitProgress, renderStrikethrough, appearance, pending, locked, revisions, actions, agentMode = false, agentRunId }: {
+export const Message = memo(function Message({ c, locale, message, waitPhase, waitStartedAt, waitProgress, renderStrikethrough, appearance, pending, locked, last, missingTools, revisions, actions, agentMode = false, agentRunId }: {
   c: CopySet; locale: Locale; message: StoredMessage; waitPhase?: ChatWaitPhase; waitStartedAt?: number; waitProgress?: number; renderStrikethrough: boolean; appearance: AppearancePreferences;
   /** This is the reply being written; `locked`: some reply of the chat is. */
-  pending: boolean; locked: boolean; revisions: MessageRevision[]; actions: MessageActions; agentMode?: boolean; agentRunId?: string;
+  pending: boolean; locked: boolean; /** The end of the thread. */ last: boolean; missingTools?: MissingTool[]; revisions: MessageRevision[]; actions: MessageActions; agentMode?: boolean; agentRunId?: string;
 }) {
   const [editing, setEditing] = useState(false);
   const [mobileActionsOpen, setMobileActionsOpen] = useState(false);
@@ -246,6 +246,7 @@ export const Message = memo(function Message({ c, locale, message, waitPhase, wa
     : null;
 
   if (message.role === "user") return <div className={`message-row user-message ${message.scheduledTask ? `scheduled-message ${message.scheduledTask.mode === "wake" ? "scheduled-wake" : ""}` : ""}`} data-message-id={message.id}><div className="user-message-actions"><div className="user-message-toolbar">{!agentMode && <button title={c.regenerateRequest} aria-label={c.regenerateRequest} onClick={() => actions.onRegenerate(message.id)}><RefreshCw size={13} /></button>}{message.content && <button title={c.copy} aria-label={c.copy} onClick={() => void copyTextToClipboard(message.content)}><Copy size={13} /></button>}{!agentMode && <><button title={c.editBranch} aria-label={c.editBranch} onClick={() => setEditing(true)}><Pencil size={13} /></button><button className="delete" title={c.deleteMessage} aria-label={c.deleteMessage} onClick={() => actions.onDelete(message.id)}><Trash2 size={13} /></button></>}</div><div className="user-message-stack long-press-target" {...longPress}><div className="user-message-content">{message.scheduledTask && <ScheduledMessageMark ko={locale === "ko"} mark={message.scheduledTask} />}{message.attachments?.length ? <AttachmentGrid attachments={message.attachments} /> : null}{message.content && <div className="message-bubble">{message.content}</div>}</div><RevisionNavigator c={c} messageId={message.id} revisions={revisions} locked={locked} onRevision={actions.onRevision} /></div></div>{editing && <TextDialog ko={locale === "ko"} title={c.editMessage} value={message.content} multiline saveLabel={c.forkSend} saveIcon={<GitBranch size={14} />} cancelLabel={c.cancel} preface={message.attachments?.length ? <AttachmentGrid attachments={message.attachments} /> : null} onClose={() => setEditing(false)} onSave={(value) => { if (value !== message.content) actions.onEdit(message.id, value); setEditing(false); }} />}{mobileActions}</div>;
+  const cutOff = (message as StoredMessage & { finishReason?: "length" | "content_filter" }).finishReason;
   const steps = displaySteps(transcriptSteps(message), (ids) => formatToolCallMarkers(stepToolEvents(ids, message.toolEvents), locale));
   const liveContentIndex = lastContentStep(steps);
   // A prompt stage running now belongs to the last thinking block when no answer text has come after it, since the
@@ -282,6 +283,8 @@ export const Message = memo(function Message({ c, locale, message, waitPhase, wa
       const fadeDurationMs = live && appearance.streamReveal === "fade" ? appearance.streamFadeDurationMs : 0;
       return <div key={index} className="assistant-copy markdown-body">{body ? <ChatMarkdown text={body} c={c} renderStrikethrough={renderStrikethrough} onImagePreview={setImagePreview} fadeDurationMs={fadeDurationMs} live={live} /> : null}</div>;
     })}
+    {missingTools && <details className="reply-note"><summary><Cable size={13} />{c.missingTools} {missingTools.map(tool => tool.name).join(", ")}</summary>{missingTools.map(tool => <p key={tool.name}><strong>{tool.name}</strong> {tool.reason}</p>)}</details>}
+    {!pending && cutOff && <div className="reply-note" role="note"><span>{cutOff === "length" ? c.replyCutOff : c.replyFiltered}</span>{cutOff === "length" && last && !locked && <button type="button" className="subtle-action" onClick={actions.onContinue}><ArrowRight size={14} />{c.continueReply}</button>}</div>}
     {waitStatus}
     {!steps.length && (pending && !waitingForChoice && !waitPhase ? <div className="assistant-copy markdown-body"><span className="typing"><i /><i /><i /></span></div> : null)}
     {editing && <TextDialog ko={locale === "ko"} title={c.editResponse} value={message.content} multiline saveLabel={c.saveEdit} saveIcon={<Check size={14} />} cancelLabel={c.cancel} onClose={() => setEditing(false)} onSave={(value) => { actions.onEdit(message.id, value); setEditing(false); }} />}

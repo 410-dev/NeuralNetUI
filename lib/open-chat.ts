@@ -10,10 +10,13 @@ export type ChatChange = (chat: Conversation) => Conversation | undefined;
 /** A change the model answers next, in `branchId`; the answer joins the revisions of `revisionGroupId`. */
 export type Ask = { chat: Conversation; branchId: string; revisionGroupId?: string };
 
+export type MissingTool = { name: string; reason: string };
 export type ChatJobSnapshot = {
   conversationId: string; branchId: string; status: "running" | "waiting" | "completed" | "stopped" | "error";
   message: StoredMessage; error?: string; errorInCard?: boolean; waitPhase?: ChatWaitPhase; waitProgress?: number;
   repetition?: RepetitionFinding; waitPhaseStartedAt?: number; serverTime?: number;
+  /** Tools that are switched on but did not answer, so the model works without them. */
+  unavailableTools?: MissingTool[];
 };
 export const isFinished = (snapshot: Pick<ChatJobSnapshot, "status">) => ["completed", "stopped", "error"].includes(snapshot.status);
 

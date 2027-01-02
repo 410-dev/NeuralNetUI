@@ -9,7 +9,7 @@ import { normalizeContextState, type ContextState } from "@/lib/context-state";
 import type { CompactCommand } from "@/lib/compact-command";
 import {
   askNext, branchOf, chatMovedOn, echoOf, isFinished, messagesOf, normalizeConversationRevisions, openEchoes, regenerate,
-  switchBranch, withCompaction, withReply, type Ask, type ChatChange, type ChatJobSnapshot, type Echo,
+  switchBranch, withCompaction, withReply, type Ask, type ChatChange, type ChatJobSnapshot, type Echo, type MissingTool,
 } from "@/lib/open-chat";
 import type { RepetitionFinding } from "@/lib/repetition";
 import type { ChatWaitPhase, Conversation, Locale, MessageStep, StoredAttachment, StoredMessage } from "@/lib/types";
@@ -66,6 +66,8 @@ export function useOpenChat(handlers: OpenChatHandlers) {
   const [liveReplyId, setLiveReplyId] = useState("");
   const [pendingWait, setPendingWait] = useState<{ messageId: string; phase: ChatWaitPhase; progress?: number; startedAt?: number } | null>(null);
   const [repetition, setRepetition] = useState<{ messageId: string; finding: RepetitionFinding } | null>(null);
+  /** Kept after the reply has ended, until the next one or another chat: it is not part of the stored message. */
+  const [missingTools, setMissingTools] = useState<{ messageId: string; tools: MissingTool[] }>();
   const [queuedPrompts, setQueuedPrompts] = useState<QueuedPrompt[]>([]), queueRef = useRef<QueuedPrompt[]>([]);
   const [echoes, setEchoes] = useState<Echo[]>([]);
   /** A /compact in progress (or finished without a reply to keep it on), shown below the thread. */
@@ -103,7 +105,7 @@ export function useOpenChat(handlers: OpenChatHandlers) {
     const previous = currentRef.current, unsent = queueRef.current;
     if (chat && previous?.id === chat.id) { if (!generatingRef.current && !savesRef.current) show(chat); return; }
     openRef.current!.abort(); openRef.current = new AbortController(); followRef.current?.abort(); followRef.current = undefined;
-    idle(); retryRef.current = ""; setEchoes([]); replaceQueue([]);
+    idle(); retryRef.current = ""; setEchoes([]); setMissingTools(undefined); replaceQueue([]);
     show(chat);
     if (unsent.length && !discard) on().onUnsent(unsent);
     // A temporary chat ends when the page leaves it. One that is still being created is removed by ask() below.
@@ -219,7 +221,7 @@ export function useOpenChat(handlers: OpenChatHandlers) {
     } catch (caught) {
       if (stop.aborted) return;
       idle(); show(saved);
-      if (caught instanceof ClientResponseError && caught.code === "replying") await waitForOther(stop, prompt);
+      if (caught instanceof ClientResponseError && caught.code === "replying") await waitForOther(stop, prompt, true);
       else { report(caught); giveBack(undefined); }
       return;
     }
@@ -230,13 +232,14 @@ export function useOpenChat(handlers: OpenChatHandlers) {
   }
 
   /** Another reply runs in this chat: the message goes to the front of the queue, which is sent when that one ends. */
-  async function waitForOther(stop: AbortSignal, prompt?: { content: string; attachments: StoredAttachment[]; queued?: QueuedPrompt }) {
+  async function waitForOther(stop: AbortSignal, prompt?: { content: string; attachments: StoredAttachment[]; queued?: QueuedPrompt }, stored = false) {
     const tries = (prompt?.queued?.tries || 0) + 1;
-    if (!prompt?.queued || tries > 6) { on().onError(on().c.chatReplyingElsewhere); if (prompt) on().onUnsent([prompt]); }
+    // A message the chat already holds is not handed back: it would be there twice. It can be asked again from its place.
+    if (!prompt?.queued || tries > 15) { on().onError(on().c.chatReplyingElsewhere); if (prompt && !stored) on().onUnsent([prompt]); }
     else replaceQueue([{ ...prompt.queued, tries }, ...queueRef.current]);
     await reload(stop);
-    // A scheduled run holds the chat a moment longer than its reply lasts, so asking again slows down.
-    if (tries > 1) await pause(1000 * tries);
+    // A /compact of another tab, or a scheduled run that is just ending, holds the chat without a reply to follow.
+    if (tries > 1) await pause(Math.min(1000 * tries, 5000));
     if (!stop.aborted) void follow(true);
   }
 
@@ -294,6 +297,7 @@ export function useOpenChat(handlers: OpenChatHandlers) {
     if (running) { generating(true); setLiveReplyId(next.message.id); }
     setPendingWait(next.waitPhase ? { messageId: next.message.id, phase: next.waitPhase, progress: next.waitProgress, startedAt: next.waitPhaseStartedAt === undefined ? undefined : next.waitPhaseStartedAt + serverClock.offset } : null);
     setRepetition(running && next.repetition ? { messageId: next.message.id, finding: next.repetition } : null);
+    setMissingTools(current => next.unavailableTools?.length ? current?.messageId === next.message.id && current.tools.length === next.unavailableTools.length ? current : { messageId: next.message.id, tools: next.unavailableTools } : current);
     if (currentRef.current) show(withReply(currentRef.current, next.branchId, next.message));
     on().onSnapshot(next, ownReplyRef.current === next.message.id);
   }
@@ -400,7 +404,7 @@ export function useOpenChat(handlers: OpenChatHandlers) {
   const messages = useMemo(() => echoes.length ? [...stored, ...echoes.map(echo => echo.message)] : stored, [stored, echoes]);
 
   return {
-    conversation, messages, activeBranch: branchOf(conversation), isGenerating, liveReplyId, pendingWait, repetition, queuedPrompts, compaction,
+    conversation, messages, activeBranch: branchOf(conversation), isGenerating, liveReplyId, pendingWait, repetition, missingTools, queuedPrompts, compaction,
     /** The chat as it is now, for code that runs after an await. */
     current: () => currentRef.current, signal, following: () => Boolean(followRef.current), busy,
     open, close, adopt, load, follow, refresh, change, changeAndAsk, regenerateMessage, send, stop, stopReply, compact,

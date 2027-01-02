@@ -9,3 +9,12 @@
 .remote-media strong { font-size: 12px; font-weight: 600; }
 .remote-media small { overflow: hidden; color: var(--muted); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
 .remote-media em { flex: none; color: var(--accent-bright); font-size: 11px; font-style: normal; }
+
+/* Below an answer: it was cut off, or a tool did not answer. */
+.reply-note { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin: 10px 0 2px; color: var(--muted); font-size: 12px; line-height: 1.5; }
+.reply-note .subtle-action { min-height: 28px; }
+details.reply-note { display: block; }
+details.reply-note summary { display: flex; align-items: center; gap: 7px; cursor: pointer; list-style: none; }
+details.reply-note summary::-webkit-details-marker { display: none; }
+details.reply-note summary svg { flex: none; }
+details.reply-note p { margin: 5px 0 0 20px; overflow-wrap: anywhere; }

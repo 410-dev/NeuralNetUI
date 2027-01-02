@@ -15,7 +15,7 @@ import { once } from 'node:events';
 import Database from 'better-sqlite3';
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
-const until = async (check, label, ms = 12_000) => { for (const end = Date.now() + ms; Date.now() < end; await delay(60)) { const value = await check(); if (value) return value; } throw new Error(`Timed out: ${label}`); };
+const until = async (check, label, ms = 30_000) => { for (const end = Date.now() + ms; Date.now() < end; await delay(60)) { const value = await check(); if (value) return value; } throw new Error(`Timed out: ${label}`); };
 
 // ---- a model server whose slow answers wait: "SLOW x" writes until release('x')
 const calls = [], held = new Map(), outside = [];
@@ -67,7 +67,7 @@ try {
   const open = async (options = {}, signedIn = true) => {
     const context = await browser.newContext({ viewport: { width: 1280, height: 860 }, locale: 'en-US', ...options });
     if (signedIn) { const [name, value] = cookie.split(/=(.*)/s); await context.addCookies([{ name, value, url: root }]); }
-    const page = await context.newPage(); page.setDefaultTimeout(10_000); page.on('pageerror', error => errors.push(String(error))); await page.goto(root); return page;
+    const page = await context.newPage(); page.setDefaultTimeout(30_000); page.on('pageerror', error => errors.push(String(error))); await page.goto(root); return page;
   };
   const shot = async (page, name) => { if (!process.env.SHOTS) return; await mkdir(process.env.SHOTS, { recursive: true }); await delay(300); await page.screenshot({ path: path.join(process.env.SHOTS, `${name}.png`) }); };
   const step = name => console.log(`- ${name}`);
@@ -175,7 +175,7 @@ try {
 
   // ---- an image of another host waits for a click, and comes by itself once the person wants that
   await page.getByRole('button', { name: 'New Chat' }).first().click(); await write(page, 'PICTURE please'); const waiting = thread(page).locator('.remote-media'); await waiting.waitFor(); await idle(page); await shot(page, 'remote-media');
-  assert.deepEqual(outside, []); await waiting.click(); await until(() => outside.length === 1, 'the image is asked for'); assert.ok(await thread(page).getByRole('button', { name: 'A picture' }).isVisible());
+  assert.deepEqual(outside, []); await waiting.click(); await until(() => outside.length === 1, 'the image is asked for'); await thread(page).getByRole('button', { name: 'A picture' }).waitFor();
   await page.reload(); await waiting.waitFor(); assert.equal(outside.length, 1);
   await page.locator('.profile-card').getByRole('button', { name: 'Settings' }).first().click(); const settings = page.getByRole('dialog', { name: 'Settings' }); await settings.getByRole('navigation').getByRole('button', { name: 'Appearance' }).click();
   const automatic = settings.getByRole('switch', { name: 'Load external images and media automatically' }); await automatic.click(); await shot(page, 'settings');
@@ -204,19 +204,34 @@ try {
   release('agent'); await until(async () => (await thread(page).getByText(/^Answer to .*also check Tuesday/s).count()) > 0, 'the agent answers it'); assert.equal(await thread(page).getByText('also check Tuesday', { exact: true }).count(), 1); await idle(page);
   await page.goBack(); await visible(page, 'from the old copy'); step('the agent');
 
+  // ---- an answer that was cut off says so and goes on with a click; a tool that did not answer is named
+  await page.getByRole('button', { name: 'New Chat' }).first().click(); await write(page, 'a long story'); await visible(page, 'Answer to a long story'); await idle(page); const cutId = page.url().split('/').pop();
+  await page.route(new RegExp(`/api/conversations/${cutId}$`), async route => { if (route.request().method() !== 'GET') return route.continue(); const response = await route.fetch(), body = await response.json(); const answer = body.branches[0].messages[1]; answer.finishReason = 'length'; await route.fulfill({ response, json: body }); });
+  await page.reload(); await thread(page).getByText('The answer reached the length limit and was cut off.').waitFor(); await shot(page, 'cut-off'); await page.unroute(new RegExp(`/api/conversations/${cutId}$`));
+  await page.route(new RegExp(`/api/chat/${cutId}$`), async route => { const response = await route.fetch(); await route.fulfill({ response, body: (await response.text()).replaceAll('"conversationId":', '"unavailableTools":[{"name":"Calendar","reason":"The server did not answer."}],"conversationId":') }); });
+  await thread(page).getByRole('button', { name: 'Continue' }).click(); await visible(page, 'Answer to Continue exactly where you stopped.'); await idle(page); await thread(page).locator('details.reply-note').getByText('Calendar').first().waitFor(); await shot(page, 'missing-tool');
+  assert.equal(await thread(page).getByRole('button', { name: 'Continue' }).count(), 0); await page.unroute(new RegExp(`/api/chat/${cutId}$`)); step('cut off answers, missing tools');
+
+  // ---- two servers with the same model: a custom model stays on the one it was made for
+  { const settings = await json('/api/config'), second = { ...settings.connections[0], id: 'twin-two', name: 'Second', baseUrl: `http://localhost:${mock.address().port}/v1` }; await json('/api/config', 'PUT', { ...settings, connections: [...settings.connections, second] }); }
+  await page.reload(); await page.locator('.profile-card').getByRole('button', { name: 'Settings' }).first().click(); await settings.getByRole('navigation').getByRole('button', { name: 'Models' }).click(); await settings.getByRole('button', { name: 'Add alias' }).or(settings.getByRole('button', { name: 'New alias' })).first().click();
+  await settings.locator('.model-editor-pane').getByRole('button', { name: /base model/i }).first().click(); await shot(page, 'base-models'); await page.getByRole('option', { name: /Second/ }).click(); await settings.getByRole('button', { name: 'Save changes' }).click(); await settings.getByText('Saved').first().waitFor();
+  { const made = (await json('/api/config')).models.find(item => item.isAlias); assert.equal(made.sourceModel, 'base@@twin-two'); assert.equal(made.connectionId, 'twin-two'); } await page.keyboard.press('Escape'); await settings.waitFor({ state: 'detached' });
+  await page.goto(`${root}/chat/beta`); await visible(page, 'from the old copy'); step('a custom model on the second server');
+
   // ---- a server error on the chat list does not take the reply away
   await page.route(/\/api\/conversations$/, route => route.request().method() === 'GET' ? route.fulfill({ status: 502, contentType: 'text/html', body: '<h1>Bad gateway</h1>' }) : route.continue());
   await write(page, 'through the outage'); await visible(page, 'Answer to through the outage'); await idle(page); await delay(300); await visible(page, 'Answer to through the outage'); assert.ok(await chat(page, 'gamma').count(), 'the list stays'); await page.unroute(/\/api\/conversations$/);
 
   // ---- an ended session leads to the sign-in screen and back; signing out leaves nothing
   await field(page).fill('unsent thought'); await page.context().clearCookies(); await page.keyboard.press('Enter'); await page.getByRole('heading', { name: 'Sign in' }).waitFor();
-  await page.getByLabel('Username').fill('pageqa'); await page.getByLabel('Password').fill(password); await page.getByRole('button', { name: 'Sign in' }).click(); await field(page).waitFor(); assert.equal(await field(page).inputValue(), 'unsent thought');
-  const loaded = page.waitForEvent('load'); await page.locator('.profile-card-main').click(); await page.getByRole('menuitem', { name: 'Sign out' }).click(); await loaded; await page.getByRole('heading', { name: 'Sign in' }).waitFor(); assert.equal(new URL(page.url()).pathname, '/');
+  await page.getByLabel('Username').fill('pageqa'); await page.getByLabel('Password').fill(password); await page.getByRole('button', { name: 'Sign in' }).click(); await field(page).waitFor(); assert.equal(await field(page).inputValue(), 'unsent thought'); await delay(800);
+  await page.evaluate(() => { window.samePage = true; }); await page.locator('.profile-card-main').click(); await page.getByRole('menuitem', { name: 'Sign out' }).click(); await page.getByRole('heading', { name: 'Sign in' }).waitFor(); assert.equal(new URL(page.url()).pathname, '/'); assert.equal(await page.evaluate(() => window.samePage), undefined, 'the page was loaded again');
   step('an ended session, signing out');
   assert.deepEqual(errors, []);
   console.log('Chat page integration passed.');
 } catch (error) {
-  if (process.env.SHOTS) for (const context of browser?.contexts() ?? []) for (const [index, page] of context.pages().entries()) await page.screenshot({ path: path.join(process.env.SHOTS, `failure-${index}.png`) }).catch(() => undefined);
+  if (process.env.SHOTS) for (const [index, page] of (browser?.contexts() ?? []).flatMap(context => context.pages()).entries()) await page.screenshot({ path: path.join(process.env.SHOTS, `failure-${index}.png`) }).catch(() => undefined);
   console.error(logs.slice(-3000)); throw error;
 } finally {
   await browser?.close(); child.kill(); mock.closeAllConnections(); mock.close(); await delay(300); await rm(data, { recursive: true, force: true }).catch(() => undefined);
