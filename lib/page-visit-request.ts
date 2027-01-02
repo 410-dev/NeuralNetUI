@@ -1,10 +1,8 @@
 import { APP_VERSION } from "./version.ts";
 
-const browserPlatform = process.platform === "win32"
-  ? "Windows NT 10.0; Win64; x64"
-  : process.platform === "darwin"
-    ? "Macintosh; Intel Mac OS X 10_15_7"
-    : "X11; Linux x86_64";
+const browserPlatform = process.platform === "darwin"
+  ? "Macintosh; Intel Mac OS X 10_15_7"
+  : "X11; Linux x86_64";
 
 export function pageVisitHeaders() {
   return {

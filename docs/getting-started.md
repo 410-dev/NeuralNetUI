@@ -10,7 +10,7 @@ NeuralNetUI는 Next.js 프론트엔드와 스트리밍 프록시 백엔드를 **
 | Python | 3.x | 인터넷 검색(`ddgs`)과 PDF 처리에 사용. 호스팅 스크립트가 격리 환경을 자동 구성 |
 | 추론 서버 | OpenAI 호환 API, LM Studio, Google Gemini API 또는 Anthropic API | 별도 호스트에 있어도 됩니다 |
 
-Docker 이미지와 Windows MSI에는 Node.js와 Python 의존성이 모두 포함되어 있어 위 준비가 필요 없습니다.
+Docker 이미지에는 Node.js와 Python 의존성이 모두 포함되어 있어 위 준비가 필요 없습니다.
 
 ## 설치 방법 선택
 
@@ -18,7 +18,6 @@ Docker 이미지와 Windows MSI에는 Node.js와 Python 의존성이 모두 포�
 | --- | --- | --- |
 | 소스 실행 (`npm run dev`) | 개발, 코드 수정 | 아래 |
 | 간편 호스팅 스크립트 | 개인 PC·홈서버에서 상시 구동 | 아래 |
-| Windows MSI | Windows 서비스로 상시 구동, 트레이 아이콘 | [배포](deployment.md#windows-msi) |
 | Docker | 격리된 컨테이너 배포 | [배포](deployment.md#docker) |
 | LXC / systemd | 리눅스 컨테이너·서버 | [배포](deployment.md#lxc--systemd) |
 
@@ -40,12 +39,6 @@ python -m pip install -r requirements.txt
 ## 간편 호스팅 스크립트
 
 Node 의존성 설치, DDGS용 격리 Python 환경 구성, 프로덕션 빌드, standalone 정적 파일 준비, 서버 시작을 한 번에 처리합니다.
-
-Windows:
-
-```bat
-host-windows.bat
-```
 
 Linux 또는 LXC:
 

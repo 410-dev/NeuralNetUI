@@ -1,8 +1,9 @@
-import http, { type IncomingMessage } from "node:http";
+import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
 import { WebSocketServer, type WebSocket } from "ws";
 import { getUser } from "./auth.ts";
 import { ComputerLink, type LinkStream } from "./computer-link.ts";
+import { guardRequest } from "./server-gate.ts";
 import { computerByToken, computerLinks, ownedComputer, saveComputerInfo, touchComputer } from "./computers.ts";
 
 /**
@@ -114,7 +115,7 @@ function createHandler() {
 /**
  * Takes our WebSocket paths before Next.js sees them. Next.js creates the HTTP server itself, whichever way it is
  * started (server.js in Docker, start-server.mjs, the Windows service, next dev), so the "upgrade" event is picked up
- * where every server passes: http.Server's emit. Other upgrades (hot reload in development) go on as before.
+ * where every server passes: http.Server's emit. Ordinary requests pass lib/server-gate.ts there. Other upgrades (hot reload in development) go on as before.
  */
 export function installComputerHub() {
   globalThis.neuralComputerUpgrade = createHandler();
@@ -122,6 +123,10 @@ export function installComputerHub() {
   globalThis.neuralUpgradePatched = true;
   const emit = http.Server.prototype.emit;
   http.Server.prototype.emit = function (this: http.Server, event: string | symbol, ...args: unknown[]) {
+    if (event === "request") {
+      const [request, response] = args as [IncomingMessage, ServerResponse];
+      if (guardRequest(request, response)) return true;
+    }
     if (event === "upgrade") {
       const [request, socket, head] = args as [IncomingMessage, Duplex, Buffer];
       try { if (globalThis.neuralComputerUpgrade?.(request, socket, head)) return true; }

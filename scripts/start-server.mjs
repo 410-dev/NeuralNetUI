@@ -1,11 +1,10 @@
+import { existsSync } from "node:fs";
 import { cp, mkdir, readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import path from "node:path";
 
 const DEFAULT_HOST = "0.0.0.0";
 const DEFAULT_PORT = 3000;
-const DEFAULT_ACCESS_MODE = "lan-and-tailscale";
-const ACCESS_MODES = new Set(["lan", "tailscale", "lan-and-tailscale"]);
 const appRoot = process.cwd();
 
 function validPort(value, source) {
@@ -21,13 +20,6 @@ function validHost(value, source) {
     throw new Error(`${source} must be a non-empty string.`);
   }
   return value.trim();
-}
-
-function validAccessMode(value, source) {
-  if (typeof value !== "string" || !ACCESS_MODES.has(value)) {
-    throw new Error(`${source} must be one of: lan, tailscale, lan-and-tailscale.`);
-  }
-  return value;
 }
 
 async function loadServerConfig() {
@@ -46,18 +38,18 @@ async function loadServerConfig() {
 
   const configuredHost = server?.host === undefined ? DEFAULT_HOST : validHost(server.host, "server.host");
   const configuredPort = server?.port === undefined ? DEFAULT_PORT : validPort(server.port, "server.port");
-  const accessMode = server?.accessMode === undefined
-    ? DEFAULT_ACCESS_MODE
-    : validAccessMode(server.accessMode, "server.accessMode");
   return {
     configPath,
-    accessMode,
     host: process.env.NEURAL_CHAT_HOST
       ? validHost(process.env.NEURAL_CHAT_HOST, "NEURAL_CHAT_HOST")
       : configuredHost,
     port: process.env.PORT ? validPort(process.env.PORT, "PORT") : configuredPort,
   };
 }
+
+/** The source tree keeps the build in .next/standalone; an installation (docs/deployment.md, LXC) is that folder itself. */
+const builtServer = path.join(appRoot, ".next", "standalone", "server.js");
+const installed = !existsSync(builtServer) && existsSync(path.join(appRoot, "server.js"));
 
 async function prepareStandaloneAssets() {
   const standaloneRoot = path.join(appRoot, ".next", "standalone");
@@ -83,13 +75,13 @@ async function main() {
 
   const config = await loadServerConfig();
   if (mode === "--check") {
-    console.log(`Server config is valid: http://${config.host}:${config.port}, access ${config.accessMode} (${config.configPath})`);
+    console.log(`Server config is valid: http://${config.host}:${config.port} (${config.configPath})`);
     return;
   }
 
   const entry = mode === "dev"
     ? path.join(appRoot, "node_modules", "next", "dist", "bin", "next")
-    : path.join(appRoot, ".next", "standalone", "server.js");
+    : installed ? path.join(appRoot, "server.js") : builtServer;
   const args = mode === "dev"
     ? [process.execPath, entry, "dev", "--hostname", config.host, "--port", String(config.port)]
     : [process.execPath, entry];
@@ -97,7 +89,7 @@ async function main() {
   process.env.HOSTNAME = config.host;
   process.env.PORT = String(config.port);
   process.env.NEURAL_CHAT_DATA_DIR ||= path.join(appRoot, "data");
-  if (mode === "start") await prepareStandaloneAssets();
+  if (mode === "start" && !installed) await prepareStandaloneAssets();
   process.argv = args;
   console.log(`Neural Chat is starting at http://${config.host}:${config.port}`);
   createRequire(import.meta.url)(entry);

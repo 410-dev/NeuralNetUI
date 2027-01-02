@@ -22,7 +22,7 @@ const reserve = http.createServer(); reserve.listen(0, "127.0.0.1"); await once(
 const port = reserve.address().port; await new Promise(resolve => reserve.close(resolve));
 const root = `http://127.0.0.1:${port}`;
 const server = spawn(process.execPath, ["scripts/start-server.mjs", "start"], {
-  cwd: process.cwd(), windowsHide: true,
+  cwd: process.cwd(),
   env: { ...process.env, HOSTNAME: "127.0.0.1", PORT: String(port), NEURAL_CHAT_DATA_DIR: data, NEURAL_CHAT_DB_PATH: path.join(data, "qa.sqlite3") },
   stdio: ["ignore", "pipe", "pipe"],
 });

@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { dataDir } from "./database.ts";
-import { describeTarget, executableName, fileExists, readExecutableTarget, runExecutable, targetMatchesHost, toolsDir } from "./managed-binaries.ts";
+import { describeTarget, fileExists, readExecutableTarget, runExecutable, targetMatchesHost, toolsDir } from "./managed-binaries.ts";
 import { remainingStorageBytes, saveHostFile } from "./uploads.ts";
 import type { FolderTarget } from "./drive-tree.ts";
 import {
@@ -17,7 +17,7 @@ import {
  */
 
 export const ytDlpDir = path.join(toolsDir, "yt-dlp");
-export const ytDlpPath = path.join(ytDlpDir, executableName("yt-dlp"));
+export const ytDlpPath = path.join(ytDlpDir, "yt-dlp");
 const cookiesDir = path.join(dataDir, "youtube-cookies");
 const MAX_COOKIES_BYTES = 1024 * 1024;
 
@@ -28,7 +28,6 @@ export type YtDlpStatus = { installed: boolean; version?: string; target?: strin
 export function ytDlpAssetName(platform = process.platform, arch = process.arch) {
   if (platform === "linux") return arch === "arm64" ? "yt-dlp_linux_aarch64" : arch === "x64" ? "yt-dlp_linux" : undefined;
   if (platform === "darwin") return "yt-dlp_macos";
-  if (platform === "win32") return arch === "arm64" ? "yt-dlp_arm64.exe" : arch === "x64" ? "yt-dlp.exe" : arch === "ia32" ? "yt-dlp_x86.exe" : undefined;
   return undefined;
 }
 
@@ -226,7 +225,7 @@ export async function downloadYoutubeVideo(input: { userId: string; url: string;
     if (expected && expected > limit) throw new SubtitleError(`The video is about ${human(expected)}, more than the ${human(limit)} that can be saved${limit === remaining ? " (space left in private storage)" : ""}. Ask for a lower max_height.`);
     const file = await new Promise<string>((resolve, reject) => {
       const child = spawn(ytDlpPath, [...args, "-f", selector, "--newline", "--no-part", "--max-filesize", String(limit), "-o", path.join(output, "%(title).150B [%(id)s].%(ext)s"),
-        "--print", "after_move:filepath", canonical], { cwd: work, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+        "--print", "after_move:filepath", canonical], { cwd: work, stdio: ["ignore", "pipe", "pipe"] });
       let stdout = "", stderr = "", failure: Error | undefined, shownAt = 0;
       const stop = (error: Error) => { if (!failure) { failure = error; child.kill("SIGKILL"); } };
       const abort = () => stop(input.signal.reason instanceof Error ? input.signal.reason : new Error("The download was stopped."));

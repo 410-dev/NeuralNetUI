@@ -30,7 +30,7 @@ const port = reserve.address().port; await new Promise(resolve => reserve.close(
 const dataDir = await mkdtemp(path.join(os.tmpdir(), 'neuralnetui-image-live-'));
 const child = spawn(runtime, staged ? ['server.js'] : ['node_modules/next/dist/bin/next', 'start', '--hostname', '127.0.0.1', '--port', String(port)], {
   cwd: appDir,
-  windowsHide: true,
+ 
   env: { ...process.env, HOSTNAME: '127.0.0.1', PORT: String(port), NEURAL_CHAT_DATA_DIR: dataDir, NEURAL_CHAT_DB_PATH: path.join(dataDir, 'qa.sqlite3') },
   stdio: ['ignore', 'pipe', 'pipe'],
 });

@@ -35,7 +35,7 @@ const reservation = http.createServer(); reservation.listen(0, '127.0.0.1'); awa
 const port = reservation.address().port; await new Promise(resolve => reservation.close(resolve));
 const data = await mkdtemp(path.join(os.tmpdir(), 'neuralnetui-residency-'));
 const databasePath = path.join(data, 'test.sqlite3');
-const child = spawn(process.execPath, ['node_modules/next/dist/bin/next', 'start', '--hostname', '127.0.0.1', '--port', String(port)], { env: { ...process.env, NEURAL_CHAT_DATA_DIR: data, NEURAL_CHAT_DB_PATH: databasePath }, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+const child = spawn(process.execPath, ['node_modules/next/dist/bin/next', 'start', '--hostname', '127.0.0.1', '--port', String(port)], { env: { ...process.env, NEURAL_CHAT_DATA_DIR: data, NEURAL_CHAT_DB_PATH: databasePath }, stdio: ['ignore', 'pipe', 'pipe'] });
 let logs = ''; child.stdout.on('data', chunk => { logs = (logs + chunk).slice(-12000); }); child.stderr.on('data', chunk => { logs = (logs + chunk).slice(-12000); });
 const root = `http://127.0.0.1:${port}`; let cookie = ''; let sequence = 0;
 async function api(route, method = 'GET', body) {

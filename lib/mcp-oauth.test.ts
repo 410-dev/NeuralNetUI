@@ -9,6 +9,8 @@ const { db } = await import("./database.ts");
 const oauth = await import("./mcp-oauth.ts");
 const { mcpOAuthPreset } = await import("./mcp-oauth-presets.ts");
 
+// The tests replace the global fetch; the network rules have their own tests in lib/net.
+oauth.configureOAuthNetwork(() => (input, init) => fetch(input, init));
 const stamp = new Date().toISOString();
 db.prepare("INSERT INTO users(id, username, password_hash, display_name, role, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)").run("u1", "oauth-user", "x", "U", "user", stamp, stamp);
 const preset = mcpOAuthPreset("https://gmailmcp.googleapis.com/mcp/v1")!;

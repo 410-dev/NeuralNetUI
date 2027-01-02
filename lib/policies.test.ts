@@ -18,7 +18,7 @@ test("organization mode closes exports and downloads unless an administrator cho
 });
 
 test("the fifth wrong password locks that account from that address", async () => {
-  const request = (ip: string) => new Request("http://x/", { headers: { "cf-connecting-ip": ip } });
+  const request = (ip: string) => new Request("http://x/", { headers: { "x-nnui-client-address": ip } });
   const wrong = () => limited("Kim", request("1.1.1.1"), async () => { throw Object.assign(new Error("wrong"), { status: 401 }); });
   for (let index = 0; index < 5; index++) await assert.rejects(wrong(), /wrong/);
   await assert.rejects(wrong(), /5회 실패/);

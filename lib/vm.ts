@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { db } from "./database";
 import { computerFetch, LINK_SCHEME } from "./computers";
+import { mayReachPrivateNetwork } from "./net/accounts";
+import { limitResponse, outboundFetch } from "./net/outbound";
 
 /**
  * The account's virtual computer: an MCP connection of kind "vm" whose server also offers browser sessions and file
@@ -33,8 +35,15 @@ export function vmBaseUrl(url: string) {
 
 /** A computer that connects to us by itself has no address of its own: requests go over its connection. */
 export const isLinked = (url: string) => url.startsWith(LINK_SCHEME);
-/** The fetch() that reaches this virtual computer. */
-export const vmFetch = (vm: Pick<VmConnection, "url" | "userId">): typeof fetch => isLinked(vm.url) ? computerFetch(vm.userId) : fetch;
+/**
+ * The fetch() that reaches this virtual computer. One registered by address is an address the user typed, so it follows
+ * the same network rules as an MCP server. `maxBytes` is for answers read into memory; pass Infinity when streaming to disk.
+ */
+export function vmFetch(vm: Pick<VmConnection, "url" | "userId">, maxBytes = 32 * 1024 * 1024): typeof fetch {
+  if (!isLinked(vm.url)) return outboundFetch({ allowPrivate: mayReachPrivateNetwork(vm.userId), maxBytes });
+  const send = computerFetch(vm.userId);
+  return async (input, init) => limitResponse(await send(input, init), maxBytes);
+}
 
 /** Default approval for the virtual computer's own tools: reading is allowed, anything that changes the computer asks. */
 export function vmDefaultPolicy(toolName: string): "always_allow" | "always_ask" | "session_ask" {

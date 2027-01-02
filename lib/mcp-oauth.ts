@@ -37,8 +37,8 @@ export type McpOAuthConfig = {
   tokenAuthMethod?: "none" | "client_secret_post" | "client_secret_basic";
 };
 type Pending = { userId: string; connectionId: string; verifier: string; redirectUri: string; expiresAt: number };
-/** Checks that a URL is one this account may reach (the MCP network rules); set by lib/mcp.ts. */
-type NetworkGuard = (userId: string, url: string) => Promise<void>;
+/** A fetch that only reaches what this account may reach (the MCP network rules); set by lib/mcp.ts. */
+type NetworkGuard = (userId: string) => typeof fetch;
 type OAuthState = { pending: Map<string, Pending>; refreshing: Map<string, Promise<string>>; guard?: NetworkGuard };
 declare global { var neuralMcpOAuth: OAuthState | undefined; }
 const state: OAuthState = globalThis.neuralMcpOAuth ??= { pending: new Map(), refreshing: new Map() };
@@ -73,8 +73,9 @@ function saveTokens(connectionId: string, config: McpOAuthConfig, tokens: { acce
 
 /** A fetch to an OAuth endpoint: checked against the account's network rules, no redirects, bounded in time. */
 async function oauthFetch(userId: string, url: string, init: RequestInit = {}) {
-  await state.guard?.(userId, url);
-  return fetch(url, { ...init, redirect: "error", signal: AbortSignal.timeout(FETCH_MS), headers: { Accept: "application/json", ...init.headers } });
+  const send = state.guard?.(userId);
+  if (!send) throw new Error("The network rules for MCP sign-in are not set.");
+  return send(url, { ...init, signal: AbortSignal.timeout(FETCH_MS), headers: { Accept: "application/json", ...init.headers } });
 }
 
 const isLoopback = (host: string) => ["localhost", "127.0.0.1", "[::1]", "::1"].includes(host);

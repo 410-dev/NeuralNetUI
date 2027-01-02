@@ -13,15 +13,14 @@ import { dataDir } from "./database.ts";
  */
 export const toolsDir = path.join(dataDir, "tools");
 
-export type ExecutableOs = "linux" | "darwin" | "win32";
+export type ExecutableOs = "linux" | "darwin";
 export type ExecutableArch = "x64" | "arm64" | "ia32" | "arm" | "unknown";
 export type ExecutableTarget = { os: ExecutableOs; archs: ExecutableArch[] };
 
 const ELF_MACHINES: Record<number, ExecutableArch> = { 0x3e: "x64", 0xb7: "arm64", 0x03: "ia32", 0x28: "arm" };
 const MACHO_CPUS: Record<number, ExecutableArch> = { 0x01000007: "x64", 0x0100000c: "arm64", 0x07: "ia32", 0x0c: "arm" };
-const PE_MACHINES: Record<number, ExecutableArch> = { 0x8664: "x64", 0xaa64: "arm64", 0x014c: "ia32", 0x01c4: "arm" };
 
-/** Reads the executable header (ELF, Mach-O including universal binaries, or PE). Undefined when it is not one. */
+/** Reads the executable header (ELF, or Mach-O including universal binaries). Undefined when it is not one. */
 export function executableTarget(header: Buffer): ExecutableTarget | undefined {
   if (header.length >= 20 && header.readUInt32BE(0) === 0x7f454c46) {
     const little = header[5] !== 2;
@@ -38,12 +37,6 @@ export function executableTarget(header: Buffer): ExecutableTarget | undefined {
         const archs = Array.from({ length: count }, (_, index) => MACHO_CPUS[header.readInt32BE(8 + index * 20)] || "unknown");
         return { os: "darwin", archs };
       }
-    }
-  }
-  if (header.length >= 0x40 && header.toString("latin1", 0, 2) === "MZ") {
-    const offset = header.readUInt32LE(0x3c);
-    if (offset + 6 <= header.length && header.toString("latin1", offset, offset + 4) === "PE\0\0") {
-      return { os: "win32", archs: [PE_MACHINES[header.readUInt16LE(offset + 4)] || "unknown"] };
     }
   }
   return undefined;
@@ -68,8 +61,6 @@ export async function readExecutableTarget(file: string) {
     return executableTarget(header.subarray(0, bytesRead));
   } finally { await handle.close(); }
 }
-
-export const executableName = (name: string) => process.platform === "win32" ? `${name}.exe` : name;
 
 /**
  * Streams an uploaded executable to a temporary file next to its destination, checks its header against this server
@@ -103,7 +94,7 @@ export type RunResult = { code: number | null; stdout: string; stderr: string };
 export function runExecutable(file: string, args: string[], options: { timeoutMs?: number; signal?: AbortSignal; env?: NodeJS.ProcessEnv; maxOutput?: number } = {}): Promise<RunResult> {
   const maxOutput = options.maxOutput ?? 1024 * 1024;
   return new Promise((resolve, reject) => {
-    const child = spawn(file, args, { env: options.env ?? process.env, stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    const child = spawn(file, args, { env: options.env ?? process.env, stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "", stderr = "", settled = false;
     const finish = (error?: Error, code: number | null = null) => {
       if (settled) return; settled = true; clearTimeout(timer); options.signal?.removeEventListener("abort", abort);

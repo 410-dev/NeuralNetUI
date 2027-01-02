@@ -1,3 +1,5 @@
+import { CLIENT_ADDRESS_HEADER } from "./server-gate.ts";
+
 /**
  * Limits password guessing: five wrong passwords for an account from one address lock that pair for ten minutes, and
  * more from many addresses lock the account's sign-in as a whole. Kept in memory; a restart clears it.
@@ -12,9 +14,13 @@ export class LoginLimitError extends Error {
 declare global { var neuralLoginFailures: Map<string, number[]> | undefined; }
 const failures = (): Map<string, number[]> => globalThis.neuralLoginFailures ??= new Map();
 
-/** The address a request comes from, as the proxy in front of us (Cloudflare, or another) reports it. */
+/** The address lib/server-gate.ts decided on. An IPv6 customer owns a whole /64, so that is what counts. */
 export function clientAddress(request: Request) {
-  return (request.headers.get("cf-connecting-ip") || request.headers.get("x-forwarded-for")?.split(",")[0] || "").trim().slice(0, 64) || "direct";
+  const address = request.headers.get(CLIENT_ADDRESS_HEADER) || "direct";
+  if (!address.includes(":")) return address;
+  const [head, tail] = address.split("::");
+  const groups = head.split(":").filter(Boolean), rest = tail === undefined ? [] : tail.split(":").filter(Boolean);
+  return [...groups, ...Array(Math.max(0, 8 - groups.length - rest.length)).fill("0"), ...rest].slice(0, 4).join(":");
 }
 const keysFor = (username: string, address: string): Array<[string, number]> => { const name = username.trim().toLowerCase().slice(0, 100); return [[`pair:${name}|${address}`, MAX_LOGIN_FAILURES], [`account:${name}`, MAX_PER_ACCOUNT], [`address:${address}`, MAX_PER_ADDRESS]]; };
 const recent = (key: string, now: number) => (failures().get(key) || []).filter(at => now - at < WINDOW_MS);

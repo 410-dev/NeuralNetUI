@@ -24,8 +24,6 @@
 | `app/api/` | 서버 라우트 핸들러 |
 | `lib/` | 도메인 로직과 단위 테스트(`*.test.ts`) |
 | `scripts/` | 서버 부트스트랩, Python 헬퍼, 통합 검증 스크립트 |
-| `installer/` | Windows MSI 빌드(WiX 5), 서비스·트레이 호스트 |
-| `native/` | 네이티브 클라이언트 실험 코드 |
 | `deploy/` | systemd 유닛 예시 |
 | `docs/` | 문서와 릴리스 감사 기록 |
 | `design/` | 프론트엔드 디자인 언어 규칙 |

@@ -46,7 +46,7 @@ mock.listen(0, '127.0.0.1'); await once(mock, 'listening');
 const reserve = http.createServer(); reserve.listen(0, '127.0.0.1'); await once(reserve, 'listening');
 const port = reserve.address().port; await new Promise(resolve => reserve.close(resolve));
 const data = await mkdtemp(path.join(os.tmpdir(), 'neuralnetui-beta4-'));
-const child = spawn(process.execPath, ['node_modules/next/dist/bin/next', 'start', '--hostname', '127.0.0.1', '--port', String(port)], { cwd: process.cwd(), windowsHide: true, env: { ...process.env, NEURAL_CHAT_DATA_DIR: data, NEURAL_CHAT_DB_PATH: path.join(data, 'qa.sqlite3') }, stdio: ['ignore', 'pipe', 'pipe'] });
+const child = spawn(process.execPath, ['node_modules/next/dist/bin/next', 'start', '--hostname', '127.0.0.1', '--port', String(port)], { cwd: process.cwd(), env: { ...process.env, NEURAL_CHAT_DATA_DIR: data, NEURAL_CHAT_DB_PATH: path.join(data, 'qa.sqlite3') }, stdio: ['ignore', 'pipe', 'pipe'] });
 let logs = ''; child.stdout.on('data', chunk => { logs = (logs + chunk).slice(-8000); }); child.stderr.on('data', chunk => { logs = (logs + chunk).slice(-8000); });
 const root = `http://127.0.0.1:${port}`; let cookie = '';
 async function api(route, method = 'GET', body) { return fetch(root + route, { method, headers: { 'Content-Type': 'application/json', ...(cookie ? { cookie } : {}) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: AbortSignal.timeout(180000) }); }

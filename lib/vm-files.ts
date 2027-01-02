@@ -31,7 +31,7 @@ export async function runVmFileTool(userId: string, name: string, args: Record<s
     const folder = saveTarget(userId, session.folder);
     const limit = remainingStorageBytes(userId);
     if (limit <= 0) throw new Error("Private storage is full.");
-    const response = await vmFetch(vm)(`${base}/files?path=${encodeURIComponent(source)}`, { headers: vmHeaders(vm), signal });
+    const response = await vmFetch(vm, Infinity)(`${base}/files?path=${encodeURIComponent(source)}`, { headers: vmHeaders(vm), signal });
     if (!response.ok || !response.body) throw new Error((await response.text().catch(() => "")) || `The virtual computer answered ${response.status}.`);
     const size = Number(response.headers.get("content-length") || 0);
     if (size > limit) throw new Error(`The file (${formatBytes(size)}) is larger than the ${formatBytes(limit)} left in private storage.`);

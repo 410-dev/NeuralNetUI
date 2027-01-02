@@ -7,7 +7,7 @@ NeuralNetUI의 설치, 설정, 기능, 운영 문서를 모아둔 곳입니다. 
 | 문서 | 내용 |
 | --- | --- |
 | [시작하기](getting-started.md) | 요구 사항, 소스 실행, 간편 호스팅, 최초 설정 절차 |
-| [배포](deployment.md) | Windows MSI, Docker, LXC/systemd 배포와 업데이트 |
+| [배포](deployment.md) | Docker, LXC/systemd 배포와 업데이트 |
 | [설정 파일과 환경 변수](configuration.md) | `app-config.json`, 환경 변수, 데이터 저장 위치, 설정의 적용 범위 |
 | [운영과 백업](operations.md) | 회귀 검증, 백업/복원, 업그레이드, 문제 해결 |
 | [아키텍처](architecture.md) | 기술 스택, 디렉터리 구조, 데이터베이스 스키마, API 라우트 |
@@ -31,7 +31,7 @@ NeuralNetUI의 설치, 설정, 기능, 운영 문서를 모아둔 곳입니다. 
 | --- | --- |
 | [설정 레퍼런스](settings-reference.md) | 설정 화면의 모든 항목, 허용 범위, 기본값, 필요한 권한 |
 | [변경 이력](../Changelogs.md) | 릴리스별 변경 요약 |
-| [릴리스 감사 기록](audits/) | 릴리스별 검증 기록과 MSI 해시 |
+| [릴리스 감사 기록](audits/) | 릴리스별 검증 기록 |
 | [디자인 가이드](../design/MASTER.md) | 프론트엔드 디자인 언어 규칙 |
 
 ## 설계 문서

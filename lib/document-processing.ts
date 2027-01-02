@@ -107,9 +107,8 @@ export function assertUploadSignature(buffer: Buffer, mimeType: string) {
 }
 
 function pythonInterpreter() {
-  const virtualEnvPython = path.join(process.cwd(), ".python", process.platform === "win32" ? "Scripts/python.exe" : "bin/python");
-  const embeddedPython = path.join(process.cwd(), ".python", "python.exe");
-  return process.env.NEURAL_CHAT_PYTHON || (existsSync(virtualEnvPython) ? virtualEnvPython : existsSync(embeddedPython) ? embeddedPython : process.platform === "win32" ? "python" : "python3");
+  const virtualEnvPython = path.join(process.cwd(), ".python", "bin", "python");
+  return process.env.NEURAL_CHAT_PYTHON || (existsSync(virtualEnvPython) ? virtualEnvPython : "python3");
 }
 
 async function runPdfProcessor(filePath: string, settings: ToolSettings, renderDirectory?: string, signal?: AbortSignal): Promise<PdfExtraction> {
@@ -118,7 +117,7 @@ async function runPdfProcessor(filePath: string, settings: ToolSettings, renderD
   const args = [script, filePath, "--max-pages", String(settings.pdfPageLimit), "--max-chars", String(settings.pdfTextCharacterLimit)];
   if (renderDirectory) args.push("--render-dir", renderDirectory, "--max-render-pages", String(settings.pdfVisionPageLimit));
   return new Promise((resolve, reject) => {
-    const child = spawn(pythonInterpreter(), args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    const child = spawn(pythonInterpreter(), args, { stdio: ["ignore", "pipe", "pipe"] });
     const stdout: Buffer[] = []; const stderr: Buffer[] = []; let outputSize = 0; let settled = false;
     const outputLimit = settings.pdfTextCharacterLimit * 4 + 250_000;
     const abort = () => { child.kill(); finish(signal?.reason instanceof Error ? signal.reason : new DOMException("The operation was aborted.", "AbortError")); };

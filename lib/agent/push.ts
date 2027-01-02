@@ -1,6 +1,11 @@
+import { Agent } from "node:https";
 import webpush from "web-push";
 import { db } from "../database";
+import { assertOutboundUrl, guardedLookup } from "../net/outbound";
 import { sendFcm } from "./fcm";
+
+/** Push services are on the public internet; an address a browser did not give us must not lead into our network. */
+const publicOnly = new Agent({ lookup: guardedLookup(false) });
 
 /**
  * Web Push for the agent. The server's VAPID key pair is created once and kept in the database. A message goes to
@@ -31,6 +36,7 @@ export function savePushSubscription(userId: string, input: { endpoint?: unknown
   const endpoint = typeof input.endpoint === "string" ? input.endpoint : "";
   const p256dh = typeof input.keys?.p256dh === "string" ? input.keys.p256dh : "", auth = typeof input.keys?.auth === "string" ? input.keys.auth : "";
   if (!/^https:\/\//.test(endpoint) || endpoint.length > 2000 || !p256dh || !auth) throw Object.assign(new Error("Invalid push subscription."), { status: 400 });
+  try { assertOutboundUrl(endpoint, false); } catch { throw Object.assign(new Error("Invalid push subscription."), { status: 400 }); }
   db.prepare(`INSERT INTO push_subscriptions(endpoint, user_id, p256dh, auth, user_agent, created_at) VALUES (?, ?, ?, ?, ?, ?)
     ON CONFLICT(endpoint) DO UPDATE SET user_id = excluded.user_id, p256dh = excluded.p256dh, auth = excluded.auth, user_agent = excluded.user_agent`)
     .run(endpoint, userId, p256dh, auth, userAgent?.slice(0, 300) ?? null, new Date().toISOString());
@@ -87,7 +93,7 @@ export async function pushToUser(userId: string, payload: Payload): Promise<Push
   });
   const webResults = rows.map(async (row): Promise<PushResult> => {
     try {
-      const sent = await webpush.sendNotification({ endpoint: row.endpoint, keys: { p256dh: row.p256dh, auth: row.auth } }, body, { vapidDetails: { subject: pushSubject(), publicKey: keys.publicKey, privateKey: keys.privateKey }, TTL: 3600, urgency: "high" });
+      const sent = await webpush.sendNotification({ endpoint: row.endpoint, keys: { p256dh: row.p256dh, auth: row.auth } }, body, { vapidDetails: { subject: pushSubject(), publicKey: keys.publicKey, privateKey: keys.privateKey }, TTL: 3600, urgency: "high", agent: publicOnly, timeout: 15_000 });
       db.prepare("UPDATE push_subscriptions SET last_used_at = ? WHERE endpoint = ?").run(new Date().toISOString(), row.endpoint);
       return { endpoint: new URL(row.endpoint).host, ok: true, status: sent.statusCode };
     } catch (error) {

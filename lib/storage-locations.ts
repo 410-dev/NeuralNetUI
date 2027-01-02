@@ -87,7 +87,7 @@ function moveUploads(dataDir: string, folder: string, locations: StorageLocation
   if (isLink(link)) { unlinkSync(link); leftover = current; }
   else if (existsSync(link)) { leftover = `${link}.moved-${stampNow()}`; renameSync(link, leftover); }
   if (home) { renameSync(destination, link); delete locations.uploads; }
-  else { symlinkSync(target, link, process.platform === "win32" ? "junction" : "dir"); locations.uploads = target; }
+  else { symlinkSync(target, link, "dir"); locations.uploads = target; }
   if (leftover) locations.leftovers = [...(locations.leftovers || []), leftover];
 }
 

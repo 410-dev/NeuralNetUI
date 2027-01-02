@@ -8,7 +8,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { recordedCall } from "./computer-calls.ts";
 import { vmBaseUrl, vmConnection, vmFetch, vmHeaders, type VmConnection } from "./vm.ts";
 import { dataDir } from "./database.ts";
-import { executableName, fileExists, readExecutableTarget, runExecutable, targetMatchesHost, toolsDir, describeTarget, hostTarget } from "./managed-binaries.ts";
+import { fileExists, readExecutableTarget, runExecutable, targetMatchesHost, toolsDir, describeTarget, hostTarget } from "./managed-binaries.ts";
 import { remainingStorageBytes, saveHostFile } from "./uploads.ts";
 import type { FolderTarget } from "./drive-tree.ts";
 
@@ -28,7 +28,7 @@ export const MAX_OBSCURA_BINARY_BYTES = 512 * 1024 * 1024;
 
 export const obscuraDir = path.join(toolsDir, "obscura");
 const profilesDir = path.join(dataDir, "browser-profiles");
-export const obscuraBinaryPath = (kind: ObscuraBinaryKind) => path.join(obscuraDir, executableName(kind));
+export const obscuraBinaryPath = (kind: ObscuraBinaryKind) => path.join(obscuraDir, kind);
 
 export type ObscuraSettings = { render: boolean; stealth: boolean; idleMinutes: number; maxSessions: number };
 export type ObscuraBinaryStatus = { kind: ObscuraBinaryKind; installed: boolean; size?: number; updatedAt?: string; target?: string; matchesHost?: boolean };
@@ -279,7 +279,7 @@ export async function downloadWithObscura(input: { userId: string; conversationI
     await fs.cp(obscuraProfileDir(input.userId, input.conversationId), profile, { recursive: true }).catch(() => fs.mkdir(profile, { recursive: true }));
     const args = [...globalArgs(input.settings), "fetch", url.toString(), "--dump", "original", "--quiet", "--storage-dir", profile, "--timeout", String(input.timeoutSeconds ?? 60)];
     const size = await new Promise<number>((resolve, reject) => {
-      const child = spawn(obscuraBinaryPath("obscura"), args, { cwd: obscuraDir, stdio: ["ignore", "pipe", "pipe"], windowsHide: true, env: { ...process.env, RUST_LOG: "error" } });
+      const child = spawn(obscuraBinaryPath("obscura"), args, { cwd: obscuraDir, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, RUST_LOG: "error" } });
       const file = createWriteStream(output, { mode: 0o600 });
       let received = 0, stderr = "", failure: Error | undefined, reported = 0;
       const stop = (error: Error) => { if (!failure) { failure = error; child.kill("SIGKILL"); } };
@@ -318,7 +318,7 @@ async function downloadThroughVm(vm: VmConnection, input: { userId: string; conv
   const output = path.join(work, "download.bin");
   await fs.mkdir(work, { recursive: true, mode: 0o700 });
   try {
-    const response = await vmFetch(vm)(`${vmBaseUrl(vm.url)}/browser-download?session=${encodeURIComponent(safeSegment(input.conversationId))}&url=${encodeURIComponent(url.toString())}`, { headers: vmHeaders(vm), signal: input.signal });
+    const response = await vmFetch(vm, Infinity)(`${vmBaseUrl(vm.url)}/browser-download?session=${encodeURIComponent(safeSegment(input.conversationId))}&url=${encodeURIComponent(url.toString())}`, { headers: vmHeaders(vm), signal: input.signal });
     if (!response.ok || !response.body) throw new Error((await response.text().catch(() => "")) || `The virtual computer answered ${response.status}.`);
     const file = createWriteStream(output, { mode: 0o600 });
     const reader = response.body.getReader(); let received = 0, reported = 0;

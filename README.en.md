@@ -23,7 +23,7 @@ A self-hosted chat UI for working with local and remote OpenAI-compatible infere
 | **Multiple users** | Three roles, data isolation, audit permission, workspace defaults |
 | **Backup and restore** | Highly compressed per-user 7z images, sequential version upgrades, merge or replace restore, administrator data images |
 | **Plans and limits** | Model access, MCP usage and registration counts, HTML artifact execution policy, plan duplication, multiple time windows, model weights, storage, reset credits |
-| **Deployment** | Hosting scripts, Windows MSI service, Docker, LXC/systemd |
+| **Deployment** | Hosting scripts, Docker, LXC/systemd |
 
 ## Quick start
 
@@ -40,10 +40,6 @@ Open `http://localhost:3000`.
 
 With Node.js 22 or later and Python 3 installed, a single script installs dependencies, builds for production and starts the server.
 
-```bat
-host-windows.bat
-```
-
 ```bash
 chmod +x host-linux.sh
 ./host-linux.sh
@@ -53,20 +49,12 @@ Add `--rebuild` after updating the source, or `--check` to check the status with
 
 ### Docker
 
-```bat
-deploy-docker-windows.bat
-```
-
 ```bash
 chmod +x deploy-docker-linux.sh
 ./deploy-docker-linux.sh
 ```
 
 To run on Linux Docker Engine alongside a relay server bound only to the host's `localhost`, use the [netsync Docker deployment](docs/deployment.md#linux-netsync-docker).
-
-### Windows installer
-
-The MSI installs Node.js, Python, a Windows service and a tray app together, and starts automatically at boot. See the [deployment guide](docs/deployment.md#windows-msi) for details.
 
 ## First run
 
@@ -83,7 +71,7 @@ The documentation is written in Korean.
 | Document | Contents |
 | --- | --- |
 | [Getting started](docs/getting-started.md) | Requirements, installation, initial setup |
-| [Deployment](docs/deployment.md) | MSI, Docker, LXC/systemd, updates |
+| [Deployment](docs/deployment.md) | Docker, LXC/systemd, updates |
 | [Configuration file and environment variables](docs/configuration.md) | `app-config.json`, environment variables, data locations |
 | [Chat](docs/features/chat.md) | Branches, attachments, rendering, search, export |
 | [Models and connections](docs/features/models.md) | Drivers, custom models, residency management |
@@ -117,7 +105,6 @@ Frontend design rules follow [`design/MASTER.md`](design/MASTER.md).
 app/        Pages, UI, API routes
 lib/        Domain logic and unit tests
 scripts/    Server bootstrap, Python helpers, integration checks
-installer/  Windows MSI build and service/tray host
 deploy/     Example systemd unit
 docs/       Documentation and release audit records
 design/     Design language rules

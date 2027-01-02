@@ -34,7 +34,7 @@ const root = `http://127.0.0.1:${port}`;
 const appDir = process.env.BETA17_APP_DIR ? path.resolve(process.env.BETA17_APP_DIR) : process.cwd();
 const staged = Boolean(process.env.BETA17_APP_DIR);
 const runtime = process.env.BETA17_NODE || process.execPath;
-const server = spawn(runtime, staged ? ["server.js"] : ["scripts/start-server.mjs", "start"], { cwd: appDir, windowsHide: true, env: { ...process.env, HOSTNAME: "127.0.0.1", PORT: String(port), NEURAL_CHAT_DATA_DIR: data, NEURAL_CHAT_DB_PATH: path.join(data, "qa.sqlite3") }, stdio: ["ignore", "pipe", "pipe"] });
+const server = spawn(runtime, staged ? ["server.js"] : ["scripts/start-server.mjs", "start"], { cwd: appDir, env: { ...process.env, HOSTNAME: "127.0.0.1", PORT: String(port), NEURAL_CHAT_DATA_DIR: data, NEURAL_CHAT_DB_PATH: path.join(data, "qa.sqlite3") }, stdio: ["ignore", "pipe", "pipe"] });
 let logs = "", cookie = "", browser;
 server.stdout.on("data", chunk => logs = (logs + chunk).slice(-12000));
 server.stderr.on("data", chunk => logs = (logs + chunk).slice(-12000));

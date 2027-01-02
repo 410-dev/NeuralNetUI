@@ -1,10 +1,9 @@
 import { spawn } from "node:child_process";
-import { lookup } from "node:dns/promises";
-import { isIP } from "node:net";
 import path from "node:path";
 import { existsSync, promises as fs } from "node:fs";
 import os from "node:os";
 import { classifyDocument, cleanupTemporaryDocuments, decodeTextDocument, pdfModelContent, sniffDocument, sniffRasterMimeType, type ModelContentPart } from "./document-processing.ts";
+import { OutboundError, outboundFetch } from "./net/outbound.ts";
 import { pageVisitHeaders } from "./page-visit-request.ts";
 import type { ToolSettings } from "./types.ts";
 
@@ -81,25 +80,6 @@ export function toolDefinitions(enabled: EnabledWebTools, settings: ToolSettings
   return tools;
 }
 
-function privateAddress(address: string) {
-  const normalized = address.toLowerCase().split("%")[0];
-  if (isIP(normalized) === 4) {
-    const parts = normalized.split(".").map(Number);
-    return parts[0] === 10 || parts[0] === 127 || parts[0] === 0 || parts[0] === 169 && parts[1] === 254 ||
-      parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31 || parts[0] === 192 && parts[1] === 168 || parts[0] >= 224;
-  }
-  return normalized === "::1" || normalized === "::" || normalized.startsWith("fc") || normalized.startsWith("fd") || normalized.startsWith("fe8") || normalized.startsWith("fe9") || normalized.startsWith("fea") || normalized.startsWith("feb") || normalized.startsWith("::ffff:127.") || normalized.startsWith("::ffff:10.") || normalized.startsWith("::ffff:192.168.");
-}
-
-async function assertPublicUrl(raw: string) {
-  const url = new URL(raw);
-  if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("Only HTTP(S) pages can be visited.");
-  if (url.username || url.password) throw new Error("Credential-bearing URLs are not allowed.");
-  const addresses = await lookup(url.hostname, { all: true });
-  if (!addresses.length || addresses.some(({ address }) => privateAddress(address))) throw new Error("Private or local network pages cannot be visited.");
-  return url;
-}
-
 function timedSignal(signal: AbortSignal | undefined, milliseconds: number) {
   const timeout = AbortSignal.timeout(milliseconds);
   return signal ? AbortSignal.any([signal, timeout]) : timeout;
@@ -137,13 +117,12 @@ function cleanHtml(html: string, characterLimit: number) {
 export async function internetSearch(query: string, maxResults = 5, signal?: AbortSignal) {
   signal?.throwIfAborted();
   const normalized = query.trim().slice(0, 300); if (!normalized) throw new Error("Search query is empty.");
-  const virtualEnvPython = path.join(process.cwd(), ".python", process.platform === "win32" ? "Scripts/python.exe" : "bin/python");
-  const embeddedPython = path.join(process.cwd(), ".python", "python.exe");
-  const interpreter = process.env.NEURAL_CHAT_PYTHON || (existsSync(virtualEnvPython) ? virtualEnvPython : existsSync(embeddedPython) ? embeddedPython : process.platform === "win32" ? "python" : "python3");
+  const virtualEnvPython = path.join(process.cwd(), ".python", "bin", "python");
+  const interpreter = process.env.NEURAL_CHAT_PYTHON || (existsSync(virtualEnvPython) ? virtualEnvPython : "python3");
   const script = path.join(process.cwd(), "scripts", "ddgs-search.py");
   const payload = JSON.stringify({ query: normalized, max_results: Math.max(1, Math.min(10, maxResults)) });
   return new Promise((resolve, reject) => {
-    const child = spawn(interpreter, [script], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+    const child = spawn(interpreter, [script], { stdio: ["pipe", "pipe", "pipe"] });
     const stdout: Buffer[] = []; const stderr: Buffer[] = [];
     let settled = false;
     const finish = (error?: unknown, value?: unknown) => { if (settled) return; settled = true; clearTimeout(timer); signal?.removeEventListener("abort", abort); error ? reject(error) : resolve(value); };
@@ -202,12 +181,15 @@ async function downloadPdf(response: Response, limit: number, signal?: AbortSign
 export async function visitPage(rawUrl: string, settings: ToolSettings, signal?: AbortSignal): Promise<WebToolExecution> {
   signal?.throwIfAborted();
   await cleanupTemporaryDocuments(settings);
-  let url = await assertPublicUrl(rawUrl); let response: Response | undefined;
+  let url = new URL(rawUrl); let response: Response | undefined;
+  // Pages are for the public web only, whoever asks. Each part reads the body under its own limit.
+  const send = outboundFetch({ allowPrivate: false, maxBytes: Infinity });
   for (let redirects = 0; redirects <= 4; redirects += 1) {
-    response = await fetch(url, { redirect: "manual", signal: timedSignal(signal, 15_000), headers: pageVisitHeaders() });
+    response = await send(url, { redirect: "manual", signal: timedSignal(signal, 15_000), headers: pageVisitHeaders() }).catch(error => { throw error instanceof OutboundError && error.reason !== "scheme" ? new Error("Private or local network pages cannot be visited.") : error; });
     if (![301, 302, 303, 307, 308].includes(response.status)) break;
     const location = response.headers.get("location"); if (!location) break;
-    url = await assertPublicUrl(new URL(location, url).toString());
+    await response.body?.cancel().catch(() => undefined);
+    url = new URL(location, url);
   }
   if (!response?.ok) throw new Error(`Page responded with ${response?.status || "an error"}.`);
   const contentType = response.headers.get("content-type") || "";

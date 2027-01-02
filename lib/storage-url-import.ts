@@ -1,9 +1,8 @@
-import { lookup } from "node:dns/promises";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { sniffRasterMimeType } from "./document-processing.ts";
-import { classifyMcpAddress } from "./mcp-utils.ts";
+import { OutboundError, outboundFetch } from "./net/outbound.ts";
 import { saveHostFile } from "./uploads.ts";
 import type { FolderTarget } from "./drive-tree.ts";
 
@@ -13,21 +12,10 @@ const RASTER_EXTENSIONS: Record<string, string> = { "image/png":".png", "image/j
 
 export type UrlImportOptions = { name?: string; limitBytes: number; allowPrivateNetwork: boolean; signal?: AbortSignal; folder?: FolderTarget };
 
-/**
- * Check a download target. Link-local, reserved and IPv4-mapped addresses are always refused;
- * loopback and private LAN addresses are reachable only for accounts allowed to use them, because
- * self-hosted tool servers often return URLs on the same internal network.
- */
-async function assertDownloadTarget(raw: string, allowPrivateNetwork: boolean) {
-  const url = new URL(raw);
-  if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("Only HTTP(S) URLs can be saved.");
-  if (url.username || url.password) throw new Error("Credential-bearing URLs are not allowed.");
-  const addresses = await lookup(url.hostname.replace(/^\[|\]$/g, ""), { all: true });
-  if (!addresses.length) throw new Error("The URL host could not be resolved.");
-  const classes = addresses.map(item => classifyMcpAddress(item.address));
-  if (classes.includes("blocked")) throw new Error("Link-local or reserved addresses cannot be downloaded.");
-  if (classes.includes("private") && !allowPrivateNetwork) throw new Error("Private or local network URLs can be saved only by administrator accounts.");
-  return url;
+/** Self-hosted tool servers often return URLs on the same internal network, so administrators may save those. */
+function refusalMessage(error: unknown): unknown {
+  if (!(error instanceof OutboundError)) return error;
+  return error.reason === "private" ? new Error("Private or local network URLs can be saved only by administrator accounts.") : error.reason === "blocked" ? new Error("Link-local or reserved addresses cannot be downloaded.") : error;
 }
 
 function limitError(limit: number) { return new Error(`The file exceeds the configured ${Math.round(limit / 1024 / 1024 * 100) / 100} MB download limit.`); }
@@ -44,16 +32,17 @@ function responseFilename(response: Response, url: URL) {
 /** Stream an HTTP(S) file into the owner's retained private storage and return chat-ready Markdown. */
 export async function importUrlToStorage(rawUrl: string, userId: string, options: UrlImportOptions) {
   const signal = options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS)]) : AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS);
-  let url = await assertDownloadTarget(rawUrl, options.allowPrivateNetwork);
+  const send = outboundFetch({ allowPrivate: options.allowPrivateNetwork, maxBytes: Infinity });
+  let url = new URL(rawUrl);
   let response: Response | undefined;
   for (let redirects = 0; ; redirects += 1) {
-    response = await fetch(url, { redirect: "manual", signal, headers: { accept: "*/*" } });
+    response = await send(url, { redirect: "manual", signal, headers: { accept: "*/*" } }).catch(error => { throw refusalMessage(error); });
     if (![301, 302, 303, 307, 308].includes(response.status)) break;
     const location = response.headers.get("location");
     await response.body?.cancel().catch(() => undefined);
     if (!location) throw new Error("The URL redirected without a location.");
     if (redirects >= MAX_REDIRECTS) throw new Error("The URL redirected too many times.");
-    url = await assertDownloadTarget(new URL(location, url).toString(), options.allowPrivateNetwork);
+    url = new URL(location, url);
   }
   if (!response.ok) { await response.body?.cancel().catch(() => undefined); throw new Error(`The URL responded with ${response.status}.`); }
   const declared = Number(response.headers.get("content-length"));

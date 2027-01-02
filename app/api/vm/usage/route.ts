@@ -17,7 +17,7 @@ export async function GET(request: Request) {
     if (linked && !linked.online) return Response.json({ ...answer, online: false });
     if (linked?.outdated) return Response.json({ ...answer, online: true, outdated: true });
     try {
-      const response = await vmFetch(vm)(`${vmBaseUrl(vm.url)}/usage`, { headers: vmHeaders(vm), signal: AbortSignal.timeout(12_000) });
+      const response = await vmFetch(vm, 4 * 1024 * 1024)(`${vmBaseUrl(vm.url)}/usage`, { headers: vmHeaders(vm), signal: AbortSignal.timeout(12_000) });
       if (response.status === 404) { await response.body?.cancel(); return Response.json({ ...answer, online: true, outdated: true }); }
       if (!response.ok) return Response.json({ ...answer, online: true, error: `The computer answered ${response.status}.` });
       const usage = await response.json() as ComputerUsage;

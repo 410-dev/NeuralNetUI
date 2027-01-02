@@ -21,7 +21,7 @@ const mock=http.createServer(async(req,res)=>{
 mock.listen(0,'127.0.0.1');await once(mock,'listening');
 const data=await mkdtemp(path.join(os.tmpdir(),'neural-harness-'));
 const port=Number(process.env.HARNESS_TEST_PORT || 32197);const root=`http://127.0.0.1:${port}`;
-const child=spawn(process.execPath,['node_modules/next/dist/bin/next','start','--hostname','127.0.0.1','--port',String(port)],{env:{...process.env,NEURAL_CHAT_DATA_DIR:data,NEURAL_CHAT_DB_PATH:path.join(data,'test.sqlite3')},windowsHide:true,stdio:['ignore','pipe','pipe']});
+const child=spawn(process.execPath,['node_modules/next/dist/bin/next','start','--hostname','127.0.0.1','--port',String(port)],{env:{...process.env,NEURAL_CHAT_DATA_DIR:data,NEURAL_CHAT_DB_PATH:path.join(data,'test.sqlite3')},stdio:['ignore','pipe','pipe']});
 let logs='';child.stdout.on('data',c=>logs+=c);child.stderr.on('data',c=>logs+=c);
 let cookie='';
 async function api(route,method='GET',body){return fetch(root+route,{method,headers:{'Content-Type':'application/json',cookie},...(body?{body:JSON.stringify(body)}:{}),signal:AbortSignal.timeout(20000)});}

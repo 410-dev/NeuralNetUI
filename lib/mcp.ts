@@ -3,7 +3,6 @@ import { isLinked, vmCallerId, vmDefaultPolicy, vmFetch } from "./vm";
 import { ComputerError, removeComputer } from "./computers";
 import { isVmFileTool, runVmFileTool, VM_FILE_TOOLS } from "./vm-files";
 import { randomUUID } from "node:crypto";
-import { lookup } from "node:dns/promises";
 import { Client, StreamableHTTPClientTransport, type AuthProvider, type Tool } from "@modelcontextprotocol/client";
 import { z } from "zod";
 import { AuthError } from "./auth";
@@ -11,7 +10,9 @@ import { db } from "./database";
 import { checkReplacement, rememberRemoved, replaceTool } from "./toolbox";
 import type { McpAuthType, McpConnection, McpEntitlement, McpToolInfo, McpToolPolicy } from "./types";
 import type { ModelContentPart } from "./document-processing";
-import { classifyMcpAddress, describeMcpFailure, mcpStorageLink, mcpToolAlias, type McpStorageLink } from "./mcp-utils";
+import { mayReachPrivateNetwork } from "./net/accounts";
+import { assertOutboundHost, OutboundError, outboundFetch } from "./net/outbound";
+import { describeMcpFailure, mcpStorageLink, mcpToolAlias, type McpStorageLink } from "./mcp-utils";
 import { importStreamToStorage } from "./storage-chunk-upload";
 import { saveTarget, type FolderScope } from "./drive-tree";
 import { configureOAuthNetwork, McpOAuthError, oauthAccessToken, readOAuthConfig, type McpOAuthConfig } from "./mcp-oauth";
@@ -168,15 +169,16 @@ function requestSignal(signal?: AbortSignal, timeoutMs = CONNECTION_TIMEOUT_MS) 
   return signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs);
 }
 
-configureOAuthNetwork((userId, url) => assertNetworkTarget(userId, url));
-
-async function assertNetworkTarget(userId:string,rawUrl:string){
-  const url=new URL(rawUrl);if(!["http:","https:"].includes(url.protocol)||url.username||url.password)throw new AuthError("안전하지 않은 MCP URL입니다.",400);
-  const hostname=url.hostname.replace(/^\[|\]$/g,"");
-  const addresses=await lookup(hostname,{all:true});if(!addresses.length)throw new AuthError("MCP 서버 주소를 확인할 수 없습니다.",400);
-  const classes=addresses.map(item=>classifyMcpAddress(item.address));
-  if(classes.includes("blocked"))throw new AuthError("링크 로컬 또는 예약 주소에는 MCP를 연결할 수 없습니다.",403);
-  if(classes.includes("private")){const role=(db.prepare("SELECT role FROM users WHERE id=?").get(userId) as {role:string}|undefined)?.role;if(role!=="admin"&&role!=="superadmin")throw new AuthError("내부 네트워크 MCP 연결은 관리자 계정에서만 사용할 수 있습니다.",403);}
+/** Our own message for an address the account may not reach. */
+function networkRefusal(error: unknown): unknown {
+  if (!(error instanceof OutboundError)) return error;
+  if (error.reason === "blocked") return new AuthError("링크 로컬 또는 예약 주소에는 MCP를 연결할 수 없습니다.", 403);
+  if (error.reason === "private") return new AuthError("내부 네트워크 MCP 연결은 관리자 계정에서만 사용할 수 있습니다.", 403);
+  if (error.reason === "unresolved") return new AuthError("MCP 서버 주소를 확인할 수 없습니다.", 400);
+  return error.reason === "scheme" ? new AuthError("안전하지 않은 MCP URL입니다.", 400) : error;
+}
+async function assertNetworkTarget(userId: string, rawUrl: string) {
+  try { await assertOutboundHost(rawUrl, mayReachPrivateNetwork(userId)); } catch (error) { throw networkRefusal(error); }
 }
 
 /** The bearer token for a connection: OAuth connections signed in through NeuralNetUI renew theirs before it expires. */
@@ -184,9 +186,11 @@ function connectionToken(row: McpRow): Promise<string | undefined> {
   if (row.auth_type === "none") return Promise.resolve(undefined);
   return row.auth_type === "oauth" && row.oauth && row.id !== "test" ? oauthAccessToken(row.id) : Promise.resolve(row.credential || undefined);
 }
-function guardedFetchFor(userId: string): typeof fetch {
-  return async (input, init) => { const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url; await assertNetworkTarget(userId, url); return fetch(input, { ...init, redirect: "error" }); };
+function guardedFetchFor(userId: string, maxBytes?: number): typeof fetch {
+  const send = outboundFetch({ allowPrivate: mayReachPrivateNetwork(userId), maxBytes });
+  return async (input, init) => { try { return await send(input, init); } catch (error) { throw networkRefusal(error); } };
 }
+configureOAuthNetwork(userId => guardedFetchFor(userId, 1024 * 1024));
 
 /** The server's tools, through the stateless transport (Google's Workspace servers) or an MCP session. */
 async function listServerTools(row: McpRow, signal?: AbortSignal): Promise<Tool[]> {
@@ -384,8 +388,8 @@ async function saveLinkToStorage(row: McpRow, userId: string, link: McpStorageLi
   const headers: Record<string, string> = row.auth_type === "none" || !row.credential ? {} : { authorization: `Bearer ${row.credential}` };
   try {
     const folder = saveTarget(userId, scope);
-    await assertNetworkTarget(userId, link.url);
-    const response = await fetch(link.url, { headers, redirect: "error", ...(signal ? { signal } : {}) });
+    const send = guardedFetchFor(userId, Infinity);
+    const response = await send(link.url, { headers, ...(signal ? { signal } : {}) });
     if (!response.ok || !response.body) { await response.body?.cancel().catch(() => undefined); throw new Error(`The MCP server answered ${response.status} for the file.`); }
     let reported = 0;
     const stored = await importStreamToStorage({
@@ -393,7 +397,7 @@ async function saveLinkToStorage(row: McpRow, userId: string, link: McpStorageLi
       idleTimeoutMs: Math.max(60_000, toolTimeoutMs), ...(signal ? { signal } : {}),
       onProgress: received => { const now = Date.now(); if (now - reported < 1000 && received < link.size) return; reported = now; onProgress?.({ stage: "storage", progress: received, total: link.size, name: link.name }); },
     });
-    void fetch(link.url, { method: "DELETE", headers, redirect: "error" }).catch(() => undefined);
+    void send(link.url, { method: "DELETE", headers }).catch(() => undefined);
     const escaped = stored.name.replace(/([\\\]])/g, "\\$1");
     const markdown = `[${escaped}](${stored.url}?download=1)`;
     return {

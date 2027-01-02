@@ -72,7 +72,7 @@ setupDb.close();
 // ---- Server ------------------------------------------------------------------------------------
 const reserve = http.createServer(); reserve.listen(0, "127.0.0.1"); await once(reserve, "listening"); const port = reserve.address().port; await new Promise(resolve => reserve.close(resolve));
 const base = `http://127.0.0.1:${port}`, appDir = process.env.BACKUP_QA_APP_DIR ? path.resolve(process.env.BACKUP_QA_APP_DIR) : process.cwd();
-const server = spawn(process.env.BACKUP_QA_NODE || process.execPath, process.env.BACKUP_QA_APP_DIR ? ["server.js"] : ["scripts/start-server.mjs", "start"], { cwd: appDir, windowsHide: true, env: { ...process.env, HOSTNAME: "127.0.0.1", PORT: String(port), NEURAL_CHAT_DATA_DIR: data }, stdio: ["ignore", "pipe", "pipe"] });
+const server = spawn(process.env.BACKUP_QA_NODE || process.execPath, process.env.BACKUP_QA_APP_DIR ? ["server.js"] : ["scripts/start-server.mjs", "start"], { cwd: appDir, env: { ...process.env, HOSTNAME: "127.0.0.1", PORT: String(port), NEURAL_CHAT_DATA_DIR: data }, stdio: ["ignore", "pipe", "pipe"] });
 let logs = ""; server.stdout.on("data", chunk => logs += chunk); server.stderr.on("data", chunk => logs += chunk);
 const call = (who, route, method = "GET", body, headers = {}) => fetch(base + route, { method, headers: { cookie: cookies[who], "X-Backup-Credentials":encodeURIComponent(JSON.stringify(credentials[who])), ...(body !== undefined && !(body instanceof Uint8Array) ? { "Content-Type": "application/json" } : {}), ...headers }, body: body === undefined ? undefined : body instanceof Uint8Array ? body : JSON.stringify(body), signal: AbortSignal.timeout(300_000) });
 const json = async (who, route, method, body) => { const response = await call(who, route, method, body); const value = await response.json().catch(() => ({})); assert.ok(response.ok, `${method || "GET"} ${route}: ${response.status} ${JSON.stringify(value)}`); return value; };
@@ -206,7 +206,7 @@ try {
 
   // A fresh independent installation has different user IDs and no source database.
   const destination=path.join(root,"destination");const destinationPort=port+1;
-  const second=spawn(process.env.BACKUP_QA_NODE||process.execPath,process.env.BACKUP_QA_APP_DIR?["server.js"]:["scripts/start-server.mjs","start"],{cwd:appDir,windowsHide:true,env:{...process.env,HOSTNAME:"127.0.0.1",PORT:String(destinationPort),NEURAL_CHAT_DATA_DIR:destination},stdio:["ignore","pipe","pipe"]});
+  const second=spawn(process.env.BACKUP_QA_NODE||process.execPath,process.env.BACKUP_QA_APP_DIR?["server.js"]:["scripts/start-server.mjs","start"],{cwd:appDir,env:{...process.env,HOSTNAME:"127.0.0.1",PORT:String(destinationPort),NEURAL_CHAT_DATA_DIR:destination},stdio:["ignore","pipe","pipe"]});
   second.stdout.on("data",chunk=>logs+=chunk);second.stderr.on("data",chunk=>logs+=chunk);
   try{
     const url=`http://127.0.0.1:${destinationPort}`;for(let i=0;i<300;i++){try{if((await fetch(`${url}/api/auth/status`)).ok)break;}catch{}await delay(100);}

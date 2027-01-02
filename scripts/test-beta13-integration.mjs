@@ -20,7 +20,7 @@ const staged = Boolean(process.env.BETA13_APP_DIR);
 const runtime = process.env.BETA13_NODE || process.execPath;
 const server = spawn(runtime, staged ? ["server.js"] : ["scripts/start-server.mjs", "start"], {
   cwd: appDir,
-  windowsHide: true,
+ 
   env: { ...process.env, HOSTNAME: "127.0.0.1", PORT: String(port), NEURAL_CHAT_DATA_DIR: data, NEURAL_CHAT_DB_PATH: path.join(data, "qa.sqlite3") },
   stdio: ["ignore", "pipe", "pipe"],
 });

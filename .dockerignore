@@ -6,13 +6,8 @@ data
 .env
 .env.*
 !.env.example
-native
-installer/build
-installer/output
-.wix
 *.log
 tsconfig.tsbuildinfo
 mobile
 secrets
 disks
-data/storage-locations.json

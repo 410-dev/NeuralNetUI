@@ -16,7 +16,7 @@ const data = await mkdtemp(path.join(os.tmpdir(), "neural-beta9-"));
 const appDir = process.env.BETA9_APP_DIR ? path.resolve(process.env.BETA9_APP_DIR) : process.cwd();
 const staged = Boolean(process.env.BETA9_APP_DIR); const runtime = process.env.BETA9_NODE || process.execPath;
 const child = spawn(runtime, staged ? ["server.js"] : ["node_modules/next/dist/bin/next", "start", "--hostname", "127.0.0.1", "--port", String(port)], {
-  cwd: appDir, windowsHide: true,
+  cwd: appDir,
   env: { ...process.env, HOSTNAME: "127.0.0.1", PORT: String(port), NEURAL_CHAT_DATA_DIR: data, NEURAL_CHAT_DB_PATH: path.join(data, "qa.sqlite3") },
   stdio: ["ignore", "pipe", "pipe"],
 });

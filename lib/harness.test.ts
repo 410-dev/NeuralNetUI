@@ -114,8 +114,8 @@ test("executable headers are matched against the host", async () => {
   assert.deepEqual(executableTarget(elf), { os: "linux", archs: ["arm64"] });
   const macho = Buffer.alloc(32); macho.writeUInt32LE(0xfeedfacf, 0); macho.writeInt32LE(0x0100000c, 4);
   assert.deepEqual(executableTarget(macho), { os: "darwin", archs: ["arm64"] });
-  const pe = Buffer.alloc(0x100); pe.write("MZ", 0, "latin1"); pe.writeUInt32LE(0x80, 0x3c); pe.write("PE\0\0", 0x80, "latin1"); pe.writeUInt16LE(0x8664, 0x84);
-  assert.deepEqual(executableTarget(pe), { os: "win32", archs: ["x64"] });
+  const pe = Buffer.alloc(0x100); pe.write("MZ", 0, "latin1");
+  assert.equal(executableTarget(pe), undefined, "Windows programs are not accepted");
   assert.equal(executableTarget(Buffer.from("#!/bin/sh\necho hi\n")), undefined);
 });
 

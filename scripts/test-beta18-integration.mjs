@@ -32,7 +32,7 @@ const staged = Boolean(process.env.BETA18_APP_DIR);
 const runtime = process.env.BETA18_NODE || process.execPath;
 const dbPath = path.join(data, "qa.sqlite3");
 const sevenZip = path.join(process.cwd(), "node_modules", "7zip-bin", process.platform === "win32" ? path.join("win", process.arch, "7za.exe") : path.join(process.platform === "darwin" ? "mac" : "linux", process.arch, "7za"));
-const server = spawn(runtime, staged ? ["server.js"] : ["scripts/start-server.mjs", "start"], { cwd: appDir, windowsHide: true, env: { ...process.env, HOSTNAME: "127.0.0.1", PORT: String(port), NEURAL_CHAT_DATA_DIR: data, NEURAL_CHAT_DB_PATH: dbPath }, stdio: ["ignore", "pipe", "pipe"] });
+const server = spawn(runtime, staged ? ["server.js"] : ["scripts/start-server.mjs", "start"], { cwd: appDir, env: { ...process.env, HOSTNAME: "127.0.0.1", PORT: String(port), NEURAL_CHAT_DATA_DIR: data, NEURAL_CHAT_DB_PATH: dbPath }, stdio: ["ignore", "pipe", "pipe"] });
 let logs = "", cookie = "", browser;
 server.stdout.on("data", chunk => logs = (logs + chunk).slice(-12000));
 server.stderr.on("data", chunk => logs = (logs + chunk).slice(-12000));

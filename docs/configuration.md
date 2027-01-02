@@ -18,8 +18,7 @@ NeuralNetUI의 설정은 **적용 범위**에 따라 세 곳에 나뉘어 있습
 {
   "server": {
     "host": "0.0.0.0",
-    "port": 3000,
-    "accessMode": "lan-and-tailscale"
+    "port": 3000
   }
 }
 ```
@@ -28,9 +27,8 @@ NeuralNetUI의 설정은 **적용 범위**에 따라 세 곳에 나뉘어 있습
 | --- | --- | --- |
 | `server.host` | IP 주소 | 수신할 인터페이스. `0.0.0.0`은 모든 인터페이스 |
 | `server.port` | 포트 번호 | HTTP 수신 포트 |
-| `server.accessMode` | `lan` \| `tailscale` \| `lan-and-tailscale` | 원격 접속 허용 범위 |
 
-`accessMode`는 Windows MSI 서비스의 원격 접속 범위와 방화벽 규칙을 정합니다. 로컬 루프백 접속은 항상 허용되고, 허용 범위 밖의 인터넷 주소는 거부됩니다.
+접속 범위는 호스트 방화벽이나 `server.host`로 제한합니다. 예전 파일에 남아 있는 `server.accessMode`는 무시합니다.
 
 설정 파일을 바꾸지 않고 검증만 하려면:
 
@@ -48,7 +46,8 @@ node scripts/start-server.mjs --check
 | `NEURAL_CHAT_DATA_DIR` | `<앱 루트>/data` | DB·업로드가 저장될 디렉터리 |
 | `NEURAL_CHAT_DB_PATH` | `<데이터 디렉터리>/neural-chat.sqlite3` | DB 파일만 다른 위치에 둘 때 |
 | `NEURAL_CHAT_PYTHON` | 자동 탐지 | 검색·PDF 처리에 사용할 Python 실행 파일 |
-| `NEURAL_CHAT_WINDOWS_SERVICE` | — | Windows 서비스로 실행 중임을 알리는 내부 표시 |
+| `NEURAL_CHAT_SECRETS_DIR` | `<데이터 디렉터리>/secrets` | 백업에 넣지 않는 키를 두는 디렉터리 |
+| `NEURAL_CHAT_TRUSTED_PROXIES` | — | 접속자 주소를 대신 알려 줄 수 있는 프록시의 주소나 대역(쉼표로 구분). 같은 컴퓨터의 프록시는 항상 신뢰 |
 | `OPENAI_API_KEY` | — | OpenAI 드라이버 연결에 저장된 키가 없을 때의 대체 키 |
 | `GEMINI_API_KEY` (또는 `GOOGLE_API_KEY`) | — | Google 드라이버 연결에 저장된 키가 없을 때의 대체 키 |
 | `ANTHROPIC_API_KEY` | — | Anthropic 드라이버 연결에 저장된 키가 없을 때의 대체 키 |
@@ -74,7 +73,7 @@ data/
 
 ## 스키마 마이그레이션
 
-서버가 기동할 때 `schema_migrations` 테이블의 버전을 확인하고 필요한 마이그레이션만 순서대로 적용합니다. 현재 버전은 15이며, 전체 목록은 [아키텍처](architecture.md#데이터베이스)에 있습니다. 파일 기반 구버전 데이터(`data/config.json`, `data/conversations/*.json`, `data/uploads/*.json`)는 별도의 `storage_migrations` 기록으로 한 번만 이관되고 원본은 삭제되지 않습니다.
+서버가 기동할 때 `schema_migrations` 테이블의 버전을 확인하고 필요한 마이그레이션만 순서대로 적용합니다. 전체 목록은 [아키텍처](architecture.md#데이터베이스)에 있습니다. 파일 기반 구버전 데이터(`data/config.json`, `data/conversations/*.json`, `data/uploads/*.json`)는 별도의 `storage_migrations` 기록으로 한 번만 이관되고 원본은 삭제되지 않습니다.
 
 ## 설정 내보내기와 가져오기
 

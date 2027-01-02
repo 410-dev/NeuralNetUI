@@ -14,6 +14,8 @@ services:
       PORT: 3000
       NEURAL_CHAT_DATA_DIR: /app/data
       NEURAL_CHAT_SECRETS_DIR: /app/secrets
+      # Requests arrive from Docker's own gateway; a proxy there may say who the client is.
+      NEURAL_CHAT_TRUSTED_PROXIES: "${NEURAL_CHAT_TRUSTED_PROXIES:-172.16.0.0/12}"
     ports:
       - "${NEURAL_CHAT_PORT:-3000}:3000"
     volumes:

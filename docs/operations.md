@@ -81,9 +81,8 @@ SQLite와 로컬 업로드 파일을 쓰므로 **한 데이터 디렉터리를 �
 | --- | --- |
 | 소스 / 호스팅 스크립트 | 표준 출력 |
 | Docker | `docker compose logs -f neural-chat` |
-| Windows MSI | `%ProgramData%\Neural Chat\data` |
 | systemd | `journalctl -u neural-chat -f` |
 
 ## 릴리스 기록
 
-릴리스별 검증 내용, MSI 파일 크기와 SHA-256 해시는 [`docs/audits/`](audits/)에 남아 있습니다. 사용자 관점의 변경 요약은 [`Changelogs.md`](../Changelogs.md)에 있습니다.
+릴리스별 검증 내용은 [`docs/audits/`](audits/)에 남아 있습니다. 사용자 관점의 변경 요약은 [`Changelogs.md`](../Changelogs.md)에 있습니다.

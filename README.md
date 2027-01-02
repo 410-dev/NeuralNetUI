@@ -23,7 +23,7 @@
 | **다중 사용자** | 세 단계 역할, 데이터 격리, 감사 권한, 워크스페이스 기본값 |
 | **백업·복원** | 사용자별 고압축 7z 이미지, 순차 버전 승계, 병합·대체 복원, 관리자 데이터 이미지 |
 | **플랜·한도** | 모델 접근, MCP 사용·등록 수, HTML 아티팩트 실행 정책, 플랜 복제, 복수 시간 구간, 모델 가중치, 저장소, 리셋권 |
-| **배포** | 호스팅 스크립트, Windows MSI 서비스, Docker, LXC/systemd |
+| **배포** | 호스팅 스크립트, Docker, LXC/systemd |
 
 ## 빠른 시작
 
@@ -40,10 +40,6 @@ npm run dev
 
 Node.js 22 이상과 Python 3가 있으면 스크립트 하나가 의존성 설치, 프로덕션 빌드, 서버 시작을 처리합니다.
 
-```bat
-host-windows.bat
-```
-
 ```bash
 chmod +x host-linux.sh
 ./host-linux.sh
@@ -53,20 +49,12 @@ chmod +x host-linux.sh
 
 ### Docker
 
-```bat
-deploy-docker-windows.bat
-```
-
 ```bash
 chmod +x deploy-docker-linux.sh
 ./deploy-docker-linux.sh
 ```
 
 호스트의 `localhost`에만 바인딩된 릴레이 서버와 함께 Linux Docker Engine에서 실행하려면 [netsync Docker 배포](docs/deployment.md#linux-netsync-docker)를 사용합니다.
-
-### Windows 설치 프로그램
-
-MSI는 Node.js, Python, Windows 서비스, 트레이 앱을 함께 설치하고 부팅 시 자동으로 시작합니다. 자세한 내용은 [배포 문서](docs/deployment.md#windows-msi)를 참고하세요.
 
 ## 처음 실행할 때
 
@@ -81,7 +69,7 @@ MSI는 Node.js, Python, Windows 서비스, 트레이 앱을 함께 설치하고 
 | 문서 | 내용 |
 | --- | --- |
 | [시작하기](docs/getting-started.md) | 요구 사항, 설치, 최초 설정 |
-| [배포](docs/deployment.md) | MSI, Docker, LXC/systemd, 업데이트 |
+| [배포](docs/deployment.md) | Docker, LXC/systemd, 업데이트 |
 | [설정 파일과 환경 변수](docs/configuration.md) | `app-config.json`, 환경 변수, 데이터 위치 |
 | [대화](docs/features/chat.md) | 브랜치, 첨부, 렌더링, 검색, 내보내기 |
 | [모델과 연결](docs/features/models.md) | 드라이버, 커스텀 모델, 상주 관리 |
@@ -115,7 +103,6 @@ npm run build     # 프로덕션 빌드
 app/        페이지, UI, API 라우트
 lib/        도메인 로직과 단위 테스트
 scripts/    서버 부트스트랩, Python 헬퍼, 통합 검증
-installer/  Windows MSI 빌드와 서비스·트레이 호스트
 deploy/     systemd 유닛 예시
 docs/       문서와 릴리스 감사 기록
 design/     디자인 언어 규칙
