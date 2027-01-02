@@ -1,7 +1,7 @@
 /** An answer that is not OK. `code` is the server's own word for some refusals ("stale", "replying", "setup-code"). */
 export class ClientResponseError extends Error {
   readonly status: number; readonly code?: string;
-  constructor(message: string, status: number, code?: string) { super(message); this.name = "ClientResponseError"; this.status = status; this.code = code; }
+  constructor(message: string, status: number, code?: string) { super(message); this.status = status; this.code = code; }
 }
 
 /** The chosen interface language, which the page's own language follows. */
