@@ -511,7 +511,6 @@ function upstreamError(job: ChatJob, detail: string, status: number) {
       if (typeof message === "string" && message.trim()) return new Error(message.trim());
     } catch { /* not JSON: the body as it is */ }
   }
-  console.warn(`The model server refused a request of ${job.input.conversationId} (HTTP ${status}): ${detail.slice(0, 4000)}`);
   return new ModelServerError(detail || `Model server responded with ${status}`, status, detail);
 }
 
@@ -1276,6 +1275,7 @@ async function run(job: ChatJob) {
     job.message = settlePendingTools([job.message])[0];
     job.waitPhase = undefined; job.waitProgress = undefined;
     job.status = stopped ? "stopped" : "error";
+    if (!stopped && error instanceof ModelServerError) console.warn(`The model server refused a request of ${job.input.conversationId} (HTTP ${error.status}): ${error.detail.slice(0, 4000)}`);
     job.error = stopped ? undefined : describeModelError(error, { admin: job.userRole !== "user", language: requestLanguage(job.input.clientContext) });
     if (job.message.reasoning) job.message.reasoningDurationSeconds ||= Math.max(1, reasoningSeconds);
     await persist(job).catch(() => undefined); broadcast(job, true); finishViewers(job);

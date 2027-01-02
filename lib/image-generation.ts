@@ -90,7 +90,6 @@ export async function generateCompatibleImage(input: GenerateCompatibleImageInpu
   const payloadBuffer = await boundedResponseBuffer(response, maximumResponseBytes);
   if (!response.ok) {
     const detail = payloadBuffer.toString("utf8").trim().slice(0, 4_096);
-    console.warn(`The image server refused a request (HTTP ${response.status}): ${detail}`);
     throw new ModelServerError(detail || `Image server responded with ${response.status}.`, response.status, detail);
   }
   let payload: Record<string, unknown>;

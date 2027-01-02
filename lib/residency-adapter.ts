@@ -32,11 +32,7 @@ export function legacyResidents(payload: unknown): ResidentModel[] {
   return [...ids].map(id => ({ id, identifiers: [id, ...(text(status.gguf_variant) ? [`${id}:${status.gguf_variant}`] : [])], instanceIds: [id], busy: status.busy === true || status.status === "generating" }));
 }
 
-function refusal(what: string, status: number, body: string) {
-  const message = `${what} failed (${status}): ${body.slice(0, 4000)}`;
-  console.warn(message);
-  return new ModelServerError(message, status, body);
-}
+const refusal = (what: string, status: number, body: string) => new ModelServerError(`${what} failed (${status}): ${body}`, status, body);
 
 function legacyLoadBody(source: string) {
   const separator = source.lastIndexOf(":"); const pathSeparator = Math.max(source.lastIndexOf("/"), source.lastIndexOf("\\"));
