@@ -1,5 +1,5 @@
 // Scheduled tasks end to end: a chat model schedules a task with its tool, the scheduler wakes the chat, the run's
-// control function notes / skips / finishes, stale browser saves keep scheduled messages, and the API manages tasks.
+// control function notes / skips / finishes, stale browser saves are refused, and the API manages tasks.
 // Needs a production build (npm run build). Takes about two minutes: the scheduler ticks every 20 seconds.
 import assert from 'node:assert/strict';
 import http from 'node:http';
@@ -90,14 +90,15 @@ try {
   assert.equal(detail.schedule.memo, 'seen 1'); assert.equal(detail.schedule.runCount, 1); assert.equal(detail.schedule.lastStatus, 'completed');
   assert.ok(run1.scheduledSeq > 0);
 
-  // A browser that saves its stale copy (seq 0) gets the scheduled messages back instead of dropping them.
-  const stale = { ...conversation, branches: [{ ...conversation.branches[0], messages: [...conversation.branches[0].messages, { id: 'u-stale', role: 'user', content: 'typed later', createdAt: new Date().toISOString() }] }], scheduledSeq: 0 };
-  const merged = await json('/api/conversations/chat-a', 'PUT', stale);
-  assert.equal(merged.scheduledMerged, true); assert.ok(merged.branches[0].messages.some(m => m.content === 'Pong result')); assert.equal(merged.branches[0].messages.at(-1).id, 'u-stale');
+  // A browser that saves a copy from before the run is refused, whatever it thinks it has seen; on the newer copy it saves.
+  const typed = { id: 'u-stale', role: 'user', content: 'typed later', createdAt: new Date().toISOString() };
+  const withTyped = chat => ({ ...chat, branches: [{ ...chat.branches[0], messages: [...chat.branches[0].messages, typed] }] });
+  for (const old of [withTyped(conversation), { ...withTyped(conversation), revision: 1 }]) { const refused = await api('/api/conversations/chat-a', 'PUT', old); assert.equal(refused.status, 409); assert.equal((await refused.json()).code, 'stale'); }
+  const merged = await json('/api/conversations/chat-a', 'PUT', withTyped(await json('/api/conversations/chat-a')));
+  assert.ok(merged.branches[0].messages.some(m => m.content === 'Pong result')); assert.equal(merged.branches[0].messages.at(-1).id, 'u-stale');
   // One that has seen them may delete them.
-  const seen = merged.scheduledSeq;
-  const trimmed = await json('/api/conversations/chat-a', 'PUT', { ...merged, scheduledMerged: undefined, branches: [{ ...merged.branches[0], messages: merged.branches[0].messages.filter(m => !m.scheduledTask) }], scheduledSeq: seen });
-  assert.ok(!trimmed.branches[0].messages.some(m => m.scheduledTask)); assert.equal(trimmed.scheduledMerged, undefined);
+  const trimmed = await json('/api/conversations/chat-a', 'PUT', { ...merged, branches: [{ ...merged.branches[0], messages: merged.branches[0].messages.filter(m => !m.scheduledTask) }] });
+  assert.ok(!trimmed.branches[0].messages.some(m => m.scheduledTask));
 
   // Run 2: the run condition does not hold, so the run leaves no trace.
   runBehaviour = 'skip'; forceDue(task.id);
@@ -142,5 +143,5 @@ try {
   assert.equal((await json('/api/agent')).settings.enabled, false);
   await json('/api/schedules', 'DELETE', { ids: [task.id, created.id, pinned.id, agentTask.id] });
   assert.equal((await json('/api/schedules')).schedules.length, 0);
-  console.log('PASS: separate clock, model pinning (strict), agent tasks without automatic runs, chat tool scheduling, scheduled runs with note/skip/finish, stale-save merge, calendar/new-chat/run-now, validation, deleted chat');
+  console.log('PASS: separate clock, model pinning (strict), agent tasks without automatic runs, chat tool scheduling, scheduled runs with note/skip/finish, stale saves refused, calendar/new-chat/run-now, validation, deleted chat');
 } catch (error) { console.error(logs.slice(-6000)); throw error; } finally { child.kill(); mock.close(); }

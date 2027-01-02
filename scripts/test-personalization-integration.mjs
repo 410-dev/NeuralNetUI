@@ -155,7 +155,10 @@ async function apiPart() {
   await changeModel('other', null); { const other = (await kept('bound')).find(item => item.modelId === 'other'); assert.deepEqual([other.prompt, other.available], ['Other prompt', false]); } await json('/api/conversations/bound/personal', 'POST', { action: 'remove', modelId: 'other' }); assert.equal((await kept('bound')).length, 1);
   // Deleted for good with the chat.
   await json('/api/conversations/hidden-temp/personal', 'PUT', { switches: { memory: false } });
-  { const db = new Database(file, { readonly: true }); assert.ok(db.prepare("SELECT 1 FROM conversation_personal WHERE conversation_id = 'hidden-temp'").get()); db.close(); } await json('/api/conversations'); { const db = new Database(file, { readonly: true }); assert.equal(db.prepare("SELECT 1 FROM conversation_personal WHERE conversation_id = 'hidden-temp'").get(), undefined); assert.equal(db.pragma('foreign_key_check').length, 0); db.close(); }
+  { const db = new Database(file, { readonly: true }); assert.ok(db.prepare("SELECT 1 FROM conversation_personal WHERE conversation_id = 'hidden-temp'").get()); db.close(); } 
+  // The page deletes a temporary chat when it leaves it; listing the chats does not.
+  await json('/api/conversations'); assert.equal((await api('/api/conversations/hidden-temp')).status, 200); await json('/api/conversations/hidden-temp', 'DELETE');
+  { const db = new Database(file, { readonly: true }); assert.equal(db.prepare("SELECT 1 FROM conversation_personal WHERE conversation_id = 'hidden-temp'").get(), undefined); assert.equal(db.pragma('foreign_key_check').length, 0); db.close(); }
   // A personal image carries the settings, the memories and what each chat keeps.
   const raw = (method, body, headers) => fetch(`${root}/api/backup${method === 'GET' ? '?scope=personal' : ''}`, { method, body, headers: { cookie, 'X-Backup-Credentials': encodeURIComponent(JSON.stringify({ username: 'personalqa', password: 'Personal-20270101' })), ...headers }, signal: AbortSignal.timeout(40000) });
   const image = await raw('GET'); assert.ok(image.ok, `backup ${image.status}`); const bytes = new Uint8Array(await image.arrayBuffer()), before = { memories: await memories('chat'), prompts: await kept('bound'), settings: (await json('/api/personalization')).settings };

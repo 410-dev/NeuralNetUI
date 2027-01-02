@@ -87,6 +87,12 @@ export function useOpenChat(handlers: OpenChatHandlers) {
   /** A reply or a /compact works on this chat: a message waits for it, and other changes are refused. */
   const busy = () => generatingRef.current || compacting();
 
+  /** Says what went wrong; after the end of the session that is the sign-in screen. */
+  function report(caught: unknown) {
+    on().onError(textOf(caught));
+    if ((caught instanceof ClientResponseError || caught instanceof ConversationSaveError) && caught.status === 401) on().onSignedOut();
+  }
+
   async function load(id: string, stop?: AbortSignal) {
     const response = await fetch(`/api/conversations/${encodeURIComponent(id)}`, { cache: "no-store", signal: stop });
     return normalizeConversationRevisions(await readApiResponse<Conversation>(response, on().locale));
@@ -150,10 +156,10 @@ export function useOpenChat(handlers: OpenChatHandlers) {
       void on().onHistoriesChanged().catch(() => undefined);
       return true;
     } catch (caught) {
-      if (stop.aborted) { on().onError(textOf(caught)); return false; }
+      if (stop.aborted) { report(caught); return false; }
       show((caught as { current?: Conversation }).current ?? before);
       if (caught instanceof ConversationSaveError && caught.code === "replying") { on().onError(on().c.chatReplyingElsewhere); await reload(stop); void follow(true); }
-      else on().onError(textOf(caught));
+      else report(caught);
       return false;
     }
   }
@@ -188,10 +194,10 @@ export function useOpenChat(handlers: OpenChatHandlers) {
         load, gone: c.chatChangedElsewhere, onMade: made => { created ||= made.chat.revision === undefined; if (!stop.aborted) show(withPlaceholder(made.chat, made)); },
       })));
     } catch (caught) {
-      if (stop.aborted) { on().onError(textOf(caught)); giveBack(prompt); return; }
+      if (stop.aborted) { report(caught); giveBack(prompt); return; }
       idle(); show((caught as { current?: Conversation | null }).current ?? null);
       if (caught instanceof ConversationSaveError && caught.code === "replying") await waitForOther(stop, prompt);
-      else { on().onError(textOf(caught)); giveBack(prompt); }
+      else { report(caught); giveBack(prompt); }
       return;
     }
     const left = stop.aborted;
@@ -214,7 +220,7 @@ export function useOpenChat(handlers: OpenChatHandlers) {
       if (stop.aborted) return;
       idle(); show(saved);
       if (caught instanceof ClientResponseError && caught.code === "replying") await waitForOther(stop, prompt);
-      else { on().onError(textOf(caught)); giveBack(undefined); if (caught instanceof ClientResponseError && caught.status === 401) on().onSignedOut(); }
+      else { report(caught); giveBack(undefined); }
       return;
     }
     // Left and opened again meanwhile: the chat was loaded before this reply existed.
