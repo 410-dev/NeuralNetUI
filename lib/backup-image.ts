@@ -12,7 +12,7 @@ import { backupTable, type BackupTable, type Row } from "./backup-tables";
 const MB = 1024 ** 2;
 /** Text longer than this cannot be one string in JavaScript, so no image with more was ever made. */
 export const MAX_DATA_BYTES = 500 * MB;
-const MAX_ROWS = 2_000_000, MAX_META_BYTES = 4 * MB, ARCHIVE_TIMEOUT_MS = 2 * 3600_000, READ_TIMEOUT_MS = 15 * 60_000;
+const MAX_ROWS = 2_000_000, MAX_META_BYTES = 4 * MB, ARCHIVE_TIMEOUT_MS = 2 * 3600_000, READ_TIMEOUT_MS = 5 * 60_000;
 
 // npm tarballs and Next's standalone tracing can both lose the executable bit of the bundled
 // 7-Zip binary, which surfaces as spawn EACCES on Linux. Restore it once, or run a private copy
@@ -39,6 +39,8 @@ function run(command: string, args: string[], { cwd, signal, timeoutMs = ARCHIVE
   return new Promise<{ code: number | null; output: string; error: string }>((resolve, reject) => {
     signal?.throwIfAborted();
     const child = spawn(/* turbopackIgnore: true */ command, args, { cwd, stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"] });
+    // Chats go before backups.
+    if (child.pid) try { os.setPriority(child.pid, 10); } catch { /* it may have ended already */ }
     const output: Buffer[] = []; let size = 0, error = "", problem: unknown;
     const stop = (reason: unknown) => { problem ??= reason; child.kill("SIGKILL"); };
     const abort = () => stop(signal?.reason);
