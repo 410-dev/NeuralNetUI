@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { blindOverflowStep, contextOverflowDetails, contextThresholdReached, measuredContextInput, projectedInputTokens, DEFAULT_HARNESS_SETTINGS, estimateTokens, rollingMessages } from "./harness.ts";
+import { blindOverflowStep, contextOverflowDetails, contextThresholdReached, measuredContextInput, onlyOutputTooLarge, outputRoom, projectedInputTokens, DEFAULT_HARNESS_SETTINGS, estimateTokens, rollingMessages } from "./harness.ts";
 
 test("resume substitution is literal and non-recursive; threshold includes equality", async () => {
   const { resumePrompt, contextThresholdReached } = await import("./harness.ts");
@@ -144,4 +144,24 @@ test("the context size LMF reports wins over its summed prompt tokens; an implau
   assert.equal(measuredContextInput({ inputTokens: 230_000 }, 200_000, true), 230_000);
   assert.equal(measuredContextInput({ inputTokens: 458_634 }, 200_000, false), 458_634);
   assert.equal(measuredContextInput({}, 200_000, true), undefined);
+});
+
+test("a refusal over the output asked for is told apart from an input that is too long", () => {
+  const refusals = [
+    "request exceeds the context window: prompt (2424 tokens) + max tokens (99981) exceeds the context (102400); requests are never truncated. Send a smaller max_tokens (at most 99968 here)",
+    "This model's maximum context length is 102400 tokens. However, you requested 102405 tokens (2424 in the messages, 99981 in the completion).",
+    "'max_tokens' is too large: 99981. This model's maximum context length is 102400 tokens and your request has 2424 input tokens (99981 > 102400 - 2424).",
+  ];
+  for (const text of refusals) {
+    const details = contextOverflowDetails(new Error(text))!;
+    assert.deepEqual(details, { promptTokens: 2424, contextWindow: 102400 }, text);
+    assert.equal(onlyOutputTooLarge(details, 102400, 99981), true);
+  }
+  assert.equal(onlyOutputTooLarge({ promptTokens: 110_000 }, 102400, 1000), false);
+  assert.equal(onlyOutputTooLarge({ promptTokens: 2424 }, 102400, 4096), false);
+  assert.equal(onlyOutputTooLarge({ promptTokens: 2424 }, 102400), false);
+  // The reported case: estimated 2,387, really 2,424. The output asked for now leaves room for that.
+  assert.ok(outputRoom(102400, 2387) + 2424 <= 102400 - 8);
+  assert.ok(outputRoom(102400, 90_000) > 11_000);
+  assert.ok(outputRoom(4096, 4000) >= 1);
 });

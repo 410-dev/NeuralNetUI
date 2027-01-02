@@ -14,6 +14,8 @@ import Database from 'better-sqlite3';
 
 const part = process.env.PART || 'all', delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 const calls = [], summaries = []; let tools = [], refuse = [];
+// A server that refuses input + max_tokens over its window; `extra` is what its tokenizer counts beyond our estimate.
+let strictWindow = 0, extra = 0;
 // A local server whose requests share one context: what the last summary left in it is still there when the chat goes on.
 let sharedContext = 0, held = 0; const size = body => body.messages.reduce((sum, item) => sum + String(item.content ?? '').length, 0);
 const mock = http.createServer(async (req, res) => {
@@ -22,7 +24,8 @@ const mock = http.createServer(async (req, res) => {
   if (req.url === '/v1/models') return res.end(JSON.stringify({ data: [{ id: 'base' }, { id: 'other' }] }));
   if (!body.stream) { summaries.push(body); held = size(body); return res.end(JSON.stringify({ choices: [{ message: { content: 'SUMMARY' }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 5 } })); }
   calls.push(body);
-  const full = sharedContext && held + size(body) > sharedContext ? 'Context size has been exceeded.' : refuse.shift(); held = 0;
+  const prompt = strictWindow && Math.ceil(size(body) * .3) + extra, over = strictWindow && prompt + body.max_tokens > strictWindow;
+  const full = over ? `request exceeds the context window: prompt (${prompt} tokens) + max tokens (${body.max_tokens}) exceeds the context (${strictWindow}); requests are never truncated.` : sharedContext && held + size(body) > sharedContext ? 'Context size has been exceeded.' : refuse.shift(); held = 0;
   if (full) { res.statusCode = 400; return res.end(JSON.stringify({ error: { message: full } })); }
   res.setHeader('Content-Type', 'text/event-stream');
   const send = chunk => res.end(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`), call = body.messages.at(-1).role !== 'tool' ? tools.shift() : undefined;
@@ -125,6 +128,11 @@ async function apiPart() {
   refuse = Array(2).fill('Context size has been exceeded.'); { const { sent, error } = await talk('roomy', history); assert.equal(error, undefined); assert.equal(sent.length, 3); assert.ok(size(sent[2]) < size(sent[0]) / 2); assert.match(JSON.stringify(sent[2].messages.at(-1)), /지난 채팅을 봐줘/); }
   refuse = Array(9).fill('Context size has been exceeded.'); { const { sent, error } = await talk('roomy', history); assert.ok(sent.length >= 2 && sent.length <= 4); assert.match(error, /서버 응답: .*Context size has been exceeded/); assert.ok(!error.includes('페이지를 나누어')); }
   refuse = ['context deadline exceeded']; { const { sent, error } = await talk('roomy', history); assert.equal(sent.length, 1); assert.match(error, /context deadline exceeded/); assert.ok(!error.includes('컨텍스트를 초과')); } refuse = [];
+  // A strict server and an input longer than estimated: nothing is refused when it is a little longer; when it is much
+  // longer, the refusal's own count sets the next request and the conversation is kept whole.
+  strictWindow = 102400; await newChat('first', [message('f1', 'user', '지난 대화를 요약해줘')]); const opening = [{ id: 'f1', role: 'user', content: '지난 대화를 요약해줘' }];
+  for (const call of [['search_past_chats', {}], ['read_past_chat', { chat_id: 'long' }]]) { tools = [call]; const { sent, text, error } = await talk('first', opening); assert.equal(error, undefined); assert.match(text, /Done/); assert.equal(sent.length, 2); assert.ok(sent.every(body => body.max_tokens + Math.ceil(size(body) * .3) < strictWindow)); }
+  extra = 9000; { const { sent, error } = await talk('first', opening); assert.equal(error, undefined); assert.equal(sent.length, 2, 'refused once, then answered'); assert.ok(sent[1].max_tokens < sent[0].max_tokens && sent[1].max_tokens > 80000); assert.deepEqual(sent[1].messages, sent[0].messages); } strictWindow = extra = 0;
   await changeModel('base', { contextWindowTokens: 32000 });
   await settings({ summaryModelId: 'missing' }); result = await read({ chat_id: 'trip' }); assert.match(JSON.stringify(result.event), /no longer available/); await settings({ summaryModelId: '', referenceScope: 'off', summaryPrompt: '', nameScope: 'off', instructionsScope: 'off', memoryScope: 'off' });
 

@@ -65,8 +65,8 @@ export function transcriptParts(turns: readonly string[], budget: number) {
 
 const MAX_PARTS = 8;
 /**
- * The most one summarizing request reads. Local servers can share one context between requests, and the chat waiting for
- * the summary usually runs on the same model: a request that fills the window leaves no room for the chat to go on.
+ * The most one summarizing request reads. Local models read slowly and a request has two minutes, so a long chat is
+ * read in several requests rather than one that fills the window.
  */
 const MAX_PART_TOKENS = 20_000;
 

@@ -159,9 +159,25 @@ export function contextOverflowDetails(error: unknown): ContextOverflowDetails |
   if (/deadline|timed? ?out|quota|rate.?limit|too many requests/i.test(message)) return;
   if (!/(exceed(?:s|ed)?|overflow|too (?:large|long)).{0,80}context|context.{0,80}(?:exceed(?:s|ed)?|overflow|too (?:large|long))/i.test(message) &&
       !/exceed_context_size_error|maximum context length|prompt is too long/i.test(message)) return;
-  const prompt = /request\s*\((\d+)\s*tokens?\)/i.exec(message)?.[1] || /"n_prompt_tokens"\s*:\s*(\d+)/i.exec(message)?.[1] || /resulted in (\d+) tokens/i.exec(message)?.[1] || /(\d+) tokens > \d+/i.exec(message)?.[1];
-  const window = /context size\s*\((\d+)\s*tokens?\)/i.exec(message)?.[1] || /"n_ctx"\s*:\s*(\d+)/i.exec(message)?.[1] || /maximum context length is (\d+)/i.exec(message)?.[1] || /tokens > (\d+)/i.exec(message)?.[1];
+  const prompt = /request\s*\((\d+)\s*tokens?\)/i.exec(message)?.[1] || /"n_prompt_tokens"\s*:\s*(\d+)/i.exec(message)?.[1] || /resulted in (\d+) tokens/i.exec(message)?.[1] || /(\d+) tokens > \d+/i.exec(message)?.[1]
+    || /prompt\s*\((\d+)\s*tokens?\)/i.exec(message)?.[1] || /\((\d+) in the messages/i.exec(message)?.[1] || /(\d+) input tokens/i.exec(message)?.[1];
+  const window = /context size\s*\((\d+)\s*tokens?\)/i.exec(message)?.[1] || /"n_ctx"\s*:\s*(\d+)/i.exec(message)?.[1] || /maximum context length is (\d+)/i.exec(message)?.[1] || /tokens > (\d+)/i.exec(message)?.[1]
+    || /exceeds the context\s*\((\d+)\)/i.exec(message)?.[1];
   return { ...(prompt ? { promptTokens: Number(prompt) } : {}), ...(window ? { contextWindow: Number(window) } : {}) };
+}
+
+/**
+ * Output tokens to ask for when nothing else limits them. Some servers refuse a request whose input and max_tokens
+ * together pass the window, even by one token, and the input is an estimate: a few ids or dates are enough to miss it.
+ */
+export function outputRoom(window: number, projected: number): number {
+  const free = window - projected, margin = Math.min(1024, Math.max(64, Math.ceil(projected * .1)));
+  return Math.max(1, Math.floor(free - Math.min(margin, free / 2)));
+}
+
+/** Whether a refused request has an input that fits, so that only its max_tokens was too large. Nothing has to be dropped then. */
+export function onlyOutputTooLarge(details: ContextOverflowDetails, window: number, maxTokens?: number): boolean {
+  return Boolean(maxTokens && details.promptTokens && details.promptTokens <= window * .95 && details.promptTokens + maxTokens > window - 64);
 }
 
 /**
