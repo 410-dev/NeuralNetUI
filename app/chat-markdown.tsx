@@ -3,7 +3,8 @@
 import { SyntaxHighlightedCode } from "./syntax-highlighted-code";
 import { Check, Copy } from "lucide-react";
 import {
-  Children, cloneElement, CSSProperties, isValidElement, ReactNode, useLayoutEffect, useMemo, useRef, useState,
+  Children, cloneElement, createContext, CSSProperties, isValidElement, memo, ReactNode, useContext, useLayoutEffect, useMemo,
+  useRef, useState,
 } from "react";
 import ReactMarkdown from "react-markdown";
 import type { Components } from "react-markdown";
@@ -13,8 +14,13 @@ import remarkMath from "remark-math";
 import { copyTextToClipboard } from "@/lib/client-clipboard";
 import { literalStrikethroughSource } from "@/lib/markdown-rendering";
 import type { CopySet } from "./chat-copy";
+import { RemoteMedia } from "./remote-media";
+
+/** Whether the text around is still being written. Not a prop of the renderers: changing those remounts what they drew. */
+const LiveText = createContext(false);
 
 function CodeSnippet({ c, children, fadeDurationMs = 0 }: { c: CopySet; children: ReactNode; fadeDurationMs?: number }) {
+  const live = useContext(LiveText);
   const [wrapping, setWrapping] = useState(false);
   const [copied, setCopied] = useState(false);
   const previousCode = useRef("");
@@ -31,6 +37,7 @@ function CodeSnippet({ c, children, fadeDurationMs = 0 }: { c: CopySet; children
     }
   }
 
+  // Finding out the language tries a dozen grammars on the whole block, so it waits until the text is finished.
   return <div className={`code-snippet ${wrapping ? "wrap" : ""}`}>
     <div className="code-snippet-toolbar">
       <span className="code-language">{language || "code"}</span>
@@ -39,7 +46,7 @@ function CodeSnippet({ c, children, fadeDurationMs = 0 }: { c: CopySet; children
         <button type="button" className="copy-snippet" onClick={() => void copySnippet()} aria-label={c.copy} title={c.copy}>{copied ? <Check size={13} /> : <Copy size={13} />}<span>{copied ? c.copied : c.copy}</span></button>
       </div>
     </div>
-    <pre className={fadeFrom < code.length ? "syntax-streaming" : undefined} style={{ "--stream-fade-duration": `${fadeDurationMs}ms` } as CSSProperties}><SyntaxHighlightedCode code={code} language={language} className={codeElement?.props.className} /></pre>
+    <pre className={fadeFrom < code.length ? "syntax-streaming" : undefined} style={{ "--stream-fade-duration": `${fadeDurationMs}ms` } as CSSProperties}><SyntaxHighlightedCode code={code} language={language || (live ? "text" : undefined)} className={codeElement?.props.className} /></pre>
   </div>;
 }
 
@@ -80,8 +87,14 @@ function StreamingTextElement({ as, children, fadeDurationMs, ...props }: { as: 
  * Keeps react-markdown's custom element types stable across parent scroll-state renders. Replacing
  * the renderer functions would remount large images; authenticated no-store sources would then be
  * downloaded again, which is especially visible under mobile memory pressure.
+ *
+ * Parsing Markdown and formulas is the slow part of a chat, so an unchanged text is not parsed again.
  */
-export function ChatMarkdown({ text, c, renderStrikethrough, onImagePreview, fadeDurationMs = 0 }: { text: string; c: CopySet; renderStrikethrough: boolean; onImagePreview: (value: { src: string; alt: string }) => void; fadeDurationMs?: number }) {
+export const ChatMarkdown = memo(function ChatMarkdown({ text, c, renderStrikethrough, onImagePreview, fadeDurationMs = 0, live = false }: {
+  text: string; c: CopySet; renderStrikethrough: boolean; onImagePreview: (value: { src: string; alt: string }) => void; fadeDurationMs?: number;
+  /** The text is still being written. */
+  live?: boolean;
+}) {
   const sourceRef = useRef(text);
   sourceRef.current = text;
   const components = useMemo(() => ({
@@ -89,7 +102,7 @@ export function ChatMarkdown({ text, c, renderStrikethrough, onImagePreview, fad
     img: ({ src, alt, ...props }) => {
       const source = typeof src === "string" ? src : "";
       const open = () => source && onImagePreview({ src: source, alt: alt || "" });
-      return <img {...props} src={source} alt={alt || ""} role="button" tabIndex={0} className="chat-expandable-image" onClick={open} onKeyDown={event => { if (source && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); open(); } }} />;
+      return <RemoteMedia url={source}><img {...props} src={source} alt={alt || ""} role="button" tabIndex={0} className="chat-expandable-image" onClick={open} onKeyDown={event => { if (source && (event.key === "Enter" || event.key === " ")) { event.preventDefault(); open(); } }} /></RemoteMedia>;
     },
     pre: ({ children }) => <CodeSnippet c={c} fadeDurationMs={fadeDurationMs}>{children}</CodeSnippet>,
     p: ({ node: _node, children, ...props }) => <StreamingTextElement as="p" fadeDurationMs={fadeDurationMs} {...props}>{children}</StreamingTextElement>,
@@ -105,5 +118,5 @@ export function ChatMarkdown({ text, c, renderStrikethrough, onImagePreview, fad
     th: ({ node: _node, children, ...props }) => <StreamingTextElement as="th" fadeDurationMs={fadeDurationMs} {...props}>{children}</StreamingTextElement>,
     del: ({ node, children, ...props }) => renderStrikethrough ? <del {...props}>{children}</del> : <>{literalStrikethroughSource(sourceRef.current, node, String(children))}</>,
   } satisfies Components), [c, fadeDurationMs, onImagePreview, renderStrikethrough]);
-  return <ReactMarkdown remarkPlugins={[[remarkGfm, { singleTilde: true }], remarkMath]} rehypePlugins={[rehypeKatex]} components={components}>{text}</ReactMarkdown>;
-}
+  return <LiveText.Provider value={live}><ReactMarkdown remarkPlugins={[[remarkGfm, { singleTilde: true }], remarkMath]} rehypePlugins={[rehypeKatex]} components={components}>{text}</ReactMarkdown></LiveText.Provider>;
+});

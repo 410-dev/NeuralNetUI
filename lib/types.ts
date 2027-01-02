@@ -492,8 +492,6 @@ export interface StoredAttachment {
   height?: number;
   url: string;
   thumbnailUrl?: string;
-  /** Client-only marker: removing a draft reference must not delete the stored source file. */
-  fromStorage?: boolean;
 }
 
 /** A stored file with the drive folder it lies in (null: the root). `location` names the folders above it in search results. */
@@ -535,8 +533,6 @@ export interface Conversation {
   revision?: number;
   /** The latest scheduled run that wrote into this chat, as the browser last saw it (not stored). */
   scheduledSeq?: number;
-  /** Not sent any more: a save that has not seen a scheduled run is refused as stale. */
-  scheduledMerged?: boolean;
 }
 
 export interface ConversationSummary {

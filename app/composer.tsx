@@ -23,9 +23,7 @@ import {
   RefreshCw, Square, X, Globe2, Link2, Braces, Clock3, MapPin, ListChecks, Wrench, HardDrive, Repeat2, Cable, Code2,
   Video, Monitor, LayoutTemplate, Sparkles, MessagesSquare, AlarmClock, Puzzle, History, Brain, UserRoundCog,
 } from "lucide-react";
-import {
-  CSSProperties, FormEvent, KeyboardEvent, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState,
-} from "react";
+import { FormEvent, KeyboardEvent, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { contextUsageDisplayLimitTokens } from "@/lib/model-context";
 import { nextComposerExpanded } from "@/lib/composer-layout";
 import { McpElicitationComposer } from "./mcp-elicitation-card";

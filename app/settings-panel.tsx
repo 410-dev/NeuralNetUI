@@ -25,7 +25,7 @@ import {
   ScrollText, Globe, Lightbulb, Check, ChevronLeft, ChevronRight, Download, Server, Settings2, Trash2, UserRound, X,
   Users, Wrench, Upload, Palette, DatabaseBackup, Gauge, Cable, Monitor, MessagesSquare,
 } from "lucide-react";
-import { CSSProperties, ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { APP_RELEASE_NAME } from "@/lib/version";
 import { parseModelSettings, serializeModelSettings } from "@/lib/model-settings";

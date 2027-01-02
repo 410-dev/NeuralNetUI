@@ -17,8 +17,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import {
-  cloneElement, Fragment, createContext, MouseEvent as ReactMouseEvent, ReactNode, useContext, useEffect, useRef,
-  useState,
+  cloneElement, Fragment, createContext, MouseEvent as ReactMouseEvent, useContext, useEffect, useRef, useState,
 } from "react";
 import { advertisedContextWindowTokens, effectiveContextWindowTokens } from "@/lib/model-context";
 import { connectionForModel } from "@/lib/connection-drivers";

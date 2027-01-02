@@ -23,7 +23,7 @@ import {
   Pencil, RefreshCw, Search, Trash2, X, Globe2, Link2, Braces, Clock3, ListChecks, Wrench, LocateFixed, HardDrive,
   Minimize2, Cable, Code2, Video, Bot, BellRing, Monitor, LayoutTemplate, AlarmClock, History, Brain,
 } from "lucide-react";
-import { createContext, ReactNode, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createContext, ReactNode, useContext, useEffect, useLayoutEffect, useRef, useState, memo } from "react";
 import { createPortal } from "react-dom";
 import { multipleChoiceAnswers } from "@/lib/conversation-messages";
 import { secureInputTool } from "@/lib/secure-input-names";
@@ -35,7 +35,7 @@ import { copyTextToClipboard } from "@/lib/client-clipboard";
 import { useModalTransition } from "@/lib/use-modal-focus";
 import { A2uiDrawing, A2uiEventCard } from "./a2ui-surface";
 import type { CopySet } from "./chat-copy";
-import type { MessageRevision } from "./chat-types";
+import type { MessageRevision } from "@/lib/open-chat";
 import { ChatMarkdown } from "./chat-markdown";
 import { formatTokens, StructuredJson, useLongPress, serverClock, useLiveFollow } from "./chat-parts";
 
@@ -43,32 +43,6 @@ import { formatTokens, StructuredJson, useLongPress, serverClock, useLiveFollow 
 /** Whether tool records wrap long lines unless one is switched on its own (Settings > Appearance). */
 export const ToolWrapContext = createContext(false);
 export const ToolCancelContext = createContext<((toolCallId: string) => void) | undefined>(undefined);
-
-function formatCompactionDuration(totalSeconds: number, locale: Locale) {
-  const total = Math.max(1, Math.round(totalSeconds)); const minutes = Math.floor(total / 60); const seconds = total % 60;
-  if (locale === "ko") return `${minutes ? `${minutes}분 ` : ""}${seconds}초 동안 컨텍스트 압축함`;
-  return `Compacted context for ${minutes ? `${minutes} min ` : ""}${seconds} sec`;
-}
-
-type TokenUsage = { inputTokens?: number; outputTokens?: number; reasoningTokens?: number; totalTokens?: number };
-
-function tokenCount(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : undefined;
-}
-
-function readTokenUsage(payload: Record<string, unknown>): TokenUsage | undefined {
-  const usage = payload.usage;
-  if (!usage || typeof usage !== "object") return undefined;
-  const record = usage as Record<string, unknown>;
-  const completionDetails = record.completion_tokens_details && typeof record.completion_tokens_details === "object" ? record.completion_tokens_details as Record<string, unknown> : undefined;
-  const outputDetails = record.output_tokens_details && typeof record.output_tokens_details === "object" ? record.output_tokens_details as Record<string, unknown> : undefined;
-  return {
-    inputTokens: tokenCount(record.prompt_tokens ?? record.input_tokens),
-    outputTokens: tokenCount(record.completion_tokens ?? record.output_tokens),
-    reasoningTokens: tokenCount(completionDetails?.reasoning_tokens ?? outputDetails?.reasoning_tokens),
-    totalTokens: tokenCount(record.total_tokens),
-  };
-}
 
 function formatLatency(seconds: number) {
   if (seconds < 1) return `${Math.round(seconds * 1000)} ms`;
@@ -245,7 +219,19 @@ function ToolActivityGroup({ c, locale, events }: { c: CopySet; locale: Locale; 
   </details>;
 }
 
-export function Message({ c, locale, message, waitPhase, waitStartedAt, waitProgress, renderStrikethrough, appearance, pending, revisions, onFork, onEditAssistant,onEditArtifact, onRegenerate, onRegenerateUser, onDeleteUser, onRevision, onToolInput, agentMode = false, agentRunId }: { onToolInput?: (toolCallId: string, value: unknown) => Promise<boolean>; agentMode?: boolean; agentRunId?: string; c: CopySet; locale: Locale; message: StoredMessage; waitPhase?: ChatWaitPhase; waitStartedAt?: number; waitProgress?: number; renderStrikethrough: boolean; appearance: AppearancePreferences; pending: boolean; revisions: MessageRevision[]; onFork: (id: string, text: string) => void; onEditAssistant: (id: string, text: string) => void;onEditArtifact:(eventId:string,artifact:ArtifactDocument)=>void; onRegenerate: (id: string) => void; onRegenerateUser: (id: string) => void; onDeleteUser: (id: string) => void; onRevision: (branchId: string) => void }) {
+/** What a message can ask of its chat. One object for all of them, which never changes (see Message). */
+export type MessageActions = {
+  onToolInput: (toolCallId: string, value: unknown) => Promise<boolean>; onEdit: (id: string, text: string) => void;
+  onEditArtifact: (id: string, eventId: string, artifact: ArtifactDocument) => void; onRegenerate: (id: string) => void;
+  onDelete: (id: string) => void; onRevision: (branchId: string) => void;
+};
+
+/** Memoised: typing and the reply being written redraw Home many times a second, and a long answer is slow to draw. */
+export const Message = memo(function Message({ c, locale, message, waitPhase, waitStartedAt, waitProgress, renderStrikethrough, appearance, pending, locked, revisions, actions, agentMode = false, agentRunId }: {
+  c: CopySet; locale: Locale; message: StoredMessage; waitPhase?: ChatWaitPhase; waitStartedAt?: number; waitProgress?: number; renderStrikethrough: boolean; appearance: AppearancePreferences;
+  /** This is the reply being written; `locked`: some reply of the chat is. */
+  pending: boolean; locked: boolean; revisions: MessageRevision[]; actions: MessageActions; agentMode?: boolean; agentRunId?: string;
+}) {
   const [editing, setEditing] = useState(false);
   const [mobileActionsOpen, setMobileActionsOpen] = useState(false);
   const [imagePreview,setImagePreview]=useState<{src:string;alt:string}>();
@@ -254,12 +240,12 @@ export function Message({ c, locale, message, waitPhase, waitStartedAt, waitProg
   const longPress = useLongPress(() => setMobileActionsOpen(true), pending || editing);
   const copyMessage = async () => { await copyTextToClipboard(message.content); setMobileActionsOpen(false); };
   const editMessage = () => { setMobileActionsOpen(false); setEditing(true); };
-  const regenerateMessage = () => { setMobileActionsOpen(false); message.role === "user" ? onRegenerateUser(message.id) : onRegenerate(message.id); };
-  const actions = mobileActionsOpen && typeof document !== "undefined"
-    ? createPortal(<MobileMessageActions c={c} locale={locale} role={message.role} canCopy={Boolean(message.content)} onClose={() => setMobileActionsOpen(false)} onRegenerate={regenerateMessage} onEdit={editMessage} onCopy={() => void copyMessage()} onDelete={message.role === "user" ? () => { setMobileActionsOpen(false); onDeleteUser(message.id); } : undefined} />, document.body)
+  const regenerateMessage = () => { setMobileActionsOpen(false); actions.onRegenerate(message.id); };
+  const mobileActions = mobileActionsOpen && typeof document !== "undefined"
+    ? createPortal(<MobileMessageActions c={c} locale={locale} role={message.role} canCopy={Boolean(message.content)} onClose={() => setMobileActionsOpen(false)} onRegenerate={regenerateMessage} onEdit={editMessage} onCopy={() => void copyMessage()} onDelete={message.role === "user" ? () => { setMobileActionsOpen(false); actions.onDelete(message.id); } : undefined} />, document.body)
     : null;
 
-  if (message.role === "user") return <div className={`message-row user-message ${message.scheduledTask ? `scheduled-message ${message.scheduledTask.mode === "wake" ? "scheduled-wake" : ""}` : ""}`} data-message-id={message.id}><div className="user-message-actions"><div className="user-message-toolbar">{!agentMode && <button title={c.regenerateRequest} aria-label={c.regenerateRequest} onClick={() => onRegenerateUser(message.id)}><RefreshCw size={13} /></button>}{message.content && <button title={c.copy} aria-label={c.copy} onClick={() => void copyTextToClipboard(message.content)}><Copy size={13} /></button>}{!agentMode && <><button title={c.editBranch} aria-label={c.editBranch} onClick={() => setEditing(true)}><Pencil size={13} /></button><button className="delete" title={c.deleteMessage} aria-label={c.deleteMessage} onClick={() => onDeleteUser(message.id)}><Trash2 size={13} /></button></>}</div><div className="user-message-stack long-press-target" {...longPress}><div className="user-message-content">{message.scheduledTask && <ScheduledMessageMark ko={locale === "ko"} mark={message.scheduledTask} />}{message.attachments?.length ? <AttachmentGrid attachments={message.attachments} /> : null}{message.content && <div className="message-bubble">{message.content}</div>}</div><RevisionNavigator c={c} messageId={message.id} revisions={revisions} onRevision={onRevision} /></div></div>{editing && <TextDialog ko={locale === "ko"} title={c.editMessage} value={message.content} multiline saveLabel={c.forkSend} saveIcon={<GitBranch size={14} />} cancelLabel={c.cancel} preface={message.attachments?.length ? <AttachmentGrid attachments={message.attachments} /> : null} onClose={() => setEditing(false)} onSave={(value) => { if (value !== message.content) onFork(message.id, value); setEditing(false); }} />}{actions}</div>;
+  if (message.role === "user") return <div className={`message-row user-message ${message.scheduledTask ? `scheduled-message ${message.scheduledTask.mode === "wake" ? "scheduled-wake" : ""}` : ""}`} data-message-id={message.id}><div className="user-message-actions"><div className="user-message-toolbar">{!agentMode && <button title={c.regenerateRequest} aria-label={c.regenerateRequest} onClick={() => actions.onRegenerate(message.id)}><RefreshCw size={13} /></button>}{message.content && <button title={c.copy} aria-label={c.copy} onClick={() => void copyTextToClipboard(message.content)}><Copy size={13} /></button>}{!agentMode && <><button title={c.editBranch} aria-label={c.editBranch} onClick={() => setEditing(true)}><Pencil size={13} /></button><button className="delete" title={c.deleteMessage} aria-label={c.deleteMessage} onClick={() => actions.onDelete(message.id)}><Trash2 size={13} /></button></>}</div><div className="user-message-stack long-press-target" {...longPress}><div className="user-message-content">{message.scheduledTask && <ScheduledMessageMark ko={locale === "ko"} mark={message.scheduledTask} />}{message.attachments?.length ? <AttachmentGrid attachments={message.attachments} /> : null}{message.content && <div className="message-bubble">{message.content}</div>}</div><RevisionNavigator c={c} messageId={message.id} revisions={revisions} locked={locked} onRevision={actions.onRevision} /></div></div>{editing && <TextDialog ko={locale === "ko"} title={c.editMessage} value={message.content} multiline saveLabel={c.forkSend} saveIcon={<GitBranch size={14} />} cancelLabel={c.cancel} preface={message.attachments?.length ? <AttachmentGrid attachments={message.attachments} /> : null} onClose={() => setEditing(false)} onSave={(value) => { if (value !== message.content) actions.onEdit(message.id, value); setEditing(false); }} />}{mobileActions}</div>;
   const steps = displaySteps(transcriptSteps(message), (ids) => formatToolCallMarkers(stepToolEvents(ids, message.toolEvents), locale));
   const liveContentIndex = lastContentStep(steps);
   // A prompt stage running now belongs to the last thinking block when no answer text has come after it, since the
@@ -289,20 +275,20 @@ export function Message({ c, locale, message, waitPhase, waitStartedAt, waitProg
         const artifacts=events.filter(event=>transcriptCardFor(event.name)==="artifact"&&event.status==="completed");
         const creatingArtifacts=pending?events.filter(event=>transcriptCardFor(event.name)==="artifact"&&["calling","waiting"].includes(event.status)):[];
         const generatedUi = events.filter(event => transcriptCardFor(event.name) === "a2ui");
-        return <div key={index} className="transcript-tools">{generatedUi.map(event => <A2uiEventCard key={event.id} event={event} />)}{tools.length ? <ToolActivityGroup c={c} locale={locale} events={tools} /> : null}{agentCards.map(event => event.name === "suggest_action" ? <SuggestionEventCard key={event.id} event={event} /> : <ThreadChip key={event.id} runId={(event.result as { id?: string } | undefined)?.id} title={String((event.arguments as { title?: unknown } | undefined)?.title || "")} />)}{inputs.map(event => <SecureInputCard key={event.id} event={event} ko={locale === "ko"} onSubmit={pending && onToolInput ? value => onToolInput(event.id, value) : undefined} />)}{answered.map((event) => <MultipleChoiceResponse key={event.id} event={event} />)}{artifacts.map(event=><ArtifactCard key={event.id} event={event} locale={locale} onSave={artifact=>onEditArtifact(event.id,artifact)}/>)}{creatingArtifacts.map(event=><div key={event.id} className="artifact-card artifact-card-pending" role="status" aria-live="polite"><LoaderCircle className="spin" size={20}/><div className="artifact-card-label"><strong>{chatWaitLabel("creating-artifact", locale)}</strong><small>{typeof (event.arguments as {title?:unknown}|undefined)?.title==="string"?String((event.arguments as {title:string}).title):"…"}</small></div></div>)}</div>;
+        return <div key={index} className="transcript-tools">{generatedUi.map(event => <A2uiEventCard key={event.id} event={event} />)}{tools.length ? <ToolActivityGroup c={c} locale={locale} events={tools} /> : null}{agentCards.map(event => event.name === "suggest_action" ? <SuggestionEventCard key={event.id} event={event} /> : <ThreadChip key={event.id} runId={(event.result as { id?: string } | undefined)?.id} title={String((event.arguments as { title?: unknown } | undefined)?.title || "")} />)}{inputs.map(event => <SecureInputCard key={event.id} event={event} ko={locale === "ko"} onSubmit={pending ? value => actions.onToolInput(event.id, value) : undefined} />)}{answered.map((event) => <MultipleChoiceResponse key={event.id} event={event} />)}{artifacts.map(event=><ArtifactCard key={event.id} event={event} locale={locale} onSave={artifact=>actions.onEditArtifact(message.id,event.id,artifact)}/>)}{creatingArtifacts.map(event=><div key={event.id} className="artifact-card artifact-card-pending" role="status" aria-live="polite"><LoaderCircle className="spin" size={20}/><div className="artifact-card-label"><strong>{chatWaitLabel("creating-artifact", locale)}</strong><small>{typeof (event.arguments as {title?:unknown}|undefined)?.title==="string"?String((event.arguments as {title:string}).title):"…"}</small></div></div>)}</div>;
       }
       const live = index === liveContentIndex && pending;
       const body = step.text;
       const fadeDurationMs = live && appearance.streamReveal === "fade" ? appearance.streamFadeDurationMs : 0;
-      return <div key={index} className="assistant-copy markdown-body">{body ? <ChatMarkdown text={body} c={c} renderStrikethrough={renderStrikethrough} onImagePreview={setImagePreview} fadeDurationMs={fadeDurationMs} /> : null}</div>;
+      return <div key={index} className="assistant-copy markdown-body">{body ? <ChatMarkdown text={body} c={c} renderStrikethrough={renderStrikethrough} onImagePreview={setImagePreview} fadeDurationMs={fadeDurationMs} live={live} /> : null}</div>;
     })}
     {waitStatus}
     {!steps.length && (pending && !waitingForChoice && !waitPhase ? <div className="assistant-copy markdown-body"><span className="typing"><i /><i /><i /></span></div> : null)}
-    {editing && <TextDialog ko={locale === "ko"} title={c.editResponse} value={message.content} multiline saveLabel={c.saveEdit} saveIcon={<Check size={14} />} cancelLabel={c.cancel} onClose={() => setEditing(false)} onSave={(value) => { onEditAssistant(message.id, value); setEditing(false); }} />}
-    {!pending && <div className="assistant-footer"><div className="assistant-actions">{agentMode && <AgentMessageTime locale={locale} message={message} />}{!agentMode && <button className="message-action-button" title={c.regenerate} aria-label={c.regenerate} onClick={() => onRegenerate(message.id)}><RefreshCw size={14} /></button>}{message.content && <button className="message-action-button" title={c.copy} aria-label={c.copy} onClick={() => void copyTextToClipboard(message.content)}><Copy size={14} /></button>}{!agentMode && <button className="message-action-button" title={c.editResponse} aria-label={c.editResponse} onClick={() => setEditing(true)}><Pencil size={14} /></button>}{agentMode && message.agentKind === "notice" && !threadNotice && <span className="agent-notice-badge"><BellRing size={12} />{locale === "ko" ? "에이전트 알림" : "Agent notice"}</span>}</div><RevisionNavigator c={c} messageId={message.id} revisions={revisions} onRevision={onRevision} />{agentMode && agentRunId && <AgentRunStats locale={locale} runId={agentRunId} />}<MessageTokenStats c={c} locale={locale} message={message} /></div>}
-    {actions}{imagePreview&&<ImageLightbox src={imagePreview.src} alt={imagePreview.alt} onClose={()=>setImagePreview(undefined)}/>}
+    {editing && <TextDialog ko={locale === "ko"} title={c.editResponse} value={message.content} multiline saveLabel={c.saveEdit} saveIcon={<Check size={14} />} cancelLabel={c.cancel} onClose={() => setEditing(false)} onSave={(value) => { actions.onEdit(message.id, value); setEditing(false); }} />}
+    {!pending && <div className="assistant-footer"><div className="assistant-actions">{agentMode && <AgentMessageTime locale={locale} message={message} />}{!agentMode && <button className="message-action-button" title={c.regenerate} aria-label={c.regenerate} onClick={() => actions.onRegenerate(message.id)}><RefreshCw size={14} /></button>}{message.content && <button className="message-action-button" title={c.copy} aria-label={c.copy} onClick={() => void copyTextToClipboard(message.content)}><Copy size={14} /></button>}{!agentMode && <button className="message-action-button" title={c.editResponse} aria-label={c.editResponse} onClick={() => setEditing(true)}><Pencil size={14} /></button>}{agentMode && message.agentKind === "notice" && !threadNotice && <span className="agent-notice-badge"><BellRing size={12} />{locale === "ko" ? "에이전트 알림" : "Agent notice"}</span>}</div><RevisionNavigator c={c} messageId={message.id} revisions={revisions} locked={locked} onRevision={actions.onRevision} />{agentMode && agentRunId && <AgentRunStats locale={locale} runId={agentRunId} />}<MessageTokenStats c={c} locale={locale} message={message} /></div>}
+    {mobileActions}{imagePreview&&<ImageLightbox src={imagePreview.src} alt={imagePreview.alt} onClose={()=>setImagePreview(undefined)}/>}
   </div>;
-}
+});
 
 /** The current time, re-read a few times a second while `active`. */
 function useTicker(active: boolean, intervalMs = 250) {
@@ -442,10 +428,10 @@ export function CompactionStep({ c, locale, step, live }: { c: CopySet; locale: 
   </div>;
 }
 
-function RevisionNavigator({ c, messageId, revisions, onRevision }: { c: CopySet; messageId: string; revisions: MessageRevision[]; onRevision: (branchId: string) => void }) {
+function RevisionNavigator({ c, messageId, revisions, locked, onRevision }: { c: CopySet; messageId: string; revisions: MessageRevision[]; locked: boolean; onRevision: (branchId: string) => void }) {
   if (revisions.length < 2) return null;
   const index = Math.max(0, revisions.findIndex((revision) => revision.messageId === messageId));
-  return <div className="revision-navigator" aria-label={`${index + 1} / ${revisions.length}`}><button title={c.previousRevision} aria-label={c.previousRevision} disabled={index === 0} onClick={() => onRevision(revisions[index - 1].branchId)}><ChevronLeft size={14} /></button><span>{index + 1} / {revisions.length}</span><button title={c.nextRevision} aria-label={c.nextRevision} disabled={index === revisions.length - 1} onClick={() => onRevision(revisions[index + 1].branchId)}><ChevronRight size={14} /></button></div>;
+  return <div className="revision-navigator" aria-label={`${index + 1} / ${revisions.length}`}><button title={c.previousRevision} aria-label={c.previousRevision} disabled={locked || index === 0} onClick={() => onRevision(revisions[index - 1].branchId)}><ChevronLeft size={14} /></button><span>{index + 1} / {revisions.length}</span><button title={c.nextRevision} aria-label={c.nextRevision} disabled={locked || index === revisions.length - 1} onClick={() => onRevision(revisions[index + 1].branchId)}><ChevronRight size={14} /></button></div>;
 }
 
 function AttachmentGrid({ attachments }: { attachments: StoredAttachment[] }) {

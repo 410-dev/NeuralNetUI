@@ -6,7 +6,7 @@ import { FloatingMenu } from "./floating-menu";
 import {
   Copy, Download, Pencil, SlidersHorizontal, Trash2, UserRound, LogOut, Pin, PinOff, Settings, EllipsisVertical,
 } from "lucide-react";
-import { ReactNode, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import type { CopySet } from "./chat-copy";
 import { useLongPress } from "./chat-parts";
 

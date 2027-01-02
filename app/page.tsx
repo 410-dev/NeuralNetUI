@@ -15,23 +15,24 @@ import { ATTENTION, AgentTasksView, AgentThreadProvider, taskPhase, threadIndex 
 import { choicePrefix } from "@/lib/agent/choice";
 import { animateRemove, useSlidingThumb } from "./motion";
 import type {
-  ChatWaitPhase, ChatBranch, ConnectionConfig, Conversation, ConversationSummary, MessageStep, ModelConfig,
-  PublicConfig, ReasoningPreset, StoredAttachment, StoredMessage, StorageFile, ToolEvent, AppearancePreferences,
-  ArtifactDocument,
+  ConnectionConfig, Conversation, ConversationSummary, ModelConfig, PublicConfig, ReasoningPreset, StoredAttachment,
+  StoredMessage, StorageFile, AppearancePreferences, ArtifactDocument,
 } from "@/lib/types";
 import { setUserPolicies } from "@/lib/client-policies";
 import { DEFAULT_POLICIES } from "@/lib/policies";
 import { UsageDonut } from "./usage-donut";
-import { USAGE_REFRESH_EVENT } from "@/lib/usage-popover";
 import { formatModelWeight } from "@/lib/plan-usage";
+import { BUILTIN_TOOL_PROVIDERS, mcpManifest, pendingApprovalKind, toolRequirementsMet } from "@/lib/tools/catalog";
+import { ClientResponseError, readApiResponse } from "@/lib/client-response";
+import { pushDevice } from "@/lib/client-push";
 import {
-  BUILTIN_TOOL_PROVIDERS, clientRendererFor, mcpManifest, pendingApprovalKind, toolRequirementsMet,
-} from "@/lib/tools/catalog";
-import { normalizeCodeRunResult, readCodeRunRequest } from "@/lib/tools/code-runner";
-import { runInBrowserSandbox } from "@/lib/code-runner-client";
-import { readApiResponse } from "@/lib/client-response";
+  branchOf, changeMessage, editInNewBranch, messageRevisionsOf, switchBranch, withArtifact, withRevision, type MessageRevision,
+} from "@/lib/open-chat";
+import { RemoteMediaContext } from "./remote-media";
+import { useBrowserTools } from "./use-browser-tools";
+import { useOpenChat, type ChatRequest } from "./use-open-chat";
 import { isSummarized, normalizeContextState, withoutContentOverride, type ContextState } from "@/lib/context-state";
-import { parseCompactCommand, type CompactCommand } from "@/lib/compact-command";
+import { parseCompactCommand } from "@/lib/compact-command";
 import { ContextView } from "./context-view";
 import {
   clearFunctionSelections, DEFAULT_TOOL_STATE, normalizeToolState, resolveProviderState, setProviderEnabled,
@@ -42,7 +43,6 @@ import { SidebarNav } from "./sidebar-nav";
 import { accentColorOf, accentVariables, DEFAULT_APPEARANCE, DEFAULT_LOGIN_APPEARANCE } from "@/lib/appearance";
 import { replaceAssistantContent } from "@/lib/transcript";
 import { greetingFor, timeBandFor } from "@/lib/greetings";
-import type { RepetitionFinding } from "@/lib/repetition";
 import { isTextAttachmentType, textAttachmentMimeType } from "@/lib/text-attachments";
 import {
   ArrowDown, Check, ChevronDown, Copy, LoaderCircle, Menu, X, Layers, ListChecks, MessageCircle, Power,
@@ -51,9 +51,8 @@ import {
 import { FormEvent, KeyboardEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createClientId } from "@/lib/client-id";
 import { pendingMultipleChoiceEvent } from "@/lib/conversation-messages";
-import { isNearScrollBottom } from "@/lib/chat-scroll";
+import { followAfterScroll, isNearScrollBottom } from "@/lib/chat-scroll";
 import { hasMobileComposerInput, shouldSubmitComposerOnEnter } from "@/lib/composer-keyboard";
-import { saveConversationRequest } from "@/lib/client-persistence";
 import { connectionForModel } from "@/lib/connection-drivers";
 import { connectedModels, modelServerState, onlineReplacement, type ServerState } from "@/lib/model-availability";
 import { aliasBaseModel, aliasFallbackBase, aliasWithBaseModel } from "@/lib/alias-base-model";
@@ -78,18 +77,16 @@ import {
   branchesHoldingRevision, deleteMessageEverywhere, deleteMessageFromBranch, revisionGroupOf,
 } from "@/lib/branch-deletion";
 import { copyFor } from "./chat-copy";
-import {
-  type ToolMenu, type QueuedPrompt, type MessageRevision, type ChatJobSnapshot, type CompletionOptions,
-  ToolMenuContext,
-} from "./chat-types";
-import { ToolCancelContext, ToolWrapContext, Message, CompactionStep } from "./chat-message";
+import { ToolMenuContext, type CompletionOptions, type ToolMenu } from "./chat-types";
+import { ToolCancelContext, ToolWrapContext, Message, CompactionStep, type MessageActions } from "./chat-message";
 import { Composer } from "./composer";
-import { serverClock, MarqueeText, ModelImageBadge } from "./chat-parts";
+import { MarqueeText, ModelImageBadge } from "./chat-parts";
 import { HistoryRow, ProfileCard } from "./chat-sidebar";
 import { type AuthStatus, AuthScreen } from "./auth-screen";
 import { ExportDialog } from "./export-dialog";
 import { SettingsPanel, ChatDataSettings } from "./settings-panel";
 
+const NO_REVISIONS: MessageRevision[] = [];
 const emptyConfig: PublicConfig = {
   connections: [{ id: "openai-default", name: "OpenAI API", driver: "openai", baseUrl: "http://localhost:8888/v1", apiKey: "", hasApiKey: false, models: [] }],
   profile: { name: "" },
@@ -159,25 +156,6 @@ function alignThreadAnchor(element: HTMLElement, attribute: "data-message-id" | 
   return true;
 }
 
-function normalizeConversationRevisions(record: Conversation): Conversation {
-  const branches = record.branches.map((branch) => ({ ...branch, messages: branch.messages.map((message) => ({ ...message })) }));
-  const groupByMessageId = new Map<string, string>();
-  for (const branch of branches) {
-    for (const message of branch.messages) {
-      const knownGroup = message.revisionGroupId || groupByMessageId.get(message.id);
-      if (knownGroup) { message.revisionGroupId = knownGroup; groupByMessageId.set(message.id, knownGroup); }
-    }
-    if (!branch.forkedFromMessageId || !branch.parentBranchId) continue;
-    const parent = branches.find((candidate) => candidate.id === branch.parentBranchId); if (!parent) continue;
-    const sourceIndex = parent.messages.findIndex((message) => message.id === branch.forkedFromMessageId); if (sourceIndex < 0) continue;
-    const source = parent.messages[sourceIndex]; const revision = branch.messages[sourceIndex];
-    if (!revision || revision.id === source.id || revision.role !== source.role) continue;
-    const groupId = source.revisionGroupId || groupByMessageId.get(source.id) || source.id;
-    revision.revisionGroupId = groupId; groupByMessageId.set(revision.id, groupId);
-  }
-  return { ...record, branches };
-}
-
 async function createThumbnail(file: File) {
   const bitmap = await createImageBitmap(file);
   const maxSide = 360;
@@ -193,16 +171,34 @@ async function createThumbnail(file: File) {
 
 export default function Home() {
   const [auth, setAuth] = useState<AuthStatus | null>(null);
+  const signedIn = auth?.authenticated === true;
   const [config, setConfig] = useState<PublicConfig>(emptyConfig);
   const [selectedModelId, setSelectedModelId] = useState("");
   const [selectedPresetId, setSelectedPresetId] = useState("");
   const [aliasBaseSelections, setAliasBaseSelections] = useState<Record<string, string>>({});
   // The alias whose base list is unfolded in the model picker.
   const [expandedAliasId, setExpandedAliasId] = useState("");
-  const [conversation, setConversation] = useState<Conversation | null>(null);
-  const [messages, setMessages] = useState<StoredMessage[]>([]);
   const [histories, setHistories] = useState<ConversationSummary[]>([]);
   const [draft, setDraft] = useState("");
+  const [draftAttachments, setDraftAttachments] = useState<StoredAttachment[]>([]);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const locale = config.preferences.language || "en";
+  const c = copyFor(locale);
+  // What this branch sends to the model: summary, dropped details and context-view edits.
+  const [contextState, setContextState] = useState<{ key: string; state: ContextState }>();
+  const agentSentHereRef = useRef(false);
+  const answerToolCalls = useBrowserTools((chatId, toolCallId, value) => { void fetch(`/api/chat/${chatId}/input`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ toolCallId, value }) }).catch(() => undefined); });
+  const chat = useOpenChat({
+    c, locale, request: options => chatRequest(options), onError: setError, onNotice: setNotice, onUnsent: prompts => restoreUnsent(prompts),
+    onCreated: created => navigateToChat(created.id, true),
+    onHistoriesChanged: async () => { await refreshHistories(); }, onSignedOut: () => void sessionEnded(),
+    onSnapshot: (snapshot, own) => answerToolCalls(snapshot, own || agentOpen && agentSentHereRef.current),
+    onAsked: (request, id) => void refreshRouting(request.modelId, request.aliasBaseModelId, id, "next"),
+    onAnswered: (request, id) => { void refreshRouting(request.modelId, request.aliasBaseModelId, id, "current"); void refreshModelContextWindow(request.modelId, request.aliasBaseModelId); },
+    onContextState: (key, state) => setContextState({ key, state }),
+  });
+  const { conversation, messages, activeBranch, isGenerating, pendingWait, queuedPrompts } = chat;
   useEffect(() => setUserPolicies(config.userPolicies), [config.userPolicies]);
   const [settingsOpen, setSettingsOpen] = useState(false);
   // The account's computer, once one is connected: its place in the sidebar, its dashboard, and the way to its settings.
@@ -254,10 +250,6 @@ export default function Home() {
   const [exportTarget, setExportTarget] = useState<Conversation | "all" | null>(null);
   const [personalizationOpen, setPersonalizationOpen] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
-  const [isGenerating, setIsGenerating] = useState(false);
-  const [pendingWait, setPendingWait] = useState<{ messageId: string; phase: ChatWaitPhase; progress?: number; startedAt?: number } | null>(null);
-  const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
   const [contextViewOpen, setContextViewOpenState] = useState(false);
   // The chat and the context view share one scroll box. Switching between them keeps the reader on the same message:
   // the message at the top of the view being left is put at the top of the other one; leaving the context view at a
@@ -300,8 +292,6 @@ export default function Home() {
     if (Math.abs(dx) < 1 && Math.abs(dy) < 1) return;
     target.animate([{ transform: `translate(${dx}px, ${dy}px)` }, { transform: "none" }], { duration: 640, easing: "cubic-bezier(.22,.8,.28,1)" });
   }, [chatStarted]);
-  // A /compact in progress (or finished without a reply to keep it on), shown below the thread.
-  const [manualCompaction, setManualCompaction] = useState<{ key: string; live: boolean; step: Extract<MessageStep, { kind: "compaction" }> }>();
   const [contextSummaryEditing, setContextSummaryEditing] = useState(false);
   const [searching, setSearching] = useState(false);
   const [storageOpen, setStorageOpen] = useState(false);
@@ -322,9 +312,7 @@ export default function Home() {
   const agentViewTabs = useSlidingThumb<HTMLDivElement>();
   function switchAgentView(next: "chat" | "tasks") { setAgentView(current => { if (current !== next) setAgentViewMotion(next === "tasks" ? "to-tasks" : "to-chat"); return next; }); }
   const agentRevisionRef = useRef<number | undefined>(undefined);
-  const agentWatchingRef = useRef(false);
   const agentSyncRef = useRef<() => void>(() => undefined);
-  const agentOpenRef = useRef(false);
   // The control panel docks beside the chat only when the window takes most of the screen width.
   const [agentDocked, setAgentDocked] = useState(false);
   // The task board shows its list and the selected thread side by side whenever the window is wide enough for both.
@@ -334,36 +322,23 @@ export default function Home() {
     measure(); window.addEventListener("resize", measure);
     return () => window.removeEventListener("resize", measure);
   }, []);
-  agentOpenRef.current = agentOpen;
-  // Scheduled runs write into chats on the server. The open chat checks for them, so it shows a run as it happens and
-  // never saves over messages it has not seen.
+  // Scheduled runs, other tabs and other devices write into chats too. The open chat asks about that, so it shows a run
+  // as it happens and what was added elsewhere.
   const openScheduledTask = useCallback((id: string) => setSchedulesOpen({ focusId: id }), []);
   useEffect(() => { if (new URLSearchParams(window.location.search).get("schedules") === "1") setSchedulesOpen({}); }, []);
-  const scheduleWatchRef = useRef<{ generating: boolean; conversation: Conversation | null; reloading: boolean }>({ generating: false, conversation: null, reloading: false });
-  scheduleWatchRef.current.generating = isGenerating; scheduleWatchRef.current.conversation = conversation;
   useEffect(() => {
-    if (!config.account?.id) return;
+    if (!config.account?.id || !signedIn) return;
     const id = !agentOpen && conversation && !conversation.temporary ? conversation.id : "";
     let stopped = false;
     const check = async () => {
       if (document.hidden || stopped) return;
-      const body = await fetch(`/api/schedules/pulse${id ? `?conversationId=${encodeURIComponent(id)}` : ""}`, { cache: "no-store" }).then(response => response.ok ? response.json() : undefined).catch(() => undefined) as { activeTotal?: number; chatTasks?: number; scheduledSeq?: number; busy?: boolean; scheduledBusy?: boolean; computer?: { online?: boolean } | null } | undefined;
+      const response = await fetch(`/api/schedules/pulse${id ? `?conversationId=${encodeURIComponent(id)}` : ""}`, { cache: "no-store" }).catch(() => undefined);
+      if (response?.status === 401) { void sessionEnded(); return; }
+      const body = response?.ok ? await response.json().catch(() => undefined) as { activeTotal?: number; chatTasks?: number; scheduledSeq?: number; updatedAt?: string; busy?: boolean; scheduledBusy?: boolean; computer?: { online?: boolean } | null } | undefined : undefined;
       if (!body || stopped) return;
       setComputer(body.computer ?? null);
       setSchedulePulse({ activeTotal: body.activeTotal || 0, chatTasks: body.chatTasks || 0, conversationId: id || undefined });
-      const watch = scheduleWatchRef.current;
-      if (!id || watch.generating || watch.reloading || watch.conversation?.id !== id) return;
-      if (!body.scheduledBusy && (body.scheduledSeq ?? 0) <= (watch.conversation.scheduledSeq ?? 0)) return;
-      watch.reloading = true;
-      try {
-        const response = await fetch(`/api/conversations/${encodeURIComponent(id)}`, { cache: "no-store" });
-        if (!response.ok || stopped || scheduleWatchRef.current.conversation?.id !== id || scheduleWatchRef.current.generating) return;
-        const next = normalizeConversationRevisions(await response.json() as Conversation);
-        const branch = next.branches.find(item => item.id === next.activeBranchId) || next.branches[0];
-        setConversation(next); setMessages(branch?.messages || []);
-        if (body.scheduledBusy || body.busy) void watchChatJob(next, branch?.id || next.activeBranchId, true);
-        void refreshHistories().catch(() => undefined);
-      } finally { scheduleWatchRef.current.reloading = false; }
+      if (id) void chat.refresh(body);
     };
     void check();
     const timer = window.setInterval(() => void check(), id ? 10_000 : 60_000);
@@ -371,13 +346,13 @@ export default function Home() {
     window.addEventListener("focus", focus);
     return () => { stopped = true; window.clearInterval(timer); window.removeEventListener("focus", focus); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [config.account?.id, conversation?.id, conversation?.temporary, agentOpen, vmConnectionId]);
+  }, [config.account?.id, signedIn, conversation?.id, conversation?.temporary, agentOpen, vmConnectionId]);
   const [drive, setDrive] = useState<{ folder: string | null } | null>(null);
   /** A view of its own (the drive or personalization) covers the chat or the agent. */
   const driveOver = drive !== null || personalizationOpen;
   // While the agent is open: follow its state, and tell the server this device is looking so it does not push here.
   useEffect(() => {
-    if (!agentOpen) return;
+    if (!agentOpen || !signedIn) return;
     // One id per window: closing one must not say that nobody looks while another is open.
     const deviceId = uid("window");
     const report = (visible: boolean) => fetch("/api/agent/presence", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ deviceId, visible }), keepalive: true }).catch(() => undefined);
@@ -389,28 +364,23 @@ export default function Home() {
     void report(visible());
     document.addEventListener("visibilitychange", onVisibility);
     return () => { window.clearInterval(poll); window.clearInterval(heartbeat); document.removeEventListener("visibilitychange", onVisibility); void report(false); };
-  }, [agentOpen, driveOver]);
+  }, [agentOpen, driveOver, signedIn]);
   const [storagePickerOpen, setStoragePickerOpen] = useState(false);
   const [chatManagerOpen, setChatManagerOpen] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
   const [renameTarget, setRenameTarget] = useState<ConversationSummary | null>(null);
-  // A loop the server found in the response streaming now, and the loops the person chose to ignore.
-  const [repetitionAlert, setRepetitionAlert] = useState<{ conversationId: string; messageId: string; finding: RepetitionFinding } | null>(null);
+  // The loops in a response the person chose to ignore.
   const [dismissedRepetitions, setDismissedRepetitions] = useState<string[]>([]);
-  const retryAfterStopRef = useRef("");
   // The history row whose actions a long-press revealed on a touch screen.
   const [duplicating, setDuplicating] = useState(false);
   const [temporaryMode, setTemporaryMode] = useState(false);
   const [hiddenActivityChats, setHiddenActivityChats] = useState<Record<string, boolean>>({});
   const activityHidden = Boolean(conversation?.id && hiddenActivityChats[conversation.id]);
   const [promoting, setPromoting] = useState(false);
-  // Names the temporary chat that is still open, so the server keeps it and sweeps any other.
-  const temporaryIdRef = useRef("");
   useEffect(() => { setCollapsed(localStorage.getItem("neural-sidebar-collapsed") === "true"); }, []);
   const appearance: AppearancePreferences = config.preferences.appearance || DEFAULT_APPEARANCE;
   const { mounted: modelMenuMounted, closing: modelMenuClosing } = usePopoverPresence(modelMenuOpen);
   const [accentPreview, setAccentPreview] = useState("");
-  const signedIn = auth?.authenticated === true;
   useEffect(() => {
     const root = document.documentElement;
     const accent = accentPreview || (signedIn ? accentColorOf(appearance) : auth?.loginAccent || accentColorOf(appearance));
@@ -424,7 +394,6 @@ export default function Home() {
   // Personalization: the account's settings with the switches chosen last, and what the open chat keeps for itself.
   const [personal, setPersonal] = useState<{ settings: PersonalizationSettings; switches: PersonalSwitches; agentEnabled: boolean } | null>(null);
   const [chatPersonal, setChatPersonal] = useState<{ chatId: string; switches: PersonalSwitches; prompts: PromptRecord[] }>();
-  const [draftAttachments, setDraftAttachments] = useState<StoredAttachment[]>([]);
   const [uploadingImages, setUploadingImages] = useState(false);
   const [toolState, setToolState] = useState<ToolState>(DEFAULT_TOOL_STATE);
   // Built-in tools this account may use, then the account's own MCP connections. The server enforces the same rules.
@@ -497,10 +466,6 @@ export default function Home() {
     return () => controller.abort();
   }, [conversation?.id, agentOpen]);
   const [renderedMessageCount, setRenderedMessageCount] = useState(60);
-  const [queuedPrompts, setQueuedPrompts] = useState<QueuedPrompt[]>([]);
-  const abortRef = useRef<AbortController | null>(null);
-  const abandonRef = useRef(false);
-  const queuedPromptsRef = useRef<QueuedPrompt[]>([]);
   const threadRef = useRef<HTMLDivElement>(null);
   // Set when a saved chat is opened: its thread starts with the last request at the top instead of at the bottom.
   const revealLastRequestRef = useRef(false);
@@ -508,29 +473,11 @@ export default function Home() {
   const revealBottomRef = useRef(false);
   const revealHoldRef = useRef<(() => void) | undefined>(undefined);
   const autoFollowThreadRef = useRef(true);
+  /** When the reader last scrolled by hand; anything else that scrolls the thread does not stop it from following. */
+  const threadIntentRef = useRef(0);
   const [threadAutoFollow, setThreadAutoFollow] = useState(true);
   const selectedModelIdRef = useRef("");
   const pendingConversationIdRef = useRef("");
-  const handledLocationCallsRef = useRef(new Set<string>());
-  const handledCodeCallsRef = useRef(new Set<string>());
-
-  function replaceQueue(next: QueuedPrompt[]) {
-    queuedPromptsRef.current = next;
-    setQueuedPrompts(next);
-  }
-
-  function removeQueuedPrompt(id: string, deleteAttachments = true) {
-    const queued = queuedPromptsRef.current.find((item) => item.id === id);
-    replaceQueue(queuedPromptsRef.current.filter((item) => item.id !== id));
-    if (deleteAttachments) queued?.attachments.filter(attachment=>!attachment.fromStorage).forEach((attachment) => fetch(`/api/uploads/${attachment.id}`, { method: "DELETE" }).catch(() => undefined));
-  }
-
-  function clearQueuedPrompts() {
-    const queued = queuedPromptsRef.current;
-    replaceQueue([]);
-    queued.forEach((prompt) => prompt.attachments.filter(attachment=>!attachment.fromStorage).forEach((attachment) => fetch(`/api/uploads/${attachment.id}`, { method: "DELETE" }).catch(() => undefined)));
-  }
-
   // A focused number field would otherwise step its value while the wheel scrolls the page past it.
   useEffect(() => {
     const guard = (event: globalThis.WheelEvent) => {
@@ -541,17 +488,18 @@ export default function Home() {
     return () => document.removeEventListener("wheel", guard, { capture: true });
   }, []);
 
-  useEffect(() => { fetch("/api/auth/status").then((response) => response.json()).then(setAuth).catch(() => setAuth({ setupRequired: false, authenticated: false, user: null })); }, []);
+  useEffect(() => { fetch("/api/auth/status").then(response => readApiResponse<AuthStatus>(response)).then(setAuth).catch(() => setAuth({ setupRequired: false, authenticated: false, user: null })); }, []);
 
   useEffect(() => {
     if (!auth?.authenticated) return;
-    const openedId = decodeURIComponent(window.location.pathname).match(/^\/chat\/([a-zA-Z0-9_-]+)\/?$/)?.[1];
-    Promise.all([fetch("/api/config").then((r) => r.json()), fetch(`/api/conversations${openedId ? `?keepTemporary=${encodeURIComponent(openedId)}` : ""}`).then((r) => r.json())])
-      .then(async ([next, stored]: [PublicConfig, { conversations: ConversationSummary[] }]) => {
+    Promise.all([fetch("/api/config").then(response => readApiResponse<PublicConfig>(response)), fetch("/api/conversations").then(response => readApiResponse<{ conversations?: ConversationSummary[] }>(response))])
+      .then(async ([next, stored]) => {
         setConfig(next);
         void showAuditNotices(next.preferences.language === "ko");
         setToolState(current => setStorageFolder(normalizeToolState(next.preferences.enabledTools), current.providers.storage?.folder));
         setHistories(stored.conversations || []);
+        // The same person signed in again after the session had ended: everything on screen is still theirs.
+        if (config.account?.id === next.account?.id) { void chat.follow(true); return; }
         const visible = next.models.filter((model) => model.visible !== false&&(next.planModelIds.includes(model.id)||next.planModelIds.includes(model.sourceModel)));
         const first = visible.find((model) => model.id === next.preferences.defaultModelId) || visible[0];
         const firstPreset = first?.reasoningPresets.find((preset) => preset.id === next.preferences.defaultReasoningPresetId) || first?.reasoningPresets[0];
@@ -560,7 +508,7 @@ export default function Home() {
         if (routeId) await loadConversation(routeId, false, true);
         else if (new URLSearchParams(window.location.search).get("agent") === "1") openAgent(true);
         else { const folder = driveFolder(), personalization = personalizationAddress(); newChat(true); if (folder !== undefined) showDrive(folder, "replace"); else if (personalization) showPersonalization("replace"); }
-      }).catch(() => setError("설정 또는 대화 기록을 불러오지 못했습니다."));
+      }).catch(caught => { if (caught instanceof ClientResponseError && caught.status === 401) void sessionEnded(); else setError(c.loadWorkspaceFailed); });
   }, [auth?.authenticated]);
 
   useEffect(() => {
@@ -745,9 +693,7 @@ export default function Home() {
       const target = lastRequest ? element.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(lastRequest.id)}"]`) : null;
       if (target) element.scrollTop += target.getBoundingClientRect().top - element.getBoundingClientRect().top - 12;
       else element.scrollTop = element.scrollHeight;
-      const following = isNearScrollBottom(element);
-      autoFollowThreadRef.current = following;
-      setThreadAutoFollow(following);
+      followThread(isNearScrollBottom(element));
     };
     reveal();
     // Rendered Markdown, code and media keep changing heights above the request for a moment after the first
@@ -770,9 +716,13 @@ export default function Home() {
       if (element && autoFollowThreadRef.current) element.scrollTo({ top: element.scrollHeight });
     });
     return () => cancelAnimationFrame(frame);
-  }, [messages, manualCompaction]);
-  const locale = config.preferences.language || "en";
-  const c = copyFor(locale);
+  }, [messages, chat.compaction]);
+  // Keys that scroll reach the document when nothing in the thread has the focus.
+  useEffect(() => {
+    const scrolls = (event: globalThis.KeyboardEvent) => { if (["PageUp", "PageDown", "ArrowUp", "ArrowDown", "Home", "End", " "].includes(event.key) && !(event.target instanceof HTMLElement && event.target.closest("textarea, input, select, [contenteditable]"))) threadIntentRef.current = Date.now(); };
+    document.addEventListener("keydown", scrolls);
+    return () => document.removeEventListener("keydown", scrolls);
+  }, []);
   // The document was served as Korean whatever the person had chosen, so an English interface was
   // announced in a Korean voice. The chosen language owns the document's own language too.
   useEffect(() => { document.documentElement.lang = locale; }, [locale]);
@@ -834,7 +784,7 @@ export default function Home() {
   useEffect(() => {
     if (!replacementModel) return;
     const previous = visibleModels.find(model => model.id === selectedModelIdRef.current);
-    if (previous && !agentOpenRef.current) setModelReplacement({ from: previous.name, to: replacementModel.name, toId: replacementModel.id });
+    if (previous && !agentOpen) setModelReplacement({ from: previous.name, to: replacementModel.name, toId: replacementModel.id });
     selectedModelIdRef.current = replacementModel.id; setSelectedModelId(replacementModel.id);
     setSelectedPresetId((current) => replacementModel.reasoningPresets.some((preset) => preset.id === current) ? current : replacementModel.reasoningPresets.find((preset) => preset.id === config.preferences.defaultReasoningPresetId)?.id || replacementModel.reasoningPresets[0]?.id || "");
   }, [replacementModel, config.preferences.defaultReasoningPresetId]);
@@ -871,29 +821,25 @@ export default function Home() {
   const automaticSwitchKey = automaticSwitch ? [selectedModel?.id, selectedAliasBase?.id || "", automaticSwitch.from].join("\n") : "";
   const [switchNoticeKey, setSwitchNoticeKey] = useState("");
   const [acknowledgedSwitchKey, setAcknowledgedSwitchKey] = useState("");
-  const [sendHeld, setSendHeld] = useState(false);
+  /** A message sent while the model servers are being checked: what it was and the chat it was for. */
+  const [heldSend, setHeldSend] = useState<{ chatKey: string; text: string; attachments: StoredAttachment[]; override?: { text: string; contextPrefix?: string } } | null>(null);
+  const chatKey = () => agentOpen ? "agent" : chat.current()?.id || pendingConversationIdRef.current;
   const switchNotice = automaticSwitch && switchNoticeKey === automaticSwitchKey ? c.modelSwitchedNotice.replace("{from}", automaticSwitch.from).replace("{to}", automaticSwitch.to) : "";
   // A held send goes out once the refresh has answered and any replacement it caused has settled, so it is
   // checked against the current model list (and may stop at the switch notice instead).
   useEffect(() => {
-    if (!sendHeld || serverCheckInFlight || replacementModel) return;
-    setSendHeld(false);
-    if (draft.trim() || draftAttachments.length) void sendMessage();
-  }, [sendHeld, serverCheckInFlight, replacementModel]);
-  // A retry waits for the stopped response to be saved, then regenerates it (or re-sends the request if nothing was kept).
-  useEffect(() => {
-    const messageId = retryAfterStopRef.current;
-    if (!messageId || isGenerating || !conversation) return;
-    retryAfterStopRef.current = "";
-    const branch = conversation.branches.find(item => item.id === conversation.activeBranchId) || conversation.branches[0];
-    if (branch?.messages.some(message => message.id === messageId && message.role === "assistant")) void regenerateAssistantMessage(messageId);
-    else { const request = [...(branch?.messages || [])].reverse().find(message => message.role === "user"); if (request) void regenerateUserMessage(request.id); }
-  }, [isGenerating, conversation]);
-  const visibleRepetition = repetitionAlert && isGenerating && !dismissedRepetitions.includes(`${repetitionAlert.messageId}:${repetitionAlert.finding.id}`) ? repetitionAlert.finding : undefined;
+    if (!heldSend || serverCheckInFlight || replacementModel) return;
+    setHeldSend(null);
+    // Another chat is open or the text was changed since: it stays in the composer.
+    if (heldSend.chatKey !== chatKey() || !heldSend.override && (heldSend.text !== draft || heldSend.attachments !== draftAttachments)) return;
+    void sendMessage(undefined, heldSend.override);
+  }, [heldSend, serverCheckInFlight, replacementModel]);
+  // Writing on takes the send back.
+  useEffect(() => { setHeldSend(current => current && !current.override && (current.text !== draft || current.attachments !== draftAttachments) ? null : current); }, [draft, draftAttachments]);
+  const visibleRepetition = chat.repetition && isGenerating && !dismissedRepetitions.includes(`${chat.repetition.messageId}:${chat.repetition.finding.id}`) ? chat.repetition.finding : undefined;
   const isAdmin = config.account?.role === "admin" || config.account?.role === "superadmin";
   const showModelWeights = config.showModelWeights === true;
   const canManageInference = isAdmin;
-  const activeBranch = conversation?.branches.find((branch) => branch.id === conversation.activeBranchId);
   const pendingChoice = pendingMultipleChoiceEvent(messages);
   const pendingApproval = useMemo(() => {
     for (let messageIndex = messages.length - 1; messageIndex >= 0; messageIndex -= 1) {
@@ -970,8 +916,6 @@ export default function Home() {
       return gone && { kind: "gone" as const, modelName: gone.modelName, onLoad: () => usePromptHere(gone.prompt), onDelete: () => void changeRecord("remove", gone.modelId, gone.presetId) };
     })(),
   };
-  // What this branch sends to the model: summary, dropped details and context-view edits.
-  const [contextState, setContextState] = useState<{ key: string; state: ContextState }>();
   const contextKey = conversation && activeBranch ? `${conversation.id}:${activeBranch.id}` : "";
   const branchContext = contextState?.key === contextKey ? contextState.state : undefined;
   const refreshContextState = async () => {
@@ -1000,9 +944,7 @@ export default function Home() {
       if (!place || place.atBottom) element.scrollTop = element.scrollHeight;
       else if (!alignThreadAnchor(element, "data-message-id", place)) element.scrollTop = place.scrollTop;
     }
-    const following = isNearScrollBottom(element);
-    autoFollowThreadRef.current = following;
-    setThreadAutoFollow(following);
+    followThread(isNearScrollBottom(element));
   }, [contextViewOpen]);
   // What follows the system prompt, as the server would send it now.
   const [contextSections, setContextSections] = useState<PersonalSection[]>([]);
@@ -1018,7 +960,7 @@ export default function Home() {
     const key = `${conversation.id}:${activeBranch.id}`;
     setContextState({ key, state });
     const response = await fetch(`/api/conversations/${encodeURIComponent(conversation.id)}/context`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ branchId: activeBranch.id, state }) }).catch(() => undefined);
-    if (!response?.ok) { setError(locale === "ko" ? "컨텍스트 변경을 저장하지 못했습니다." : "The context change could not be saved."); return false; }
+    if (!response?.ok) { setError(c.contextSaveFailed); return false; }
     return true;
   };
   // Tool definitions (and the agent's own prompt) go with every request; the server estimates them for the tools
@@ -1032,7 +974,7 @@ export default function Home() {
     const [modelId, aliasBaseModelId, tools, conversationId, , switches, , temporary] = JSON.parse(overheadKey) as [string, string | undefined, ToolState, string, number, PersonalSwitches | null, unknown, boolean];
     const controller = new AbortController();
     const timer = setTimeout(() => {
-      void fetch("/api/chat/overhead", { method: "POST", signal: controller.signal, headers: { "Content-Type": "application/json" }, body: JSON.stringify({ modelId, aliasBaseModelId, tools, conversationId: conversationId || undefined, personalization: switches ?? undefined, temporary, clientContext: { timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, locale: navigator.language, language: config.preferences.language } }) })
+      void fetch("/api/chat/overhead", { method: "POST", signal: controller.signal, headers: { "Content-Type": "application/json" }, body: JSON.stringify({ modelId, aliasBaseModelId, tools, conversationId: conversationId || undefined, personalization: switches ?? undefined, temporary, clientContext: clientContext() }) })
         .then(response => response.ok ? response.json() as Promise<{ toolDefinitionTokens: number; systemTokens: number }> : undefined)
         .then(body => { if (body) setRequestOverhead({ key: overheadKey, value: { definitions: body.toolDefinitionTokens, system: body.systemTokens } }); })
         .catch(() => undefined);
@@ -1055,19 +997,8 @@ export default function Home() {
     return runs;
   }, [agentOpen, messages]);
   const contextBreakdown = useMemo(() => contextUsage(messages, rememberReasoning, draft, selectedSystemPrompt, draftAttachments.length, branchContext, overhead), [messages, rememberReasoning, draft, selectedSystemPrompt, draftAttachments.length, branchContext, overhead]);
-  const messageRevisions = useMemo(() => {
-    const groups = new Map<string, Map<string, MessageRevision>>();
-    for (const branch of conversation?.branches || []) {
-      for (const message of branch.messages) {
-        const groupId = message.revisionGroupId || message.id;
-        const group = groups.get(groupId) || new Map<string, MessageRevision>();
-        const existing = group.get(message.id);
-        if (!existing || branch.updatedAt.localeCompare(existing.updatedAt) > 0) group.set(message.id, { messageId: message.id, branchId: branch.id, updatedAt: branch.updatedAt });
-        groups.set(groupId, group);
-      }
-    }
-    return new Map([...groups].map(([groupId, revisions]) => [groupId, [...revisions.values()]]));
-  }, [conversation]);
+  const revisionsRef = useRef<Map<string, MessageRevision[]>>(new Map());
+  const messageRevisions = useMemo(() => revisionsRef.current = messageRevisionsOf(conversation, revisionsRef.current), [conversation]);
   const userFirstName = config.profile.name.trim().split(/\s+/)[0];
   const temporaryActive = temporaryMode || conversation?.temporary === true;
   // Animate the greeting only when the mode changes on screen, not on every visit to a new chat.
@@ -1107,7 +1038,7 @@ export default function Home() {
     const noticeId = agentThread.latestNotice.get(runId);
     window.setTimeout(() => {
       const target = noticeId ? document.querySelector(`[data-message-id="${CSS.escape(noticeId)}"]`) : null;
-      if (target) { target.scrollIntoView({ block: "center", behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" }); target.classList.add("flash"); window.setTimeout(() => target.classList.remove("flash"), 1400); }
+      if (target) { followThread(false); target.scrollIntoView({ block: "center", behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" }); target.classList.add("flash"); window.setTimeout(() => target.classList.remove("flash"), 1400); }
     }, 60);
   }
   const [greeting, setGreeting] = useState("");
@@ -1127,27 +1058,9 @@ export default function Home() {
   }, [config.account?.id, userFirstName, locale, mainVisible, temporaryActive, mainVisit, appearance.greetings]);
 
   async function refreshHistories() {
-    const keep = temporaryIdRef.current ? `?keepTemporary=${encodeURIComponent(temporaryIdRef.current)}` : "";
-    const result = await fetch(`/api/conversations${keep}`).then((r) => r.json());
+    const result = await readApiResponse<{ conversations?: ConversationSummary[] }>(await fetch("/api/conversations", { cache: "no-store" }), locale);
     setHistories(result.conversations || []);
-  }
-
-  async function persist(next: Conversation, create = false) {
-    try {
-      const saved = await saveConversationRequest(next, create);
-      temporaryIdRef.current = saved.temporary ? saved.id : "";
-      setConversation(saved);
-      // The server put back scheduled messages this tab had not seen yet: show them too.
-      if (saved.scheduledMerged) setMessages(saved.branches.find(branch => branch.id === saved.activeBranchId)?.messages || []);
-      if (create) navigateToChat(saved.id, true);
-      await refreshHistories().catch(() => undefined);
-      return true;
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "Unable to save conversation.");
-      const previousBranch = conversation?.branches.find(branch => branch.id === conversation.activeBranchId);
-      setMessages(previousBranch?.messages || []);
-      return false;
-    }
+    return result.conversations || [];
   }
 
   function chooseModel(model: ModelConfig) {
@@ -1155,24 +1068,12 @@ export default function Home() {
     selectedModelIdRef.current = model.id; setSelectedModelId(model.id); setSelectedPresetId(model.reasoningPresets[0]?.id || ""); setModelMenuOpen(false);
   }
 
-  async function setDefaultSelection(kind: "model" | "reasoning") {
-    if (kind === "model" && !selectedModel) return;
-    if (kind === "reasoning" && !selectedPreset) return;
-    const preferences = {
-      ...config.preferences,
-      ...(kind === "model" ? { defaultModelId: selectedModel?.id } : { defaultReasoningPresetId: selectedPreset?.id }),
-    };
-    const next = { ...config, preferences };
-    setConfig(next);
-    try {
-      const response = await fetch("/api/config?scope=personal", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(next) });
-      const body = await response.json();
-      if (!response.ok) throw new Error(body.error);
-      setConfig(body);
-    } catch (caught) {
-      setConfig(config);
-      setError(caught instanceof Error ? caught.message : "Unable to save the default selection.");
-    }
+  /** Saves one preference on its own and goes on with the account's fresh settings. */
+  async function savePreference(change: Partial<PublicConfig["preferences"]>) {
+    const previous = config.preferences;
+    setConfig(current => ({ ...current, preferences: { ...current.preferences, ...change } }));
+    try { setConfig(await sendJson<PublicConfig>("/api/preferences", "PATCH", change)); }
+    catch (caught) { setConfig(current => ({ ...current, preferences: previous })); failed(caught); }
   }
 
   /** Runs an alias on one base for this chat. Picking a base under an alias that is not selected selects that alias too. */
@@ -1193,16 +1094,9 @@ export default function Home() {
     const aliasBaseModelIds = { ...(config.preferences.aliasBaseModelIds || {}), [alias.id]: base.id };
     setConfig(current => ({ ...current, preferences: { ...current.preferences, aliasBaseModelIds } }));
     try {
-      const response = await fetch("/api/preferences/alias-bases", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ aliasId: alias.id, baseModelId: base.id }) });
-      const body = await response.json();
-      if (!response.ok) throw new Error(body.error);
-      setConfig(body);
-    } catch (caught) {
-      setConfig(previous);
-      setError(caught instanceof Error ? caught.message : "Unable to save the alias base model.");
-    }
+      setConfig(await sendJson<PublicConfig>("/api/preferences/alias-bases", "PUT", { aliasId: alias.id, baseModelId: base.id }));
+    } catch (caught) { setConfig(previous); failed(caught); }
   }
-
 
   async function unloadModel() {
     if (unloadingModel) return;
@@ -1222,32 +1116,28 @@ export default function Home() {
   /** Promotes the open temporary chat, letting the harness title it from the first exchange. */
   async function promoteTemporaryChat() {
     const id = conversation?.id;
-    if (!id || conversation?.temporary !== true) { temporaryIdRef.current = ""; setTemporaryMode(false); return; }
+    if (!id || conversation?.temporary !== true) { setTemporaryMode(false); return; }
+    const here = chat.signal();
     setPromoting(true); setError("");
     try {
-      const response = await fetch(`/api/conversations/${id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ promote: true }) });
-      const body = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(body.error || c.chatSaveFailed);
-      temporaryIdRef.current = ""; setTemporaryMode(false);
-      setConversation((current) => current && current.id === id ? { ...current, temporary: false, ...(body.title ? { title: body.title } : {}) } : current);
+      const body = await sendJson<{ title?: string }>(`/api/conversations/${id}`, "PATCH", { promote: true });
+      if (!here.aborted) { setTemporaryMode(false); chat.patch(current => ({ ...current, temporary: false, ...(body.title ? { title: body.title } : {}) })); }
       await refreshHistories();
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : c.chatSaveFailed);
-    } finally { setPromoting(false); }
+    } catch (caught) { setError(caught instanceof Error ? caught.message : c.chatSaveFailed); }
+    finally { if (!here.aborted) setPromoting(false); }
   }
 
+  function followThread(following: boolean) { autoFollowThreadRef.current = following; setThreadAutoFollow(following); }
+  /** Only the reader's own scrolling stops the thread from following the reply (see lib/chat-scroll.ts). */
   function handleThreadScroll() {
-    const element = threadRef.current;
-    if (element) {
-      const following = isNearScrollBottom(element);
-      autoFollowThreadRef.current = following;
-      setThreadAutoFollow(following);
-    }
+    const element = threadRef.current; if (!element) return;
+    const following = followAfterScroll(isNearScrollBottom(element), autoFollowThreadRef.current, threadIntentRef.current);
+    if (following !== autoFollowThreadRef.current || following !== threadAutoFollow) followThread(following);
   }
 
+  const markThreadIntent = () => { threadIntentRef.current = Date.now(); };
   function resumeThreadAutoFollow() {
-    autoFollowThreadRef.current = true;
-    setThreadAutoFollow(true);
+    followThread(true); threadIntentRef.current = 0;
     const element = threadRef.current;
     if (element) element.scrollTo({ top: element.scrollHeight, behavior: "smooth" });
   }
@@ -1261,26 +1151,22 @@ export default function Home() {
 
   function newChat(replaceUrl = false, temporary = false) {
     leaveCover();
-    agentOpenRef.current = false; setAgentOpen(false); setAgentDialog(null);
+    setAgentOpen(false); setAgentDialog(null);
     setMainVisit(value => value + 1);
-    abandonRef.current = true; abortRef.current?.abort();
-    clearQueuedPrompts();
-    draftAttachments.filter(attachment=>!attachment.fromStorage).forEach((attachment) => fetch(`/api/uploads/${attachment.id}`, { method: "DELETE" }).catch(() => undefined));
-    const abandoned = temporaryIdRef.current;
+    setDraft(""); setDraftAttachments([]); setHeldSend(null);
+    // What was queued in the chat that is left lands in the emptied composer.
+    chat.close();
     pendingConversationIdRef.current = uid("conversation");
     window.history[replaceUrl ? "replaceState" : "pushState"]({}, "", "/");
-    autoFollowThreadRef.current = true;
-    setThreadAutoFollow(true);
-    temporaryIdRef.current = ""; setTemporaryMode(temporary); setPromoting(false);
-    setDraftAttachments([]); setRenderedMessageCount(60); setIsGenerating(false); setPendingWait(null); setConversation(null); setMessages([]); setToolState(clearFunctionSelections); setDraft(""); setError(""); setMobileOpen(false);
-    // Leaving a temporary chat discards it; the refresh tells the server it is no longer open.
-    if (abandoned) void refreshHistories();
+    followThread(true);
+    setTemporaryMode(temporary); setPromoting(false);
+    setRenderedMessageCount(60); setToolState(clearFunctionSelections); setError(""); setMobileOpen(false);
   }
 
   /** Opens the agent: its main chat takes the chat surface, with the control panel beside it. */
   function openAgent(replaceUrl = false) {
     newChat(replaceUrl);
-    agentOpenRef.current = true; setAgentOpen(true); setAgentState(null); setAgentError(""); agentRevisionRef.current = undefined; agentWatchingRef.current = false;
+    setAgentOpen(true); setAgentState(null); setAgentError(""); agentRevisionRef.current = undefined;
     setAgentView("chat"); setAgentTaskId(undefined); setAgentViewMotion("");
     window.history.replaceState({}, "", "/?agent=1");
     window.setTimeout(() => agentSyncRef.current(), 0);
@@ -1288,85 +1174,79 @@ export default function Home() {
 
   /** Reads the agent's state; reloads its chat when something changed and follows a reply while one is being written. */
   async function syncAgent() {
-    try { await readAgent(); setAgentError(""); }
-    catch (error) { setAgentError(error instanceof Error ? error.message : String(error)); }
+    const here = chat.signal();
+    try { await readAgent(here); if (!here.aborted) setAgentError(""); }
+    catch (error) {
+      if (here.aborted) return;
+      if (error instanceof ClientResponseError && error.status === 401) { void sessionEnded(); return; }
+      setAgentError(error instanceof Error ? error.message : String(error));
+    }
   }
-  async function readAgent() {
-    const response = await fetch(`/api/agent?language=${locale === "ko" ? "ko" : "en"}`, { cache: "no-store" });
-    if (!response.ok) throw new Error(`${response.status} ${(await response.json().catch(() => ({})) as { error?: string }).error || response.statusText}`.trim());
-    const next = await response.json() as AgentState;
+  async function readAgent(here: AbortSignal) {
+    const next = await readApiResponse<AgentState>(await fetch(`/api/agent?language=${locale === "ko" ? "ko" : "en"}`, { cache: "no-store" }), locale);
+    if (here.aborted) return;
     setAgentState(next);
     if (!next.access.enabled || !next.conversationId) return;
     if (next.settings?.modelId && agentRevisionRef.current === undefined && visibleModels.some(model => model.id === next.settings!.modelId)) { selectedModelIdRef.current = next.settings.modelId; setSelectedModelId(next.settings.modelId); }
-    const changed = agentRevisionRef.current !== next.revision;
-    const opening = agentRevisionRef.current === undefined;
+    const opening = agentRevisionRef.current === undefined, changed = agentRevisionRef.current !== next.revision;
     agentRevisionRef.current = next.revision;
-    if (agentWatchingRef.current) return;
-    if (changed || !conversation) {
-      const loaded = await fetch(`/api/conversations/${next.conversationId}`, { cache: "no-store" }).then(item => item.ok ? item.json() as Promise<Conversation> : undefined).catch(() => undefined);
-      if (loaded && agentOpenRef.current) {
-        // Opening the agent shows the latest exchange: the thread starts at the bottom and stays there while it lays out.
-        if (opening) { revealLastRequestRef.current = true; revealBottomRef.current = true; }
-        setConversation(loaded); setMessages((loaded.branches.find(item => item.id === loaded.activeBranchId) || loaded.branches[0])?.messages || []);
-      }
-      if (next.mainBusy && loaded && agentOpenRef.current) {
-        agentWatchingRef.current = true;
-        void watchChatJob(loaded, loaded.activeBranchId, true).finally(() => { agentWatchingRef.current = false; agentRevisionRef.current = undefined; agentSyncRef.current(); });
-      }
-    }
+    if (chat.following() || !changed && chat.current()) return;
+    const loaded = await chat.load(next.conversationId, here).catch(() => undefined);
+    if (here.aborted) return;
+    if (!loaded) { agentRevisionRef.current = undefined; return; }
+    // Opening the agent shows the latest exchange: the thread starts at the bottom and stays there while it lays out.
+    if (opening) { revealLastRequestRef.current = true; revealBottomRef.current = true; }
+    chat.adopt(loaded);
+    if (next.mainBusy) void chat.follow(true).finally(() => { if (here.aborted) return; agentRevisionRef.current = undefined; agentSyncRef.current(); });
   }
   agentSyncRef.current = () => { void syncAgent(); };
 
   /** The person's message to the agent: sent to the agent, which answers now or right after its current reply. */
   async function sendAgentMessage(text: string, attachments: StoredAttachment[], requestModel: ModelConfig, presetId?: string, contextPrefix?: string) {
+    const here = chat.signal();
     // A generated-UI button press (contextPrefix) leaves what the person is typing alone.
     const userMessage: StoredMessage = { id: uid("user"), role: "user", content: text, attachments, createdAt: now(), ...(contextPrefix ? { contextPrefix } : {}) };
     if (!contextPrefix) { setDraft(""); setDraftAttachments([]); }
-    setMessages(current => [...current, userMessage]);
-    autoFollowThreadRef.current = true; setThreadAutoFollow(true);
+    chat.echo(userMessage); agentSentHereRef.current = true;
+    followThread(true);
     try {
-      const response = await fetch("/api/agent/messages", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ content: text, ...(contextPrefix ? { contextPrefix } : {}), attachments: attachments.map(({ id }) => ({ id })), modelId: requestModel.id, aliasBaseModelId: requestModel.isAlias ? selectedAliasBase?.id : undefined, reasoningPresetId: presetId, clientContext: { timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, locale: navigator.language, language: config.preferences.language } }) });
-      const body = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(body.error || `요청에 실패했습니다 (${response.status})`);
-    } catch (caught) { setError(caught instanceof Error ? caught.message : String(caught)); setMessages(current => current.filter(message => message.id !== userMessage.id)); if (!contextPrefix) setDraft(text); return; }
+      await sendJson("/api/agent/messages", "POST", { content: text, ...(contextPrefix ? { contextPrefix } : {}), attachments: attachments.map(({ id }) => ({ id })), modelId: requestModel.id, aliasBaseModelId: requestModel.isAlias ? selectedAliasBase?.id : undefined, reasoningPresetId: presetId, clientContext: clientContext() });
+    } catch (caught) {
+      if (!here.aborted) chat.dropEcho(userMessage.id);
+      failed(caught); restoreUnsent([{ content: text, attachments, contextPrefix }]);
+      return;
+    }
+    if (here.aborted) return;
     agentRevisionRef.current = undefined; await syncAgent();
   }
 
-  function resetWorkspaceForAuthChange() {
-    abandonRef.current = true; abortRef.current?.abort(); clearQueuedPrompts();
-    setConfig(structuredClone(emptyConfig)); selectedModelIdRef.current = ""; setSelectedModelId(""); setSelectedPresetId("");
-    setConversation(null); setSessionPrompts({}); setMessages([]); setHistories([]); setDraft(""); setDraftAttachments([]); setIsGenerating(false); setPendingWait(null); setError("");
-    // The settings preview holds the departing account's accent; drop it so the sign-in screen shows its own.
-    setSearching(false); setStorageOpen(false); setStoragePickerOpen(false); setChatManagerOpen(false); setExportTarget(null); setPersonalizationOpen(false); setMobileOpen(false); setAccentPreview("");
+  /** Puts text that was not sent back into the composer, above what has been typed since. */
+  function restoreUnsent(prompts: Array<{ content: string; attachments: StoredAttachment[]; contextPrefix?: string }>) {
+    const own = prompts.filter(prompt => !prompt.contextPrefix); if (!own.length) return;
+    setDraft(current => [...own.map(prompt => prompt.content), current].filter(text => text.trim()).join("\n\n"));
+    setDraftAttachments(current => [...new Map([...own.flatMap(prompt => prompt.attachments), ...current].map(item => [item.id, item])).values()]);
   }
 
   async function loadConversation(id: string, navigate = true, allowNew = false, selectedBranchId?: string) {
-    const abandoned = temporaryIdRef.current;
     // Opening a chat from the new-chat screen glides the composer down like a first send; URL loads dock at once.
     if (navigate && !messages.length) captureComposer();
+    setHeldSend(null);
     leaveCover();
-    setAgentOpen(false);
     try {
-      abandonRef.current = true; abortRef.current?.abort(); clearQueuedPrompts();
-      const response = await fetch(`/api/conversations/${id}`); const body = await response.json();
-      if (!response.ok) {
-        if (response.status === 404 && allowNew) { newChat(true); return; }
-        throw new Error(body.error);
-      }
-      const next = normalizeConversationRevisions(body as Conversation);
-      const branch = next.branches.find((item: ChatBranch) => item.id === next.activeBranchId) || next.branches[0];
-      autoFollowThreadRef.current = false;
-      revealLastRequestRef.current = true;
-      setThreadAutoFollow(true);
-      if (selectedBranchId && next.branches.some(item => item.id === selectedBranchId)) { next.activeBranchId = selectedBranchId; await saveConversationRequest(next, false); }
-      temporaryIdRef.current = next.temporary ? next.id : ""; setTemporaryMode(next.temporary === true); setPromoting(false);
-      setConversation(next); setMessages((selectedBranchId ? next.branches.find(item => item.id === selectedBranchId) : branch)?.messages || []);if(conversation?.id!==next.id)setToolState(clearFunctionSelections); selectedModelIdRef.current = next.modelId; setSelectedModelId(next.modelId);
-      setRenderedMessageCount(60);
-      setSelectedPresetId(next.reasoningPresetId || ""); setSessionPrompts(next.systemPromptOverrides || {}); setMobileOpen(false); setError("");
-      pendingConversationIdRef.current = next.id; if (navigate) navigateToChat(next.id);
-      if (abandoned && abandoned !== next.id) void refreshHistories();
-      if (!selectedBranchId || selectedBranchId === branch?.id) void watchChatJob(next, branch?.id || next.activeBranchId, true);
-    } catch (caught) { setError(caught instanceof Error ? caught.message : "대화를 불러오지 못했습니다."); }
+      const result = await chat.open(id, next => {
+        setAgentOpen(false);
+        if (pendingConversationIdRef.current !== next.id) setToolState(clearFunctionSelections);
+        pendingConversationIdRef.current = next.id;
+        autoFollowThreadRef.current = false; setThreadAutoFollow(true);
+        revealLastRequestRef.current = true;
+        setTemporaryMode(next.temporary === true); setPromoting(false);
+        selectedModelIdRef.current = next.modelId; setSelectedModelId(next.modelId); setSelectedPresetId(next.reasoningPresetId || "");
+        setRenderedMessageCount(60);
+        setSessionPrompts(next.systemPromptOverrides || {}); setMobileOpen(false); setError("");
+        if (navigate) navigateToChat(next.id);
+      }, selectedBranchId);
+      if (result === "missing") { if (allowNew) newChat(true); else setError(c.loadChatFailed); }
+    } catch (caught) { setError(caught instanceof Error ? caught.message : c.loadChatFailed); }
   }
 
   // The copy is a new chat in every identifier the database keys on, so both chats can be
@@ -1376,12 +1256,9 @@ export default function Home() {
     if (duplicating) return;
     setDuplicating(true);
     try {
-      const response = await fetch(`/api/conversations/${id}`, { cache: "no-store" });
-      if (!response.ok) throw new Error(c.duplicateChatFailed);
-      const source: Conversation = await response.json();
+      const source = await chat.load(id);
       const copy = duplicateConversation(source, { id: uid("conversation"), title, stamp: now(), newId: (kind) => uid(kind) });
-      const created = await fetch("/api/conversations", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(copy) });
-      if (!created.ok) { const body = await created.json().catch(() => ({})); throw new Error(body.error || c.duplicateChatFailed); }
+      await sendJson("/api/conversations", "POST", copy);
       // Without its source's folder limit the copy would see the whole storage, so it does not stay without it.
       const scoped = await fetch("/api/drive/scope", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ conversationId: copy.id, copyFrom: id }) }).catch(() => undefined);
       if (!scoped?.ok) { await fetch(`/api/conversations/${copy.id}`, { method: "DELETE" }).catch(() => undefined); throw new Error(c.duplicateChatFailed); }
@@ -1394,25 +1271,38 @@ export default function Home() {
     finally { setDuplicating(false); }
   }
 
+  /**
+   * Signs out and loads the page again, so that nothing of this account stays in memory for the next person. This
+   * device stops getting the account's notifications.
+   */
   async function signOut() {
-    resetWorkspaceForAuthChange();
-    setSsoResult("");
-    await fetch("/api/auth/logout", { method: "POST" }); setSettingsOpen(false); setAuth(await fetch("/api/auth/status").then((response) => response.json()).catch(() => ({ setupRequired: false, authenticated: false, user: null })));
+    try {
+      const device = await pushDevice();
+      if (chat.current()?.temporary) await fetch(`/api/conversations/${chat.current()!.id}`, { method: "DELETE" }).catch(() => undefined);
+      await sendJson("/api/auth/logout", "POST", device.nativeToken ? { nativeToken: device.nativeToken } : { endpoint: device.subscription?.endpoint });
+      await device.subscription?.unsubscribe().catch(() => undefined);
+      window.location.replace("/");
+    } catch (caught) { await notify({ tone: "danger", title: c.signOut, message: c.signOutFailed, detail: caught instanceof Error ? caught.message : undefined }); }
+  }
+
+  /** The session ended while the page was open: the sign-in screen covers the workspace until the same person is back. */
+  async function sessionEnded() {
+    const next = await fetch("/api/auth/status", { cache: "no-store" }).then(response => readApiResponse<AuthStatus>(response, locale)).catch(() => undefined);
+    if (next && !next.authenticated) setAuth(next);
   }
 
   /** The export dialog for one chat, whichever is open: a chat that is not loaded is fetched first. */
   async function downloadHistory(id: string) {
     if (id === conversation?.id) { setExportTarget(conversation); return; }
     try {
-      const { scheduledSeq: _seq, ...saved } = await readApiResponse<Conversation & { scheduledSeq?: number }>(await fetch(`/api/conversations/${id}`, { cache: "no-store" }), locale);
-      setExportTarget(saved);
+      setExportTarget(await chat.load(id));
     } catch (caught) { setError(caught instanceof Error ? caught.message : c.exportChat); }
   }
 
   async function deleteHistory(id: string) {
     if (!await askConfirm({ tone: "danger", title: c.deleteChat, message: c.confirmDeleteChat, confirmLabel: c.confirmDelete })) return;
     try {
-      if (id === conversation?.id) { await fetch(`/api/chat/${id}`, { method: "DELETE" }).catch(() => undefined); newChat(); }
+      if (id === conversation?.id) { await chat.stop(); newChat(); }
       const response = await fetch(`/api/conversations/${id}`, { method: "DELETE" });
       if (!response.ok) { const body = await response.json().catch(() => ({})); throw new Error(body.error || c.deleteChat); }
       // The row folds away before the list closes the gap.
@@ -1422,16 +1312,22 @@ export default function Home() {
   }
 
   /** Stops the response that is looping. Retry also asks for the same reply again once the stop has settled. */
-  async function stopRepeatingResponse(retry: boolean) {
-    const alert = repetitionAlert; if (!alert) return;
-    setRepetitionAlert(null);
-    if (retry) retryAfterStopRef.current = alert.messageId;
-    await fetch(`/api/chat/${alert.conversationId}`, { method: "DELETE" }).catch(() => undefined);
+  function stopRepeatingResponse(retry: boolean) {
+    if (chat.repetition) void chat.stopReply(retry ? chat.repetition.messageId : "");
   }
 
   function ignoreRepetition() {
-    const alert = repetitionAlert; if (!alert) return;
+    const alert = chat.repetition; if (!alert) return;
     setDismissedRepetitions(current => [...current.slice(-50), `${alert.messageId}:${alert.finding.id}`]);
+  }
+
+  async function renameChat(target: ConversationSummary, title: string) {
+    try {
+      await sendJson(`/api/conversations/${target.id}`, "PATCH", { title });
+      if (chat.current()?.id === target.id) chat.patch(current => ({ ...current, title }));
+      await refreshHistories();
+    } catch (caught) { setError(caught instanceof Error ? caught.message : c.renameFailed); }
+    finally { setRenameTarget(null); }
   }
 
   async function toggleHistoryPin(item: ConversationSummary) {
@@ -1447,32 +1343,33 @@ export default function Home() {
     if (!histories.length) return;
     if (!await askConfirm({ tone: "danger", title: c.deleteAllChats, message: c.confirmDeleteAllChats, detail: c.irreversibleAction, confirmLabel: c.confirmDelete })) return;
     try {
-      if (conversation?.id) await fetch(`/api/chat/${conversation.id}`, { method: "DELETE" }).catch(() => undefined);
-      newChat();
-      const response = await fetch("/api/conversations", { method: "DELETE" });
-      if (!response.ok) { const body = await response.json().catch(() => ({})); throw new Error(body.error || c.deleteAllChats); }
+      // A temporary chat and the agent's are not in the history and stay.
+      if (!agentOpen && conversation?.temporary !== true) { await chat.stop(); newChat(); }
+      await readApiResponse(await fetch("/api/conversations", { method: "DELETE" }), locale);
       setHistories([]);
     } catch (caught) { setError(caught instanceof Error ? caught.message : c.deleteAllChats); }
   }
 
+  /** Chats were deleted or restored elsewhere in the app: the open one closes if it is gone. */
   async function managedChatsChanged() {
-    const activeId=conversation?.id;const response=await fetch("/api/conversations",{cache:"no-store"});const body=await response.json().catch(()=>({}));if(!response.ok)return;
-    const next:ConversationSummary[]=body.conversations||[];setHistories(next);
-    if(activeId&&!next.some(item=>item.id===activeId)){await fetch(`/api/chat/${activeId}`,{method:"DELETE"}).catch(()=>undefined);newChat();}
+    try {
+      const next = await refreshHistories(), open = chat.current();
+      // The list never holds a temporary chat, the agent's, or one that is not stored yet.
+      if (!open || open.temporary || agentOpen || open.revision === undefined || next.some(item => item.id === open.id)) return;
+      newChat();
+    } catch (caught) { failed(caught); }
   }
 
-  async function switchBranch(branchId: string) {
-    if (!conversation) return;
-    const branch = conversation.branches.find((item) => item.id === branchId); if (!branch) return;
-    const next = { ...conversation, activeBranchId: branchId, updatedAt: now() };
-    setMessages(branch.messages); setRenderedMessageCount(60); await persist(next);
+  function showBranch(branchId: string) {
+    setRenderedMessageCount(60);
+    void chat.change(current => switchBranch(current, branchId, now()));
   }
 
-  function createConversation(firstMessage: StoredMessage, model: ModelConfig, preset?: ReasoningPreset): Conversation {
+  function createConversation(firstMessage: StoredMessage, model: { modelId: string; reasoningPresetId?: string }): Conversation {
     const stamp = now(); const branchId = uid("branch");
     return {
-      id: pendingConversationIdRef.current || uid("conversation"), title: firstMessage.content.trim() ? titleFrom(firstMessage.content) : c.imageChat, modelId: model.id,
-      reasoningPresetId: preset?.id, systemPromptOverrides: sessionPromptsRef.current, activeBranchId: branchId, temporary: temporaryMode, createdAt: stamp, updatedAt: stamp,
+      id: pendingConversationIdRef.current || uid("conversation"), title: firstMessage.content.trim() ? titleFrom(firstMessage.content) : c.imageChat, modelId: model.modelId,
+      reasoningPresetId: model.reasoningPresetId, systemPromptOverrides: sessionPromptsRef.current, activeBranchId: branchId, temporary: temporaryMode, createdAt: stamp, updatedAt: stamp,
       branches: [{ id: branchId, name: "Main", messages: [firstMessage], createdAt: stamp, updatedAt: stamp }],
     };
   }
@@ -1497,205 +1394,23 @@ export default function Home() {
   }
 
   async function submitToolInput(toolCallId: string, value: unknown) {
-    if (!conversation?.id && !pendingConversationIdRef.current) return false;
-    const conversationId = conversation?.id || pendingConversationIdRef.current;
-    try {
-      const response = await fetch(`/api/chat/${conversationId}/input`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ toolCallId, value }) });
-      if (!response.ok) { const body = await response.json().catch(() => ({})); setError(body.error || "도구 입력을 전달하지 못했습니다."); return false; }
-      return true;
-    } catch {
-      setError("도구 입력을 전달하지 못했습니다."); return false;
-    }
+    const id = chat.current()?.id; if (!id) return false;
+    try { await sendJson(`/api/chat/${id}/input`, "POST", { toolCallId, value }); return true; }
+    catch (caught) { setError(caught instanceof ClientResponseError ? caught.message : c.toolInputFailed); return false; }
   }
 
-  function provideBrowserLocation(conversationId: string, toolCallId: string) {
-    if (handledLocationCallsRef.current.has(toolCallId)) return;
-    handledLocationCallsRef.current.add(toolCallId);
-    const send = (value: unknown) => fetch(`/api/chat/${conversationId}/input`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ toolCallId, value }) }).catch(() => undefined);
-    if (!navigator.geolocation) { void send({ error: "Geolocation is not supported by this browser." }); return; }
-    navigator.geolocation.getCurrentPosition(
-      (position) => void send({ latitude: position.coords.latitude, longitude: position.coords.longitude, accuracy: position.coords.accuracy }),
-      (failure) => void send({ error: failure.message || "Location permission was denied." }),
-      { enableHighAccuracy: true, timeout: 20_000, maximumAge: 15_000 },
-    );
-  }
+  const clientContext = () => ({ timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, locale: navigator.language, language: config.preferences.language });
 
-  /** Runs a waiting code call in this browser's sandbox and sends the report back; the server never runs it. */
-  function runBrowserCode(conversationId: string, event: ToolEvent) {
-    if (handledCodeCallsRef.current.has(event.id)) return;
-    handledCodeCallsRef.current.add(event.id);
-    const send = (value: unknown) => fetch(`/api/chat/${conversationId}/input`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ toolCallId: event.id, value }) }).catch(() => undefined);
-    const request = readCodeRunRequest(event.arguments);
-    if (!request) { void send({ error: "The code request could not be read." }); return; }
-    void runInBrowserSandbox(request)
-      .then(raw => send(normalizeCodeRunResult(raw, request.language)))
-      .catch(caught => send({ error: caught instanceof Error ? caught.message : String(caught) }));
-  }
-
-  async function watchChatJob(working: Conversation, branchId: string, silent404 = false): Promise<Conversation | null> {
-    abandonRef.current = false;
-    const controller = new AbortController(); abortRef.current = controller;
-    const branch = working.branches.find((item) => item.id === branchId) || working.branches[0];
-    let baseMessages = branch?.messages || []; let terminal: ChatJobSnapshot | undefined;
-    try {
-      while (!controller.signal.aborted && !abandonRef.current && !terminal) {
-        try {
-          const response = await fetch(`/api/chat/${working.id}`, { signal: controller.signal, cache: "no-store" });
-          if (response.status === 404) {
-            const savedResponse = await fetch(`/api/conversations/${working.id}`, { signal: controller.signal, cache: "no-store" });
-            if (!savedResponse.ok) { if (!silent404) setError("실행 중인 채팅 작업을 찾지 못했습니다."); return null; }
-            const recovered = normalizeConversationRevisions(await savedResponse.json() as Conversation);
-            setConversation(recovered); setMessages(recovered.branches.find(item => item.id === branchId)?.messages || []);
-            return recovered;
-          }
-          if (!response.ok || !response.body) throw new Error("채팅 작업에 다시 연결하지 못했습니다.");
-          setIsGenerating(true);
-          const reader = response.body.getReader(); const decoder = new TextDecoder(); let buffer = "";
-          while (!controller.signal.aborted) {
-            const { value, done } = await reader.read(); if (done) break;
-            buffer += decoder.decode(value, { stream: true }); const records = buffer.split(/\r?\n\r?\n/); buffer = records.pop() || "";
-            for (const record of records) for (const line of record.split(/\r?\n/)) {
-              if (!line.startsWith("data:")) continue; const data = line.slice(5).trim(); if (!data || data === "[DONE]") continue;
-              const next = JSON.parse(data) as ChatJobSnapshot;
-              baseMessages = [...baseMessages.filter((message) => message.id !== next.message.id), next.message];
-              setMessages(baseMessages);
-              if (next.serverTime) serverClock.offset = Date.now() - next.serverTime;
-              setPendingWait(next.waitPhase ? { messageId: next.message.id, phase: next.waitPhase, progress: next.waitProgress, startedAt: next.waitPhaseStartedAt === undefined ? undefined : next.waitPhaseStartedAt + serverClock.offset } : null);
-              setRepetitionAlert(next.repetition && ["running", "waiting"].includes(next.status) ? { conversationId: next.conversationId, messageId: next.message.id, finding: next.repetition } : null);
-              setConversation((current) => current ? { ...current, branches: current.branches.map((item) => item.id === next.branchId ? { ...item, messages: baseMessages } : item) } : current);
-              const waitingLocation = next.message.toolEvents?.find((event) => clientRendererFor(event.name) === "location" && event.status === "waiting");
-              if (waitingLocation) provideBrowserLocation(next.conversationId, waitingLocation.id);
-              for (const event of next.message.toolEvents || []) if (event.status === "waiting" && clientRendererFor(event.name) === "code-runner") runBrowserCode(next.conversationId, event);
-              if (["completed", "stopped", "error"].includes(next.status)) { terminal = next; break; }
-            }
-            if (terminal) break;
-          }
-        } catch (caught) {
-          if (controller.signal.aborted || abandonRef.current) return null;
-          await new Promise((resolve) => window.setTimeout(resolve, 900));
-        }
-      }
-      if (!terminal) return null;
-      window.dispatchEvent(new Event(USAGE_REFRESH_EVENT));
-      // A routing model whose accounts all failed: the card above the reply already says which and why.
-      if (terminal.error && !terminal.errorInCard) setError(terminal.error);
-      const response = await fetch(`/api/conversations/${working.id}`, { cache: "no-store" });
-      if (!response.ok) return working;
-      const latest = normalizeConversationRevisions(await response.json() as Conversation);
-      const latestBranch = latest.branches.find((item) => item.id === branchId) || latest.branches[0];
-      setConversation(latest); setMessages(latestBranch?.messages || []); await refreshHistories(); return latest;
-    } finally {
-      if (abortRef.current === controller) { abortRef.current = null; setIsGenerating(false); setPendingWait(null); setRepetitionAlert(null); }
-    }
-  }
-
-  async function runCompletion(working: Conversation, branchId: string, requestMessages: StoredMessage[], create = false, revisionGroupId?: string, options?: CompletionOptions): Promise<Conversation | null> {
-    const requestedModelId = options?.modelId || selectedModelIdRef.current;
-    const liveModel = visibleModels.find((model) => model.id === requestedModelId);
-    const liveAliasDefinition = liveModel?.isAlias ? configuredVisibleModels.find(model => model.id === liveModel.id) : undefined;
-    const liveAliasBase = liveAliasDefinition ? resolveAliasBase(liveAliasDefinition).base : undefined;
-    const runtimeAliasBaseModelId = options?.aliasBaseModelId || (liveAliasBase && connectedBaseModels.some(model => model.id === liveAliasBase.id) ? liveAliasBase.id : undefined);
-    if (liveModel) {
-      const requestedPresetId = options?.reasoningPresetId || selectedPresetId;
-      const livePreset = liveModel.reasoningPresets.find((preset) => preset.id === requestedPresetId) || liveModel.reasoningPresets[0];
-      working = { ...working, modelId: liveModel.id, reasoningPresetId: livePreset?.id };
-    }
-    const placeholder: StoredMessage = { id: uid("assistant"), revisionGroupId, role: "assistant", content: "", reasoning: "", createdAt: now() };
-    setMessages([...requestMessages, placeholder]); setPendingWait({ messageId: placeholder.id, phase: "preparing-response" }); setIsGenerating(true); setError("");
-    try {
-      if (!await persist(working, create)) {
-        const lastUser = requestMessages.at(-1);
-        if (lastUser?.role === "user") {
-          setDraft(current => current || lastUser.content);
-          setDraftAttachments(current => current.length ? current : lastUser.attachments || []);
-        }
-        setIsGenerating(false); setPendingWait(null); return null;
-      }
-      void refreshRouting(working.modelId, runtimeAliasBaseModelId, working.id, "next");
-      const response = await fetch("/api/chat", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ conversationId: working.id, branchId, assistantMessageId: placeholder.id, revisionGroupId, modelId: working.modelId, aliasBaseModelId: runtimeAliasBaseModelId, reasoningPresetId: working.reasoningPresetId, systemPromptOverrides: sessionPromptsRef.current, personalization: sentSwitchesRef.current,
-          tools: options?.tools || toolState,
-          clientContext: { timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, locale: navigator.language, language: config.preferences.language },
-          messages: requestMessages.map((message) => ({ id: message.id, role: message.role, content: message.content, ...(message.contextPrefix ? { contextPrefix: message.contextPrefix } : {}), reasoning_content: message.reasoning, toolEvents: message.toolEvents, attachments: message.attachments?.map(({ id }) => ({ id })) })) }),
-      });
-      if (!response.ok) { const detail = await response.json().catch(() => ({})); throw new Error(detail.error || `요청에 실패했습니다 (${response.status})`); }
-      const completed = await watchChatJob(working, branchId); void refreshRouting(working.modelId, runtimeAliasBaseModelId, working.id, "current"); if (completed) void refreshModelContextWindow(working.modelId, runtimeAliasBaseModelId); return completed;
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "채팅 요청에 실패했습니다."); setMessages(requestMessages); setIsGenerating(false); setPendingWait(null); return null;
-    }
-  }
-
-  async function runCompletionAndDrain(working: Conversation, branchId: string, requestMessages: StoredMessage[], create = false, revisionGroupId?: string, options?: CompletionOptions) {
-    let latest = await runCompletion(working, branchId, requestMessages, create, revisionGroupId, options);
-    while (latest && !abandonRef.current && queuedPromptsRef.current.length) {
-      const queued = queuedPromptsRef.current[0];
-      removeQueuedPrompt(queued.id, false);
-      const model = visibleModels.find((item) => item.id === queued.modelId) || visibleModels[0];
-      if (!model) {
-        queued.attachments.filter(attachment=>!attachment.fromStorage).forEach((attachment) => fetch(`/api/uploads/${attachment.id}`, { method: "DELETE" }).catch(() => undefined));
-        setError(c.noModel);
-        continue;
-      }
-      const preset = model.reasoningPresets.find((item) => item.id === queued.reasoningPresetId) || model.reasoningPresets[0];
-      const branch = latest.branches.find((item) => item.id === latest?.activeBranchId) || latest.branches[0];
-      if (!branch) break;
-      const stamp = now();
-      const userMessage: StoredMessage = { id: queued.id, role: "user", content: queued.content, attachments: queued.attachments, createdAt: stamp };
-      const nextMessages = [...branch.messages, userMessage];
-      const next: Conversation = { ...latest, modelId: model.id, reasoningPresetId: preset?.id, updatedAt: stamp,
-        branches: latest.branches.map((item) => item.id === branch.id ? { ...item, messages: nextMessages, updatedAt: stamp } : item) };
-      latest = await runCompletion(next, branch.id, nextMessages, false, undefined, { ...queued, modelId: model.id, reasoningPresetId: preset?.id });
-    }
-    return latest;
-  }
-
-  /**
-   * /compact and /compact summarize: compact this branch's context now instead of sending a message. The work streams
-   * into a compaction block at the end of the thread (thinking and summary as they are written, then the time and
-   * the tokens saved), and the finished block is kept on the last reply.
-   */
-  async function runCompactCommand(mode: CompactCommand) {
-    const ko = locale === "ko";
-    if (isGenerating || manualCompaction?.live) { setError(ko ? "응답을 생성하거나 압축하는 동안에는 컨텍스트를 압축할 수 없습니다." : "The context cannot be compacted while a reply or another compaction is running."); return; }
-    if (!conversation || !activeBranch || !messages.length) { setError(ko ? "압축할 대화가 없습니다." : "There is no conversation to compact."); return; }
-    const key = `${conversation.id}:${activeBranch.id}`;
-    setDraft(""); setError(""); setNotice("");
-    autoFollowThreadRef.current = true; setThreadAutoFollow(true);
-    setManualCompaction({ key, live: true, step: { kind: "compaction", startedAt: Date.now() - serverClock.offset } });
-    try {
-      const response = await fetch(`/api/conversations/${encodeURIComponent(conversation.id)}/compact`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ branchId: activeBranch.id, mode, modelId: selectedModel?.id, aliasBaseModelId: selectedModel?.isAlias ? selectedAliasBase?.id : undefined }) });
-      if (!response.ok || !response.body) await readApiResponse(response, locale);
-      type Done = { state: unknown; method: "drop" | "summary" | "none"; savedTokens: number; seconds: number; startedAt: number; summary?: string; reasoning?: string };
-      let done: Done | undefined;
-      const reader = response.body!.getReader(); const decoder = new TextDecoder(); let buffer = "";
-      for (;;) {
-        const { value, done: ended } = await reader.read(); if (ended) break;
-        buffer += decoder.decode(value, { stream: true });
-        const records = buffer.split(/\r?\n\r?\n/); buffer = records.pop() || "";
-        for (const record of records) {
-          const event = /^event: (\w+)/m.exec(record)?.[1]; const data = /^data: (.*)$/m.exec(record)?.[1];
-          if (!event || !data) continue;
-          const payload = JSON.parse(data);
-          if (event === "update") setManualCompaction(current => current?.key === key ? { ...current, step: { ...current.step, ...(payload.summary ? { summary: payload.summary } : {}), ...(payload.reasoning ? { reasoning: payload.reasoning } : {}) } } : current);
-          else if (event === "error") throw new Error(payload.error || (ko ? "컨텍스트를 압축하지 못했습니다." : "The context could not be compacted."));
-          else if (event === "done") done = payload as Done;
-        }
-      }
-      if (!done) throw new Error(ko ? "압축 결과를 받지 못했습니다." : "The compaction result did not arrive.");
-      setContextState({ key, state: normalizeContextState(done.state) });
-      if (done.method === "none") { setManualCompaction(undefined); setNotice(ko ? "더 줄일 내용이 없습니다." : "There was nothing left to reduce."); return; }
-      const step: Extract<MessageStep, { kind: "compaction" }> = { kind: "compaction", seconds: done.seconds, startedAt: done.startedAt, savedTokens: done.savedTokens,
-        ...(done.method === "drop" ? { method: "drop" as const } : {}), ...(done.summary ? { summary: done.summary } : {}), ...(done.reasoning ? { reasoning: done.reasoning } : {}) };
-      // Keep the finished block on the last reply so it stays in the transcript; without a reply it stays below the thread.
-      const lastAssistant = activeBranch.messages.findLast(message => message.role === "assistant");
-      if (lastAssistant && conversation) {
-        const withStep = (message: StoredMessage) => message.id === lastAssistant.id ? { ...message, steps: [...(message.steps || []), step] } : message;
-        const stamp = now();
-        const next: Conversation = { ...conversation, updatedAt: stamp, branches: conversation.branches.map(branch => branch.messages.some(message => message.id === lastAssistant.id) ? { ...branch, messages: branch.messages.map(withStep), updatedAt: stamp } : branch) };
-        setMessages(activeBranch.messages.map(withStep)); setManualCompaction(undefined); await persist(next);
-      } else setManualCompaction({ key, live: false, step });
-    } catch (caught) { setManualCompaction(undefined); setError(caught instanceof Error ? caught.message : String(caught)); }
+  /** What a reply is asked with: the choices it was sent with, or the ones on screen. */
+  function chatRequest(options?: CompletionOptions): ChatRequest | undefined {
+    const model = visibleModels.find(item => item.id === (options?.modelId || selectedModelIdRef.current)) || visibleModels[0]; if (!model) return undefined;
+    const definition = model.isAlias ? configuredVisibleModels.find(item => item.id === model.id) : undefined, base = definition && resolveAliasBase(definition).base;
+    const wanted = options ? options.reasoningPresetId : selectedPresetId;
+    return {
+      modelId: model.id, aliasBaseModelId: options?.aliasBaseModelId || (base && connectedBaseModels.some(item => item.id === base.id) ? base.id : undefined),
+      reasoningPresetId: (model.reasoningPresets.find(preset => preset.id === wanted) || model.reasoningPresets[0])?.id,
+      body: { systemPromptOverrides: sessionPromptsRef.current, personalization: sentSwitchesRef.current, tools: options?.tools || toolState, clientContext: clientContext() },
+    };
   }
 
   /** `override` sends a message that is not the composer draft (a generated UI's button), leaving the draft alone. */
@@ -1704,56 +1419,41 @@ export default function Home() {
     const requestModel = visibleModels.find((model) => model.id === selectedModelIdRef.current) || selectedModel;
     const requestPreset = requestModel?.reasoningPresets.find((preset) => preset.id === selectedPresetId) || requestModel?.reasoningPresets[0];
     const text = override ? override.text : draft.trim();
-    const sendAttachments = override ? [] : draftAttachments;
-    const compactCommand = sendAttachments.length ? undefined : parseCompactCommand(text);
-    if (compactCommand) { await runCompactCommand(compactCommand); return; }
-    if (text || sendAttachments.length) setContextViewOpen(false);
-    const hasMessage = Boolean(text || sendAttachments.length);
+    const attachments = override ? [] : draftAttachments;
+    const compactCommand = attachments.length ? undefined : parseCompactCommand(text);
+    if (compactCommand) {
+      if (chat.current() && !chat.busy()) { setDraft(""); followThread(true); }
+      await chat.compact(compactCommand, { modelId: selectedModel?.id, aliasBaseModelId: selectedModel?.isAlias ? selectedAliasBase?.id : undefined });
+      return;
+    }
+    const hasMessage = Boolean(text || attachments.length);
+    if (hasMessage) setContextViewOpen(false);
     if (hasMessage && !messages.length) captureComposer();
-    if(requestModel&&sendAttachments.some(attachment=>!attachmentAllowedForModel(requestModel,attachment))){setError(c.modelAttachmentUnsupported);return;}
+    if (requestModel && attachments.some(attachment => !attachmentAllowedForModel(requestModel, attachment))) { setError(c.modelAttachmentUnsupported); return; }
     if (hasMessage && !pendingChoice) {
       // A model list refresh still in flight may be retrying a server; the send waits for its answer.
-      if (serverCheckInFlight) { setSendHeld(true); return; }
+      if (serverCheckInFlight) { setHeldSend({ chatKey: chatKey(), text: draft, attachments: draftAttachments, override }); return; }
       if (automaticSwitchKey && automaticSwitchKey !== acknowledgedSwitchKey) {
         if (switchNoticeKey !== automaticSwitchKey) { setPresetMenuOpen(false); setSwitchNoticeKey(automaticSwitchKey); return; }
         setAcknowledgedSwitchKey(automaticSwitchKey);
       }
       setSwitchNoticeKey("");
     }
-    if (agentOpen) {
-      if (isGenerating && (!hasMessage || pendingChoice)) { await fetch("/api/agent/stop", { method: "POST" }).catch(() => undefined); return; }
-      if (!hasMessage || uploadingImages) return;
-      if (!requestModel) { setError(c.noModel); return; }
-      await sendAgentMessage(text, sendAttachments, requestModel, requestPreset?.id, override?.contextPrefix); return;
+    if (!hasMessage || pendingChoice) {
+      if (isGenerating) { if (agentOpen) await fetch("/api/agent/stop", { method: "POST" }).catch(() => undefined); else await chat.stop(); return; }
+      if (!hasMessage) return;
     }
-    if (isGenerating) {
-      if (!hasMessage || pendingChoice) {
-        const id = conversation?.id || pendingConversationIdRef.current;
-        if (id) await fetch(`/api/chat/${id}`, { method: "DELETE" }).catch(() => undefined);
-        return;
-      }
-      if (!requestModel) { setError(c.noModel); return; }
-      if (uploadingImages) return;
-      const queued: QueuedPrompt = { id: uid("user"), content: text, attachments: sendAttachments, modelId: requestModel.id, aliasBaseModelId: requestModel.isAlias ? selectedAliasBase?.id : undefined, reasoningPresetId: requestPreset?.id,
-        tools: toolState };
-      replaceQueue([...queuedPromptsRef.current, queued]); if (!override) { setDraft(""); setDraftAttachments([]); } return;
-    }
-    if (!hasMessage || uploadingImages) return;
+    if (uploadingImages) return;
     if (!requestModel) { setError(c.noModel); return; }
+    if (agentOpen) { await sendAgentMessage(text, attachments, requestModel, requestPreset?.id, override?.contextPrefix); return; }
     // A reopened chat starts at its last request rather than following the bottom; a new request follows again.
-    revealHoldRef.current?.(); autoFollowThreadRef.current = true; setThreadAutoFollow(true);
-    const attachments = sendAttachments;
-    const userMessage: StoredMessage = { id: uid("user"), role: "user", content: text, attachments, createdAt: now(), ...(override?.contextPrefix ? { contextPrefix: override.contextPrefix } : {}) }; if (!override) { setDraft(""); setDraftAttachments([]); }
-    const options: CompletionOptions = { modelId: requestModel.id, aliasBaseModelId: requestModel.isAlias ? selectedAliasBase?.id : undefined, reasoningPresetId: requestPreset?.id,
-      tools: toolState };
-    if (!conversation) {
-      const next = createConversation(userMessage, requestModel, requestPreset); await runCompletionAndDrain(next, next.activeBranchId, [userMessage], true, undefined, options); return;
-    }
-    const branch = activeBranch || conversation.branches[0]; if (!branch) return;
-    const requestMessages = [...branch.messages, userMessage]; const stamp = now();
-    const next: Conversation = { ...conversation, modelId: requestModel.id, reasoningPresetId: requestPreset?.id, updatedAt: stamp,
-      branches: conversation.branches.map((item) => item.id === branch.id ? { ...item, messages: requestMessages, updatedAt: stamp } : item) };
-    await runCompletionAndDrain(next, branch.id, requestMessages, false, undefined, options);
+    if (!isGenerating) { revealHoldRef.current?.(); followThread(true); }
+    if (!override) { setDraft(""); setDraftAttachments([]); }
+    chat.send({
+      id: uid("user"), content: text, attachments, ...(override?.contextPrefix ? { contextPrefix: override.contextPrefix } : {}),
+      modelId: requestModel.id, aliasBaseModelId: requestModel.isAlias ? selectedAliasBase?.id : undefined, reasoningPresetId: requestPreset?.id, tools: toolState,
+      start: (message, request) => { const created = createConversation(message, request); return { chat: created, branchId: created.activeBranchId }; },
+    });
   }
 
   /**
@@ -1773,16 +1473,16 @@ export default function Home() {
   }
 
   /** Changes one message where it is, in every branch that shares it, keeping everything after it. */
-  async function applyInPlaceEdit(messageId: string, content: string) {
-    if (!conversation || isGenerating || !content) return;
-    const source = activeBranch || conversation.branches[0]; if (!source) return;
-    const stamp = now();
-    const update = (message: StoredMessage) => message.id !== messageId ? message : message.role === "assistant" ? replaceAssistantContent(message, content) : { ...message, content };
-    const next: Conversation = { ...conversation, updatedAt: stamp, branches: conversation.branches.map(branch => branch.messages.some(message => message.id === messageId) ? { ...branch, messages: branch.messages.map(update), updatedAt: stamp } : branch) };
-    setMessages(source.messages.map(update)); await persist(next);
+  async function applyInPlaceEdit(original: StoredMessage, content: string) {
+    if (!content) return;
+    const messageId = original.id, context = branchContext, summarized = context && isSummarized(messages, context, messageId);
+    // On a newer copy of the chat the edit is made only if the text is still the one the person edited.
+    const saved = await chat.change(current => changeMessage(current, messageId, message => message.content !== original.content ? undefined
+      : message.role === "assistant" ? replaceAssistantContent(message, content) : { ...message, content }, now()));
+    if (!saved) return;
     // The model's context follows the transcript again for this message's text.
-    if (branchContext?.overrides[messageId]?.content !== undefined) await saveContextState(withoutContentOverride(branchContext, messageId));
-    if (!branchContext || !isSummarized(source.messages, branchContext, messageId)) return;
+    if (context?.overrides[messageId]?.content !== undefined) await saveContextState(withoutContentOverride(context, messageId));
+    if (!summarized) return;
     const mode = config.preferences.compactedEditMode || "ask";
     if (mode === "ignore") return;
     const ko = locale === "ko";
@@ -1793,98 +1493,38 @@ export default function Home() {
     if (open) { setContextViewOpen(true); setContextSummaryEditing(true); }
   }
 
-  async function editUserRequest(messageId: string, editedText: string) {
-    const source = activeBranch || conversation?.branches[0]; const index = source?.messages.findIndex(message => message.id === messageId) ?? -1;
-    if (!source || index < 0) return;
-    const choice = await chooseEditBehavior("user", index < source.messages.length - 1);
-    if (choice === "truncate") await forkFromMessage(messageId, editedText);
-    else if (choice === "in_place") await applyInPlaceEdit(messageId, editedText.trim());
+  /** An edited message: changed where it is, or as the start of a new branch. A request is then asked again. */
+  async function editMessage(messageId: string, editedText: string) {
+    const index = messages.findIndex(message => message.id === messageId), original = messages[index], content = editedText.trim();
+    if (!original || isGenerating) return;
+    const choice = await chooseEditBehavior(original.role, index < messages.length - 1);
+    if (choice === "in_place") { await applyInPlaceEdit(original, content); return; }
+    if (choice !== "truncate") return;
+    const fork = { messageId, branchId: uid("branch"), stamp: now() };
+    if (original.role === "user") {
+      const edited: StoredMessage = { id: uid("user"), role: "user", content, attachments: original.attachments, createdAt: fork.stamp };
+      chat.changeAndAsk(current => editInNewBranch(current, { ...fork, name: c.branchEditedRequest, edit: () => edited }), { content, attachments: original.attachments || [] });
+    } else if (content) {
+      const id = uid("assistant");
+      await chat.change(current => editInNewBranch(current, { ...fork, name: c.branchEditedResponse, edit: message => ({ ...replaceAssistantContent(message, content), id, createdAt: fork.stamp }) })?.chat);
+    }
   }
 
-  async function editAssistantResponse(messageId: string, editedText: string) {
-    const source = activeBranch || conversation?.branches[0]; const index = source?.messages.findIndex(message => message.id === messageId) ?? -1;
-    if (!source || index < 0) return;
-    const choice = await chooseEditBehavior("assistant", index < source.messages.length - 1);
-    if (choice === "truncate") await editAssistantMessage(messageId, editedText);
-    else if (choice === "in_place") await applyInPlaceEdit(messageId, editedText.trim());
-  }
-
-  async function forkFromMessage(messageId: string, editedText: string) {
-    if (!conversation || isGenerating) return;
-    const source = activeBranch || conversation.branches[0]; const index = source.messages.findIndex((message) => message.id === messageId);
-    if (index < 0 || source.messages[index].role !== "user") return;
-    const stamp = now(); const newBranchId = uid("branch");
-    const original = source.messages[index]; const revisionGroupId = original.revisionGroupId || original.id;
-    const edited: StoredMessage = { id: uid("user"), revisionGroupId, role: "user", content: editedText.trim(), attachments: original.attachments, createdAt: stamp };
-    const path = [...source.messages.slice(0, index), edited];
-    const branch: ChatBranch = { id: newBranchId, name: `${locale === "ko" ? "요청 수정" : "Request edit"} ${conversation.branches.length + 1}`, parentBranchId: source.id,
-      forkedFromMessageId: messageId, messages: path, createdAt: stamp, updatedAt: stamp };
-    const next: Conversation = { ...conversation, activeBranchId: newBranchId, updatedAt: stamp, branches: [...conversation.branches, branch] };
-    setMessages(path); await runCompletionAndDrain(next, newBranchId, path);
-  }
-
-  async function editAssistantMessage(messageId: string, editedText: string) {
-    if (!conversation || isGenerating) return;
-    const source = activeBranch || conversation.branches[0]; if (!source) return;
-    const content = editedText.trim(); if (!content) return;
-    const index = source.messages.findIndex((message) => message.id === messageId); if (index < 0 || source.messages[index].role !== "assistant") return;
-    const stamp = now(); const newBranchId = uid("branch"); const original = source.messages[index]; const revisionGroupId = original.revisionGroupId || original.id;
-    const edited: StoredMessage = { ...replaceAssistantContent(original, content), id: uid("assistant"), revisionGroupId, createdAt: stamp };
-    const path = [...source.messages.slice(0, index), edited];
-    const branch: ChatBranch = { id: newBranchId, name: `${locale === "ko" ? "응답 수정" : "Response edit"} ${conversation.branches.length + 1}`, parentBranchId: source.id,
-      forkedFromMessageId: messageId, messages: path, createdAt: stamp, updatedAt: stamp };
-    const next: Conversation = { ...conversation, activeBranchId: newBranchId, updatedAt: stamp, branches: [...conversation.branches, branch] };
-    setMessages(path); await persist(next);
-  }
-
-  async function editArtifact(messageId:string,eventId:string,artifact:ArtifactDocument){
-    if(!conversation||isGenerating)return;const source=activeBranch||conversation.branches[0];if(!source)return;
-    const nextMessages=source.messages.map(message=>message.id!==messageId?message:{...message,toolEvents:message.toolEvents?.map(tool=>tool.id!==eventId?tool:{...tool,result:{...(tool.result&&typeof tool.result==="object"?tool.result as Record<string,unknown>:{}),artifact}})});
-    const stamp=now(),next:Conversation={...conversation,updatedAt:stamp,branches:conversation.branches.map(branch=>branch.id===source.id?{...branch,messages:nextMessages,updatedAt:stamp}:branch)};
-    setMessages(nextMessages);await persist(next);
-  }
-
-  async function regenerateAssistantMessage(messageId: string) {
-    if (!conversation || isGenerating) return;
-    const source = activeBranch || conversation.branches[0]; if (!source) return;
-    const index = source.messages.findIndex((message) => message.id === messageId); if (index < 0 || source.messages[index].role !== "assistant") return;
-    const stamp = now(); const newBranchId = uid("branch"); const original = source.messages[index]; const revisionGroupId = original.revisionGroupId || original.id;
-    const path = source.messages.slice(0, index);
-    const branch: ChatBranch = { id: newBranchId, name: `${locale === "ko" ? "응답 재생성" : "Regenerated response"} ${conversation.branches.length + 1}`, parentBranchId: source.id,
-      forkedFromMessageId: messageId, messages: path, createdAt: stamp, updatedAt: stamp };
-    const next: Conversation = { ...conversation, activeBranchId: newBranchId, updatedAt: stamp, branches: [...conversation.branches, branch] };
-    setMessages(path); await runCompletionAndDrain(next, newBranchId, path, false, revisionGroupId);
-  }
-
-  async function regenerateUserMessage(messageId: string) {
-    if (!conversation || isGenerating) return;
-    const source = activeBranch || conversation.branches[0]; if (!source) return;
-    const index = source.messages.findIndex((message) => message.id === messageId); if (index < 0 || source.messages[index].role !== "user") return;
-    const following = source.messages[index + 1]?.role === "assistant" ? source.messages[index + 1] : undefined;
-    const stamp = now(); const newBranchId = uid("branch"); const path = source.messages.slice(0, index + 1);
-    const branch: ChatBranch = { id: newBranchId, name: `${locale === "ko" ? "요청 재생성" : "Regenerated request"} ${conversation.branches.length + 1}`, parentBranchId: source.id,
-      forkedFromMessageId: following?.id || messageId, messages: path, createdAt: stamp, updatedAt: stamp };
-    const next: Conversation = { ...conversation, activeBranchId: newBranchId, updatedAt: stamp, branches: [...conversation.branches, branch] };
-    setMessages(path); await runCompletionAndDrain(next, newBranchId, path, false, following?.revisionGroupId || following?.id);
-  }
+  const editArtifact = (messageId: string, eventId: string, artifact: ArtifactDocument) => { void chat.change(current => changeMessage(current, messageId, message => withArtifact(message, eventId, artifact), now())); };
 
   async function deleteUserMessage(messageId: string) {
-    if (!conversation) return;
-    if (isGenerating) { await notify({ tone: "info", title: c.deleteMessage, message: c.deleteWhileGenerating }); return; }
-    const source = activeBranch || conversation.branches[0]; if (!source) return;
-    const message = source.messages.find((item) => item.id === messageId); if (message?.role !== "user") return;
+    const open = chat.current(); if (!open) return;
+    if (chat.busy()) { await notify({ tone: "info", title: c.deleteMessage, message: c.deleteWhileGenerating }); return; }
+    const source = branchOf(open); if (source?.messages.find(item => item.id === messageId)?.role !== "user") return;
     // The same request can exist as several revisions. Deleting one of them is not the same act as
     // deleting the request itself, so the person says which they meant.
-    const groupId = revisionGroupOf(conversation, messageId);
-    const shared = branchesHoldingRevision(conversation, groupId).length > 1;
+    const groupId = revisionGroupOf(open, messageId);
+    const shared = branchesHoldingRevision(open, groupId).length > 1;
     const scope = shared
       ? await choose({ tone: "danger", title: c.deleteMessage, message: c.confirmDeleteMessage, detail: c.deleteScopeHelp, choices: [{ id: "branch", label: c.deleteThisBranch, quiet: true }, { id: "all", label: c.deleteEveryBranch }] })
       : await askConfirm({ tone: "danger", title: c.deleteMessage, message: c.confirmDeleteMessage, confirmLabel: c.confirmDelete }) ? "branch" : "";
     if (!scope) return;
-    const stamp = now();
-    const next = scope === "all" ? deleteMessageEverywhere(conversation, groupId, stamp) : deleteMessageFromBranch(conversation, source.id, messageId, stamp);
-    const nextBranch = next.branches.find((branch) => branch.id === next.activeBranchId) || next.branches[0];
-    setMessages(nextBranch?.messages || []); await persist(next);
+    await chat.change(current => scope === "all" ? deleteMessageEverywhere(current, groupId, now()) : deleteMessageFromBranch(current, source.id, messageId, now()));
   }
 
   /** Applies prompts edited from the reasoning menu to this chat only, and stores them with a chat that is already saved. */
@@ -1905,10 +1545,15 @@ export default function Home() {
   async function storeSessionPrompts(next: SystemPromptOverrides) {
     setSessionPrompts(next); sessionPromptsRef.current = next;
     if (!conversation) return;
-    setConversation(current => current ? { ...current, systemPromptOverrides: next } : current);
-    const response = await fetch(`/api/conversations/${encodeURIComponent(conversation.id)}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ systemPromptOverrides: next }) });
-    // A chat the server has not stored yet picks the prompts up with its first message.
-    if (!response.ok && response.status !== 404) throw new Error((await response.json().catch(() => ({}))).error || c.systemPromptSaveFailed);
+    const here = chat.signal();
+    chat.patch(current => ({ ...current, systemPromptOverrides: next }));
+    try {
+      const body = await sendJson<{ revision?: number }>(`/api/conversations/${encodeURIComponent(conversation.id)}`, "PATCH", { systemPromptOverrides: next });
+      if (!here.aborted) chat.patch(current => withRevision(current, body.revision));
+    } catch (caught) {
+      // A chat the server has not stored yet picks the prompts up with its first message.
+      if (!(caught instanceof ClientResponseError && caught.status === 404)) throw caught;
+    }
   }
 
   async function uploadImages(files: File[]) {
@@ -1930,22 +1575,19 @@ export default function Home() {
         if ("thumbnail" in item && item.thumbnail) form.append(`thumbnail-${index}`, item.thumbnail);
         if ("width" in item) form.append(`dimensions-${index}`, JSON.stringify({ width: item.width, height: item.height }));
       });
-      const response = await fetch("/api/uploads", { method: "POST", body: form }); const body = await response.json();
-      if (!response.ok) throw new Error(body.error || c.imageUploadFailed);
-      setDraftAttachments((current) => [...current, ...body.attachments.map((attachment:StoredAttachment)=>({...attachment,fromStorage:true}))].slice(0, config.toolSettings.maxAttachmentsPerMessage));
+      const body = await readApiResponse<{ attachments: StoredAttachment[] }>(await fetch("/api/uploads", { method: "POST", body: form }), locale);
+      setDraftAttachments(current => [...current, ...body.attachments].slice(0, config.toolSettings.maxAttachmentsPerMessage));
     } catch (caught) { setError(caught instanceof Error ? caught.message : c.imageUploadFailed); }
     finally { setUploadingImages(false); }
   }
 
-  async function removeDraftAttachment(attachment: StoredAttachment) {
-    setDraftAttachments((current) => current.filter((item) => item.id !== attachment.id));
-    if(!attachment.fromStorage)await fetch(`/api/uploads/${attachment.id}`, { method: "DELETE" }).catch(() => undefined);
-  }
+  // Removing a file from the draft leaves it in the storage.
+  const removeDraftAttachment = (attachment: StoredAttachment) => setDraftAttachments(current => current.filter(item => item.id !== attachment.id));
 
   function attachStoredFiles(files:StorageFile[]){
     const supported=files.filter(file=>attachmentAllowedForModel(selectedModel,file));
     if(supported.length!==files.length)setError(c.modelAttachmentUnsupported);
-    setDraftAttachments(current=>{const ids=new Set(current.map(file=>file.id));const available=config.toolSettings.maxAttachmentsPerMessage-current.length;return[...current,...supported.filter(file=>!ids.has(file.id)).slice(0,available).map(file=>({...file,fromStorage:true}))];});
+    setDraftAttachments(current=>{const ids=new Set(current.map(file=>file.id));const available=config.toolSettings.maxAttachmentsPerMessage-current.length;return[...current,...supported.filter(file=>!ids.has(file.id)).slice(0,available)];});
     setStoragePickerOpen(false);
   }
 
@@ -1957,8 +1599,28 @@ export default function Home() {
     }
   }
 
+  // Messages are drawn again only when something about them changes, so what they call stays the same object.
+  const latestActions = useRef<MessageActions>(undefined);
+  latestActions.current = { onToolInput: submitToolInput, onEdit: editMessage, onEditArtifact: editArtifact, onRegenerate: chat.regenerateMessage, onDelete: deleteUserMessage, onRevision: showBranch };
+  const messageActions = useMemo<MessageActions>(() => ({
+    onToolInput: (...args) => latestActions.current!.onToolInput(...args), onEdit: (...args) => latestActions.current!.onEdit(...args),
+    onEditArtifact: (...args) => latestActions.current!.onEditArtifact(...args), onRegenerate: id => latestActions.current!.onRegenerate(id),
+    onDelete: id => latestActions.current!.onDelete(id), onRevision: id => latestActions.current!.onRevision(id),
+  }), []);
+  const openChatRef = useRef(chat); openChatRef.current = chat;
+  const cancelTool = useCallback((toolCallId: string) => {
+    const id = openChatRef.current.current()?.id;
+    if (id) void fetch(`/api/chat/${id}/tool-cancel`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ toolCallId }) }).catch(() => undefined);
+  }, []);
+  const remoteMedia = useMemo(() => ({ auto: appearance.autoLoadMedia === true, ko: locale === "ko" }), [appearance.autoLoadMedia, locale]);
+
   if (!auth) return <div className="auth-shell"><LoaderCircle className="spin" size={28} /></div>;
-  if (!auth.authenticated) return <AuthScreen setup={auth.setupRequired} signup={auth.signup || "blocked"} sso={auth.sso === true} result={ssoResult} back={computerInvite ? `/#computer=${computerInvite}` : undefined} onAuthenticated={async () => { setSsoResult(""); setAuth(await fetch("/api/auth/status").then((response) => response.json())); }} />;
+  if (!auth.authenticated) return <AuthScreen setup={auth.setupRequired} signup={auth.signup || "blocked"} sso={auth.sso === true} result={ssoResult} back={computerInvite ? `/#computer=${computerInvite}` : undefined} onAuthenticated={async () => {
+    const next = await readApiResponse<AuthStatus>(await fetch("/api/auth/status", { cache: "no-store" }));
+    // What is still in memory belongs to the account whose session ended.
+    if (config.account && next.user?.id !== config.account.id) { window.location.replace("/"); return; }
+    setSsoResult(""); setAuth(next);
+  }} />;
 
   const visibleHistory = histories;
   // In the agent chat, results only the model reads stay out of the transcript.
@@ -2008,8 +1670,32 @@ export default function Home() {
       </div>}
     </div>;
   }
+  const composer = <Composer
+    hideTools={agentOpen} c={c} organizationNotice={config.organizationMode === true && !temporaryActive}
+    appearance={appearance} draft={draft} setDraft={setDraft} sendMessage={sendMessage}
+    keyDown={handleComposerKeyDown} isGenerating={isGenerating} repetition={visibleRepetition}
+    onRepetitionStop={() => stopRepeatingResponse(false)} onRepetitionRetry={() => stopRepeatingResponse(true)}
+    onRepetitionIgnore={ignoreRepetition} queuedPrompts={queuedPrompts} onRemoveQueuedPrompt={chat.removeQueued}
+    selectedModel={selectedModel} models={config.models} selectedPreset={selectedPreset}
+    contextBreakdown={contextBreakdown}
+    lmfCache={lmfCache && lmfCache.modelId === selectedModel?.id && lmfCache.conversationId === conversation?.id ? lmfCache : undefined}
+    onContextOpen={() => { if (!isGenerating) void refreshRouting(selectedModel?.id, selectedAliasBase?.id, conversation?.id, "next"); }}
+    harnessSettings={config.harnessSettings} presetOpen={presetMenuOpen} setPresetOpen={setPresetMenuOpen}
+    setPreset={setSelectedPresetId} defaultReasoningPresetId={config.preferences.defaultReasoningPresetId}
+    setDefaultReasoning={() => { if (selectedPreset) void savePreference({ defaultReasoningPresetId: selectedPreset.id }); }}
+    rememberReasoning={rememberReasoning}
+    onEditSystemPrompt={canEditSystemPrompt ? () => { setPresetMenuOpen(false); setSystemPromptOpen(true); } : undefined}
+    roleTurns={roleTurnsAvailable && selectedModel ? readRoleTurns(sessionPrompts, selectedModel.id).enabled : undefined}
+    onToggleRoleTurns={() => void toggleRoleTurns()} error={error} clearError={() => setError("")} notice={notice}
+    clearNotice={() => setNotice("")} attachments={draftAttachments}
+    maxAttachments={config.toolSettings.maxAttachmentsPerMessage} uploadingImages={uploadingImages}
+    onFiles={uploadImages} onOpenStorage={()=>setStoragePickerOpen(true)} onRemoveAttachment={removeDraftAttachment}
+    pendingChoice={pendingChoice} pendingApproval={pendingApproval} onChoiceSubmit={submitToolInput}
+    sendHeld={heldSend !== null} switchNotice={presetMenuOpen ? "" : switchNotice}
+  />;
   return (
-    <ToolCancelContext.Provider value={(toolCallId) => { const id = conversation?.id || pendingConversationIdRef.current; if (id) void fetch(`/api/chat/${id}/tool-cancel`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ toolCallId }) }).catch(() => undefined); }}>
+    <ToolCancelContext.Provider value={cancelTool}>
+    <RemoteMediaContext.Provider value={remoteMedia}>
     <ToolMenuContext.Provider value={toolMenu}>
     <PersonalMenuContext.Provider value={personalMenu}>
     <ToolWrapContext.Provider value={appearance.wrapToolLines === true}>
@@ -2045,7 +1731,7 @@ export default function Home() {
         <div className="model-switcher">
           <button className="model-trigger" onClick={() => { if (!modelMenuOpen) setModelControlNotice(null); setModelMenuOpen((value) => !value); }}><span>{serversOffline ? c.serverOffline : selectedModel?.name || c.selectModel}</span><ChevronDown size={16} className={modelMenuOpen ? "rotate" : ""} /></button>
           {routing && routing.modelId === selectedModel?.id && !serversOffline && <small className="routing-indicator" aria-live="polite" title={locale === "ko" ? "라우팅 중인 모델" : "Routed model"}>{routing.label}</small>}
-          {modelMenuMounted && <div className={`popover model-popover ${modelMenuClosing ? "closing" : ""}`}><div className="popover-heading"><span>{c.availableModels}</span>{checkingModelServers ? <LoaderCircle className="spin" size={13} aria-label={c.checkingModelServers} /> : <small>{onlineModels.length}</small>}</div>{!checkingModelServers && serversOffline && <p className="model-popover-empty">{c.noOnlineModels}</p>}{pickerModels.map(renderPickerModel)}<div className="model-popover-actions"><button className="default-choice-action" disabled={!selectedModel || config.preferences.defaultModelId === selectedModel.id} onClick={() => void setDefaultSelection("model")}><Check size={14} />{config.preferences.defaultModelId === selectedModel?.id ? c.defaultModelActive : c.useAsDefault}</button>{canManageInference && <button className="unload-model-action" disabled={unloadingModel} title={c.unloadModel} onClick={() => void unloadModel()}>{unloadingModel ? <LoaderCircle className="spin" size={14} /> : <Power size={14} />}{unloadingModel ? c.unloadingModel : c.unloadModel}</button>}</div>{canManageInference && modelControlNotice && <p className={`model-control-notice ${modelControlNotice.error ? "error" : ""}`} role="status">{modelControlNotice.message}</p>}</div>}
+          {modelMenuMounted && <div className={`popover model-popover ${modelMenuClosing ? "closing" : ""}`}><div className="popover-heading"><span>{c.availableModels}</span>{checkingModelServers ? <LoaderCircle className="spin" size={13} aria-label={c.checkingModelServers} /> : <small>{onlineModels.length}</small>}</div>{!checkingModelServers && serversOffline && <p className="model-popover-empty">{c.noOnlineModels}</p>}{pickerModels.map(renderPickerModel)}<div className="model-popover-actions"><button className="default-choice-action" disabled={!selectedModel || config.preferences.defaultModelId === selectedModel.id} onClick={() => { if (selectedModel) void savePreference({ defaultModelId: selectedModel.id }); }}><Check size={14} />{config.preferences.defaultModelId === selectedModel?.id ? c.defaultModelActive : c.useAsDefault}</button>{canManageInference && <button className="unload-model-action" disabled={unloadingModel} title={c.unloadModel} onClick={() => void unloadModel()}>{unloadingModel ? <LoaderCircle className="spin" size={14} /> : <Power size={14} />}{unloadingModel ? c.unloadingModel : c.unloadModel}</button>}</div>{canManageInference && modelControlNotice && <p className={`model-control-notice ${modelControlNotice.error ? "error" : ""}`} role="status">{modelControlNotice.message}</p>}</div>}
         </div>
 
         {agentOpen && !agentState?.access.enabled ? <div className="conversation-stage agent-stage"><div className="idle-center"><div className="welcome">{agentState ? <><h1>{locale === "ko" ? "에이전트를 쓸 수 없습니다" : "The agent is not available"}</h1><p>{locale === "ko" ? "지금 플랜에서는 에이전트가 꺼져 있습니다. 관리자에게 문의해 주세요." : "Your plan does not include the agent. Ask an administrator."}</p></> : <><LoaderCircle className="spin" size={22} />{agentError && <p className="agent-load-error">{locale === "ko" ? `에이전트를 불러오지 못했습니다: ${agentError}. 다시 시도하는 중입니다.` : `Could not load the agent: ${agentError}. Retrying.`}</p>}</>}</div></div></div> : <>
@@ -2068,19 +1754,19 @@ export default function Home() {
         </div>}
 
         <div className="conversation-stage" hidden={agentOpen && agentView === "tasks"}>
-          {!messages.length && !agentOpen ? <div className="idle-center"><div key={temporaryActive ? "temporary" : "regular"} className={`welcome ${modeSwapped ? "mode-swap" : ""}`}><h1>{agentOpen ? (locale === "ko" ? "무엇을 맡길까요?" : "What should I take care of?") : temporaryActive ? c.temporaryGreeting : greeting}</h1><p>{agentOpen ? (locale === "ko" ? "일정·메일 확인, 알림 예약, 사이트·채널 추적처럼 계속 돌봐야 하는 일을 맡겨 보세요." : "Hand over ongoing work: checking schedules and mail, reminders, watching sites and channels.") : temporaryActive ? c.temporaryChatHint : c.welcome}</p></div><Composer hideTools={agentOpen} c={c} organizationNotice={config.organizationMode === true && !temporaryActive} appearance={appearance} draft={draft} setDraft={setDraft} sendMessage={sendMessage} keyDown={handleComposerKeyDown} isGenerating={isGenerating} repetition={visibleRepetition} onRepetitionStop={() => void stopRepeatingResponse(false)} onRepetitionRetry={() => void stopRepeatingResponse(true)} onRepetitionIgnore={ignoreRepetition} queuedPrompts={queuedPrompts} onRemoveQueuedPrompt={removeQueuedPrompt} selectedModel={selectedModel} models={config.models} selectedPreset={selectedPreset} contextBreakdown={contextBreakdown} lmfCache={lmfCache && lmfCache.modelId === selectedModel?.id && lmfCache.conversationId === conversation?.id ? lmfCache : undefined} onContextOpen={() => { if (!isGenerating) void refreshRouting(selectedModel?.id, selectedAliasBase?.id, conversation?.id, "next"); }} harnessSettings={config.harnessSettings} presetOpen={presetMenuOpen} setPresetOpen={setPresetMenuOpen} setPreset={setSelectedPresetId} defaultReasoningPresetId={config.preferences.defaultReasoningPresetId} setDefaultReasoning={() => void setDefaultSelection("reasoning")} rememberReasoning={rememberReasoning} onEditSystemPrompt={canEditSystemPrompt ? () => { setPresetMenuOpen(false); setSystemPromptOpen(true); } : undefined} roleTurns={roleTurnsAvailable && selectedModel ? readRoleTurns(sessionPrompts, selectedModel.id).enabled : undefined} onToggleRoleTurns={() => void toggleRoleTurns()} error={error} clearError={() => setError("")} notice={notice} clearNotice={() => setNotice("")} attachments={draftAttachments} maxAttachments={config.toolSettings.maxAttachmentsPerMessage} uploadingImages={uploadingImages} onFiles={uploadImages} onOpenStorage={()=>setStoragePickerOpen(true)} onRemoveAttachment={removeDraftAttachment} pendingChoice={pendingChoice} pendingApproval={pendingApproval} onChoiceSubmit={submitToolInput} sendHeld={sendHeld} switchNotice={presetMenuOpen ? "" : switchNotice} /></div> : <>
+          {!messages.length && !agentOpen ? <div className="idle-center"><div key={temporaryActive ? "temporary" : "regular"} className={`welcome ${modeSwapped ? "mode-swap" : ""}`}><h1>{agentOpen ? (locale === "ko" ? "무엇을 맡길까요?" : "What should I take care of?") : temporaryActive ? c.temporaryGreeting : greeting}</h1><p>{agentOpen ? (locale === "ko" ? "일정·메일 확인, 알림 예약, 사이트·채널 추적처럼 계속 돌봐야 하는 일을 맡겨 보세요." : "Hand over ongoing work: checking schedules and mail, reminders, watching sites and channels.") : temporaryActive ? c.temporaryChatHint : c.welcome}</p></div>{composer}</div> : <>
             <div className="thread-shell">
-              <div className={`thread ${activityHidden ? "activity-hidden" : ""}`} ref={threadRef} onScroll={handleThreadScroll} aria-live="polite">
+              <div className={`thread ${activityHidden ? "activity-hidden" : ""}`} ref={threadRef} onScroll={handleThreadScroll} onWheel={markThreadIntent} onTouchStart={markThreadIntent} onTouchMove={markThreadIntent} onPointerDown={markThreadIntent} aria-live="polite">
                 {contextViewOpen ? <ContextView ko={locale === "ko"} messages={messages} state={branchContext} includeReasoning={rememberReasoning} systemPrompt={selectedSystemPrompt} own={chatPrompt.own} hidden={Boolean(hiddenRecord)} outdated={!chatPrompt.own && (chatPrompt.outdated || hiddenRecord?.outdated === true)} onRefresh={() => void changeRecord("refresh", selectedModel?.id || "", selectedPreset?.id)} records={promptRecords.filter(record => record !== chatPrompt.record)} onUseRecord={canEditSystemPrompt ? record => usePromptHere(record.prompt) : undefined} sections={contextSections} onPersonalization={() => showPersonalization()} summaryEditing={contextSummaryEditing} setSummaryEditing={setContextSummaryEditing} onSave={saveContextState} confirm={askConfirm} onClose={() => setContextViewOpen(false)} /> : <>
                 {agentOpen && !visibleTranscript.length && <div className="agent-empty welcome"><h1>{locale === "ko" ? "무엇을 맡길까요?" : "What should I take care of?"}</h1><p>{locale === "ko" ? "일정·메일 확인, 알림 예약, 사이트·채널 추적처럼 계속 돌봐야 하는 일을 맡겨 보세요." : "Hand over ongoing work: checking schedules and mail, reminders, watching sites and channels."}</p></div>}
                 {hiddenMessageCount > 0 && <button className="load-earlier" onClick={loadEarlierMessages}>{c.loadEarlier} · {hiddenMessageCount}</button>}
-                <ScheduledTaskOpener.Provider value={openScheduledTask}><AgentThreadProvider value={agentOpen ? agentThread : null}><A2uiConversation value={a2uiConversation}>{renderedMessages.map((message) => <Message onToolInput={submitToolInput} agentMode={agentOpen} agentRunId={agentRunOf.get(message.id)} c={c} locale={locale} key={message.id} message={message} waitProgress={pendingWait?.messageId === message.id ? pendingWait.progress : undefined} waitPhase={isGenerating && pendingWait?.messageId === message.id ? pendingWait.phase : undefined} waitStartedAt={pendingWait?.messageId === message.id ? pendingWait.startedAt : undefined} renderStrikethrough={config.preferences.renderStrikethrough !== false} appearance={appearance} pending={isGenerating && message.id === messages[messages.length - 1]?.id} revisions={messageRevisions.get(message.revisionGroupId || message.id) || []} onFork={editUserRequest} onEditAssistant={editAssistantResponse} onEditArtifact={(eventId,artifact)=>void editArtifact(message.id,eventId,artifact)} onRegenerate={regenerateAssistantMessage} onRegenerateUser={regenerateUserMessage} onDeleteUser={deleteUserMessage} onRevision={(branchId) => void switchBranch(branchId)} />)}</A2uiConversation></AgentThreadProvider></ScheduledTaskOpener.Provider>
-                {manualCompaction && manualCompaction.key === `${conversation?.id}:${activeBranch?.id}` && <div className="message-row assistant-message manual-compaction"><CompactionStep c={c} locale={locale} step={manualCompaction.step} live={manualCompaction.live} /></div>}
+                <ScheduledTaskOpener.Provider value={openScheduledTask}><AgentThreadProvider value={agentOpen ? agentThread : null}><A2uiConversation value={a2uiConversation}>{renderedMessages.map(message => <Message key={message.id} c={c} locale={locale} message={message} actions={messageActions} agentMode={agentOpen} agentRunId={agentRunOf.get(message.id)} waitPhase={isGenerating && pendingWait?.messageId === message.id ? pendingWait.phase : undefined} waitProgress={pendingWait?.messageId === message.id ? pendingWait.progress : undefined} waitStartedAt={pendingWait?.messageId === message.id ? pendingWait.startedAt : undefined} renderStrikethrough={config.preferences.renderStrikethrough !== false} appearance={appearance} pending={isGenerating && message.id === chat.liveReplyId} locked={isGenerating} revisions={messageRevisions.get(message.revisionGroupId || message.id) || NO_REVISIONS} />)}</A2uiConversation></AgentThreadProvider></ScheduledTaskOpener.Provider>
+                {chat.compaction?.key === contextKey && <div className="message-row assistant-message manual-compaction"><CompactionStep c={c} locale={locale} step={chat.compaction.step} live={chat.compaction.live} /></div>}
                 </>}
               </div>
               {!threadAutoFollow && <button type="button" className="scroll-resume thread-scroll-resume" title={c.scrollToBottom} aria-label={c.scrollToBottom} onClick={resumeThreadAutoFollow}><ArrowDown size={18} /></button>}
             </div>
-            <Composer hideTools={agentOpen} c={c} organizationNotice={config.organizationMode === true && !temporaryActive} appearance={appearance} draft={draft} setDraft={setDraft} sendMessage={sendMessage} keyDown={handleComposerKeyDown} isGenerating={isGenerating} repetition={visibleRepetition} onRepetitionStop={() => void stopRepeatingResponse(false)} onRepetitionRetry={() => void stopRepeatingResponse(true)} onRepetitionIgnore={ignoreRepetition} queuedPrompts={queuedPrompts} onRemoveQueuedPrompt={removeQueuedPrompt} selectedModel={selectedModel} models={config.models} selectedPreset={selectedPreset} contextBreakdown={contextBreakdown} lmfCache={lmfCache && lmfCache.modelId === selectedModel?.id && lmfCache.conversationId === conversation?.id ? lmfCache : undefined} onContextOpen={() => { if (!isGenerating) void refreshRouting(selectedModel?.id, selectedAliasBase?.id, conversation?.id, "next"); }} harnessSettings={config.harnessSettings} presetOpen={presetMenuOpen} setPresetOpen={setPresetMenuOpen} setPreset={setSelectedPresetId} defaultReasoningPresetId={config.preferences.defaultReasoningPresetId} setDefaultReasoning={() => void setDefaultSelection("reasoning")} rememberReasoning={rememberReasoning} onEditSystemPrompt={canEditSystemPrompt ? () => { setPresetMenuOpen(false); setSystemPromptOpen(true); } : undefined} roleTurns={roleTurnsAvailable && selectedModel ? readRoleTurns(sessionPrompts, selectedModel.id).enabled : undefined} onToggleRoleTurns={() => void toggleRoleTurns()} error={error} clearError={() => setError("")} notice={notice} clearNotice={() => setNotice("")} attachments={draftAttachments} maxAttachments={config.toolSettings.maxAttachmentsPerMessage} uploadingImages={uploadingImages} onFiles={uploadImages} onOpenStorage={()=>setStoragePickerOpen(true)} onRemoveAttachment={removeDraftAttachment} pendingChoice={pendingChoice} pendingApproval={pendingApproval} onChoiceSubmit={submitToolInput} sendHeld={sendHeld} switchNotice={presetMenuOpen ? "" : switchNotice} />
+            {composer}
           </>}
         </div></>}
         {personalizationOpen && personal && <PersonalizationView ko={locale === "ko"} initial={personal.settings} agentEnabled={personal.agentEnabled} models={configuredVisibleModels.filter(model => model.imageGeneration !== true)} onSaved={settings => setPersonal(current => current && { ...current, settings })} onClose={closeCover} />}
@@ -2107,15 +1793,16 @@ export default function Home() {
         onOpenConversation={id=>{setChatManagerOpen(false);void loadConversation(id);}}
         onDeleted={()=>void managedChatsChanged()}
       />}
-      {renameTarget && <TextDialog ko={locale === "ko"} title={locale === "ko" ? "채팅 제목 변경" : "Rename chat"} value={renameTarget.title} saveLabel={c.saveEdit} cancelLabel={c.cancel} secondary={{ label: c.duplicateChat, icon: <Copy size={15} />, busy: duplicating, onAction: (title) => { const target = renameTarget; void duplicateHistory(target.id, title); } }} onClose={() => setRenameTarget(null)} onSave={title => { const target = renameTarget; void (async () => { try { const response = await fetch(`/api/conversations/${target.id}`, {method:"PATCH",headers:{"Content-Type":"application/json"},body:JSON.stringify({title})}); if (!response.ok) throw new Error(locale === "ko" ? "제목 변경 실패" : "Rename failed"); setConversation(current => current?.id === target.id ? {...current,title} : current); await refreshHistories(); setRenameTarget(null); } catch (caught) { setError(caught instanceof Error ? caught.message : "Rename failed"); setRenameTarget(null); } })(); }} />}
+      {renameTarget && <TextDialog ko={locale === "ko"} title={locale === "ko" ? "채팅 제목 변경" : "Rename chat"} value={renameTarget.title} saveLabel={c.saveEdit} cancelLabel={c.cancel} secondary={{ label: c.duplicateChat, icon: <Copy size={15} />, busy: duplicating, onAction: (title) => { const target = renameTarget; void duplicateHistory(target.id, title); } }} onClose={() => setRenameTarget(null)} onSave={title => void renameChat(renameTarget, title)} />}
       {systemPromptOpen && selectedModel && <SystemPromptDialog ko={locale === "ko"} model={selectedModel} initialPresetId={selectedPreset?.id} overrides={sessionPrompts} defaultFor={id => promptFor(selectedModel.reasoningPresets.find(preset => preset.id === id))} onRefresh={id => changeRecord("refresh", selectedModel.id, id)} roleTurns={roleTurnsAvailable ? readRoleTurns(sessionPrompts, selectedModel.id) : undefined} onSave={saveSystemPrompts} onClose={() => setSystemPromptOpen(false)} />}
       {settingsOpen && (!(computerInvite || ssoResult) || config.account) && <SettingsPanel key={computerInvite} chatData={<ChatDataSettings c={c} ko={locale === "ko"} count={histories.length} onDownload={config.userPolicies?.allowChatExport !== false ? () => setExportTarget("all") : undefined} onDelete={() => void deleteAllHistories()} />} initialTab={settingsTab} computerInvite={computerInvite} ssoResult={ssoResult} initial={config} serverStates={serverStates} onAccentPreview={setAccentPreview} onClose={() => { setSettingsOpen(false); setSettingsTab(undefined); setAccentPreview(""); setComputerInvite(""); setSsoResult(""); }} onLogout={signOut} onSaved={(next) => { setConfig(next); const visible = next.models.filter((item) => item.visible !== false); const model = visible.find((item) => item.id === selectedModelIdRef.current) || visible.find((item) => item.id === next.preferences.defaultModelId) || visible[0]; const preset = model?.reasoningPresets.find((item) => item.id === selectedPresetId) || model?.reasoningPresets.find((item) => item.id === next.preferences.defaultReasoningPresetId) || model?.reasoningPresets[0]; selectedModelIdRef.current = model?.id || ""; setSelectedModelId(model?.id || ""); setSelectedPresetId(preset?.id || ""); }} />}
-      {exportTarget && <ExportDialog c={c} conversation={exportTarget === "all" ? undefined : exportTarget} initialIncludeReasoning={config.preferences.exportReasoning} onClose={() => setExportTarget(null)} onPreference={(value) => { const next = { ...config, preferences: { ...config.preferences, exportReasoning: value } }; setConfig(next); fetch("/api/config?scope=personal", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(next) }); }} />}
+      {exportTarget && <ExportDialog c={c} conversation={exportTarget === "all" ? undefined : exportTarget} initialIncludeReasoning={config.preferences.exportReasoning} onClose={() => setExportTarget(null)} onPreference={value => { if (value !== config.preferences.exportReasoning) void savePreference({ exportReasoning: value }); }} />}
       {messageDialog}
     </main>
     </ToolWrapContext.Provider>
     </PersonalMenuContext.Provider>
     </ToolMenuContext.Provider>
+    </RemoteMediaContext.Provider>
     </ToolCancelContext.Provider>
   );
 }

@@ -11,7 +11,7 @@ import {
 import { greetingsFor, BAND_STARTS } from "@/lib/greetings";
 import { reasoningOptionName } from "@/lib/reasoning-capabilities";
 import { Check, Palette, Type, Zap } from "lucide-react";
-import { CSSProperties, ReactNode, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import type { CopySet } from "./chat-copy";
 
 /** A setting with a few exclusive choices, shown as a segmented control. */
