@@ -2,6 +2,7 @@ import Database from "better-sqlite3";
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { applyStorageMoves } from "./storage-locations.ts";
+import { runMigrations } from "./migrations/index.ts";
 
 export const dataDir = path.resolve(
   /* turbopackIgnore: true */ process.env.NEURAL_CHAT_DATA_DIR || path.join(process.cwd(), "data"),
@@ -1079,6 +1080,7 @@ function openDatabase() {
       );`);
     connection.prepare("INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)").run(52, new Date().toISOString());
   })();
+  runMigrations(connection);
   return connection;
 }
 

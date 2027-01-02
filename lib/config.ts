@@ -51,6 +51,7 @@ const appearanceSchema = z.object({
   thinkingIncludesPromptTime: z.boolean().default(true),
   thinkingShowsPromptTime: z.boolean().default(true),
   chatBackgroundGlow: z.boolean().default(true),
+  autoLoadMedia: z.boolean().default(false),
   lmfShowAllWindows: z.boolean().default(false),
   wrapToolLines: z.boolean().default(false),
   // Ids this version does not know are dropped rather than refused, so a newer client's choice cannot block saving.

@@ -33,6 +33,8 @@ export interface AppearancePreferences {
   thinkingShowsPromptTime: boolean;
   /** Carry the accent glow into an open chat as a dim wash along the bottom of the thread. */
   chatBackgroundGlow: boolean;
+  /** Load images, video and audio of other hosts in model output without asking (default off). */
+  autoLoadMedia: boolean;
   /** Usage popover: list every window of each LMF routing target instead of only the one closest to its limit. */
   lmfShowAllWindows: boolean;
   /** Tool records in a chat wrap long lines instead of scrolling sideways; each record can still be switched on its own. */
