@@ -4,11 +4,21 @@ import { AuthError, type AuthUser, logAdminAudit } from "./auth";
 import { accountPaused } from "./account-state";
 import { db } from "./database";
 import type { ResetCredit, TokenScope, UsagePlan, UsageStatus, UsageWindowStatus } from "./types";
-import { anchoredWindow, defaultModelWeights, effectiveModelWeights, firstUseAt, hasTwoDecimalPlaces, type LiveTokenUsage, MAX_MODEL_WEIGHT, modelAllowedByPlan, normalizeModelWeight, weightedTokenUsage } from "./plan-usage";
+import { anchoredWindow, defaultModelWeights, effectiveModelWeights, firstUseAt, hasTwoDecimalPlaces, type LiveTokenUsage, MAX_MODEL_WEIGHT, normalizeModelWeight, requestAllowedByPlan, weightedTokenUsage } from "./plan-usage";
 
-let defaultWeightCache:{raw:string;weights:Record<string,number>}|undefined;
+type ServedModel={id:string;sourceModel?:string;isAlias?:boolean;usageWeight?:number};
+let servedCache:{raw:string;models:ServedModel[];weights:Record<string,number>}|undefined;
+/** The served models in the workspace configuration and their default usage weights, read again only after a change. */
+function servedModels(){
+  const row=db.prepare("SELECT value FROM app_config WHERE id=1").get() as {value:string}|undefined;
+  if(!row)return{models:[],weights:{}};
+  if(servedCache?.raw===row.value)return servedCache;
+  let models:ServedModel[]=[];
+  try{const config=JSON.parse(row.value) as {connections?:Array<{models?:ServedModel[]}>;models?:ServedModel[]};models=[...(config.connections||[]).flatMap(connection=>connection.models||[]),...(config.models||[])].filter(model=>!model.isAlias);}catch{/* unreadable configuration: no models, no defaults */}
+  return servedCache={raw:row.value,models,weights:defaultModelWeights(models)};
+}
 /** Each model's default usage weight from the workspace configuration; plans override it per model. */
-export function modelDefaultWeights():Record<string,number>{const row=db.prepare("SELECT value FROM app_config WHERE id=1").get() as {value:string}|undefined;if(!row)return{};if(defaultWeightCache?.raw===row.value)return defaultWeightCache.weights;let weights:Record<string,number>={};try{const config=JSON.parse(row.value) as {connections?:Array<{models?:Array<{id:string;isAlias?:boolean;usageWeight?:number}>}>;models?:Array<{id:string;isAlias?:boolean;usageWeight?:number}>};weights=defaultModelWeights([...(config.connections||[]).flatMap(connection=>connection.models||[]),...(config.models||[])]);}catch{/* unreadable configuration: no defaults */}defaultWeightCache={raw:row.value,weights};return weights;}
+export const modelDefaultWeights=():Record<string,number>=>servedModels().weights;
 const planWeights=(plan:UsagePlan)=>effectiveModelWeights(plan.modelWeights,modelDefaultWeights());
 
 type PlanRow={id:string;name:string;storage_quota_bytes:number;trash_quota_bytes:number;served_model_ids:string;model_weights:string;mcp_enabled:number;max_mcp_connections:number;artifact_html_enabled:number;disabled_tool_ids?:string;agent_enabled?:number;agent_min_interval_minutes?:number;user_count?:number};
@@ -31,11 +41,66 @@ function mapPlan(row:PlanRow,limits:LimitRow[]):UsagePlan{return{id:row.id,name:
 export function listPlans():UsagePlan[]{const rows=db.prepare(`SELECT p.*,COUNT(u.id) AS user_count FROM plans p LEFT JOIN users u ON u.plan_id=p.id GROUP BY p.id ORDER BY p.created_at,p.name`).all() as PlanRow[];const limits=db.prepare("SELECT * FROM plan_token_limits ORDER BY position").all() as LimitRow[];return rows.map(row=>mapPlan(row,limits));}
 export function getPlan(id:string):UsagePlan|undefined{const row=db.prepare("SELECT * FROM plans WHERE id=?").get(id) as PlanRow|undefined;if(!row)return;return mapPlan(row,db.prepare("SELECT * FROM plan_token_limits WHERE plan_id=? ORDER BY position").all(id) as LimitRow[]);}
 
-export function savePlan(input:unknown,id?:string){const parsed=planSchema.parse(input);const value={...parsed,trashQuotaBytes:parsed.trashQuotaBytes??Math.min(20*1024**4,parsed.storageQuotaBytes*2),artifactHtmlEnabled:parsed.artifactHtmlEnabled??(id?getPlan(id)?.artifactHtmlEnabled??true:true),disabledToolIds:[...new Set(parsed.disabledToolIds??(id?getPlan(id)?.disabledToolIds??[]:[]))],agentEnabled:parsed.agentEnabled??(id?getPlan(id)?.agentEnabled??false:false),agentMinIntervalMinutes:parsed.agentMinIntervalMinutes??(id?getPlan(id)?.agentMinIntervalMinutes??30:30)};const planId=id||randomUUID();const stamp=new Date().toISOString();db.transaction(()=>{const existing=id&&db.prepare("SELECT 1 FROM plans WHERE id=?").get(id);if(id&&!existing)throw new AuthError("플랜을 찾을 수 없습니다.",404);db.prepare(`INSERT INTO plans(id,name,storage_quota_bytes,trash_quota_bytes,served_model_ids,model_weights,mcp_enabled,max_mcp_connections,artifact_html_enabled,disabled_tool_ids,agent_enabled,agent_min_interval_minutes,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,storage_quota_bytes=excluded.storage_quota_bytes,trash_quota_bytes=excluded.trash_quota_bytes,served_model_ids=excluded.served_model_ids,model_weights=excluded.model_weights,mcp_enabled=excluded.mcp_enabled,max_mcp_connections=excluded.max_mcp_connections,artifact_html_enabled=excluded.artifact_html_enabled,disabled_tool_ids=excluded.disabled_tool_ids,agent_enabled=excluded.agent_enabled,agent_min_interval_minutes=excluded.agent_min_interval_minutes,updated_at=excluded.updated_at`).run(planId,value.name,value.storageQuotaBytes,value.trashQuotaBytes,JSON.stringify(value.servedModelIds),JSON.stringify(Object.fromEntries(Object.entries(value.modelWeights).map(([key,weight])=>[key,normalizeModelWeight(weight)]))),value.mcpEnabled?1:0,value.mcpEnabled?value.maxMcpConnections:0,value.artifactHtmlEnabled?1:0,JSON.stringify(value.disabledToolIds),value.agentEnabled?1:0,value.agentMinIntervalMinutes,stamp,stamp);db.prepare("DELETE FROM plan_token_limits WHERE plan_id=?").run(planId);const insert=db.prepare("INSERT INTO plan_token_limits(id,plan_id,duration_seconds,token_limit,token_scope,position) VALUES(?,?,?,?,?,?)");value.tokenLimits.forEach((limit,index)=>insert.run(limit.id||randomUUID(),planId,limit.durationSeconds,limit.tokenLimit,limit.tokenScope,index));const over=db.prepare(`SELECT u.username FROM users u WHERE u.plan_id=? AND (SELECT COALESCE(SUM(size),0) FROM uploads WHERE user_id=u.id AND deleted_at IS NULL)>? LIMIT 1`).get(planId,value.storageQuotaBytes) as {username:string}|undefined;if(over)throw new AuthError(`${over.username} 사용자의 현재 저장소 사용량보다 플랜 용량이 작습니다.`,409);if(value.mcpEnabled){const mcpOver=db.prepare(`SELECT u.username FROM users u WHERE u.plan_id=? AND (SELECT COUNT(*) FROM mcp_connections m WHERE m.user_id=u.id)>? LIMIT 1`).get(planId,value.maxMcpConnections) as {username:string}|undefined;if(mcpOver)throw new AuthError(`${mcpOver.username} 사용자가 등록한 MCP 수보다 플랜 한도가 작습니다.`,409);}db.prepare("UPDATE users SET storage_quota_bytes=?,trash_quota_bytes=?,storage_quota_uses_default=0,trash_quota_uses_default=0,updated_at=? WHERE plan_id=?").run(value.storageQuotaBytes,value.trashQuotaBytes,stamp,planId);})();return getPlan(planId)!;}
+export function savePlan(input:unknown,id?:string){
+  const value=planValue(planSchema.parse(input),id?getPlan(id):undefined);
+  const planId=id||randomUUID(),stamp=new Date().toISOString();
+  db.transaction(()=>{
+    const previous=id?getPlan(id):undefined;
+    if(id&&!previous)throw new AuthError("플랜을 찾을 수 없습니다.",404);
+    writePlan(planId,value,stamp);
+    if(previous)applyPlanStorage(planId,previous,value,stamp);
+    // Only a lower limit can leave someone above it; other edits of the plan do not depend on that.
+    if(value.mcpEnabled&&(!previous?.mcpEnabled||value.maxMcpConnections<previous.maxMcpConnections)){
+      const over=db.prepare(`SELECT u.username FROM users u WHERE u.plan_id=? AND (SELECT COUNT(*) FROM mcp_connections m WHERE m.user_id=u.id)>? LIMIT 1`).get(planId,value.maxMcpConnections) as {username:string}|undefined;
+      if(over)throw new AuthError(`${over.username} 사용자가 등록한 MCP 수보다 플랜 한도가 작습니다.`,409);
+    }
+  })();
+  return getPlan(planId)!;
+}
+/** Plans save themselves after every change, so only what really changed is logged. */
+export function logPlanChange(actor:AuthUser,action:"plan.create"|"plan.update"|"plan.delete",before?:UsagePlan,after?:UsagePlan){
+  const plan=(after||before)!,changed:Record<string,unknown>={};
+  if(before&&after)for(const key of Object.keys(after) as Array<keyof UsagePlan>)if(JSON.stringify(before[key])!==JSON.stringify(after[key]))changed[key]=after[key];
+  if(before&&after&&!Object.keys(changed).length)return;
+  logAdminAudit(actor.id,null,action,JSON.stringify({id:plan.id,name:plan.name,...(before&&after?{changed}:{})}));
+}
+/** What a save leaves out keeps the value the plan has. */
+function planValue(parsed:z.infer<typeof planSchema>,existing?:UsagePlan){
+  return{
+    ...parsed,
+    trashQuotaBytes:parsed.trashQuotaBytes??Math.min(20*1024**4,parsed.storageQuotaBytes*2),
+    artifactHtmlEnabled:parsed.artifactHtmlEnabled??existing?.artifactHtmlEnabled??true,
+    disabledToolIds:[...new Set(parsed.disabledToolIds??existing?.disabledToolIds??[])],
+    agentEnabled:parsed.agentEnabled??existing?.agentEnabled??false,
+    agentMinIntervalMinutes:parsed.agentMinIntervalMinutes??existing?.agentMinIntervalMinutes??30,
+  };
+}
+type PlanValue=ReturnType<typeof planValue>;
+function writePlan(planId:string,value:PlanValue,stamp:string){
+  const weights=Object.fromEntries(Object.entries(value.modelWeights).map(([key,weight])=>[key,normalizeModelWeight(weight)]));
+  const row:Record<string,string|number>={id:planId,name:value.name,storage_quota_bytes:value.storageQuotaBytes,trash_quota_bytes:value.trashQuotaBytes,served_model_ids:JSON.stringify(value.servedModelIds),model_weights:JSON.stringify(weights),mcp_enabled:value.mcpEnabled?1:0,max_mcp_connections:value.mcpEnabled?value.maxMcpConnections:0,artifact_html_enabled:value.artifactHtmlEnabled?1:0,disabled_tool_ids:JSON.stringify(value.disabledToolIds),agent_enabled:value.agentEnabled?1:0,agent_min_interval_minutes:value.agentMinIntervalMinutes,created_at:stamp,updated_at:stamp};
+  const columns=Object.keys(row),updates=columns.filter(column=>column!=="id"&&column!=="created_at").map(column=>`${column}=excluded.${column}`);
+  db.prepare(`INSERT INTO plans(${columns.join(",")}) VALUES(${columns.map(column=>`@${column}`).join(",")}) ON CONFLICT(id) DO UPDATE SET ${updates.join(",")}`).run(row);
+  db.prepare("DELETE FROM plan_token_limits WHERE plan_id=?").run(planId);
+  const insert=db.prepare("INSERT INTO plan_token_limits(id,plan_id,duration_seconds,token_limit,token_scope,position) VALUES(?,?,?,?,?,?)");
+  value.tokenLimits.forEach((limit,index)=>insert.run(limit.id||randomUUID(),planId,limit.durationSeconds,limit.tokenLimit,limit.tokenScope,index));
+}
+/**
+ * A changed storage size reaches the members who have the plan's size. Someone who was given a size of their own keeps
+ * it, and other edits of the plan touch no one's storage.
+ */
+function applyPlanStorage(planId:string,previous:UsagePlan,value:PlanValue,stamp:string){
+  if(value.storageQuotaBytes!==previous.storageQuotaBytes){
+    const over=db.prepare(`SELECT u.username FROM users u WHERE u.plan_id=? AND u.storage_quota_bytes=? AND (SELECT COALESCE(SUM(size),0) FROM uploads WHERE user_id=u.id AND deleted_at IS NULL)>? LIMIT 1`).get(planId,previous.storageQuotaBytes,value.storageQuotaBytes) as {username:string}|undefined;
+    if(over)throw new AuthError(`${over.username} 사용자의 현재 저장소 사용량보다 플랜 용량이 작습니다.`,409);
+    db.prepare("UPDATE users SET storage_quota_bytes=?,storage_quota_uses_default=0,updated_at=? WHERE plan_id=? AND storage_quota_bytes=?").run(value.storageQuotaBytes,stamp,planId,previous.storageQuotaBytes);
+  }
+  if(value.trashQuotaBytes!==previous.trashQuotaBytes)db.prepare("UPDATE users SET trash_quota_bytes=?,trash_quota_uses_default=0,updated_at=? WHERE plan_id=? AND trash_quota_bytes=?").run(value.trashQuotaBytes,stamp,planId,previous.trashQuotaBytes);
+}
 
-/** Built-in tool providers the account's plan switches off. No plan switches none off. */
 /** Whether the account's plan allows the agent, and the shortest automatic interval it permits. */
 export function planAgentAccess(userId:string):{enabled:boolean;minIntervalMinutes:number}{const row=db.prepare("SELECT p.agent_enabled AS enabled,p.agent_min_interval_minutes AS minutes FROM users u LEFT JOIN plans p ON p.id=u.plan_id WHERE u.id=?").get(userId) as {enabled:number|null;minutes:number|null}|undefined;return{enabled:row?.enabled===1&&!accountPaused(userId),minIntervalMinutes:row?.minutes||30};}
+/** Built-in tool providers the account's plan switches off. No plan switches none off. */
 export function planDisabledToolIds(userId:string):string[]{const row=db.prepare("SELECT p.disabled_tool_ids AS ids FROM users u LEFT JOIN plans p ON p.id=u.plan_id WHERE u.id=?").get(userId) as {ids:string|null}|undefined;return idList(row?.ids);}
 /** HTML preview policy for the current account. No plan means no script execution. */
 export function artifactHtmlAllowed(userId:string){const row=db.prepare("SELECT p.artifact_html_enabled AS enabled FROM users u LEFT JOIN plans p ON p.id=u.plan_id WHERE u.id=?").get(userId) as {enabled:number|null}|undefined;return row?.enabled===1;}
@@ -45,18 +110,30 @@ function userPlan(userId:string){const row=db.prepare("SELECT plan_id FROM users
 function applicableReset(userId:string,duration:number){return(db.prepare("SELECT reset_at FROM token_usage_resets WHERE user_id=? AND max_window_seconds>=? ORDER BY reset_at DESC LIMIT 1").get(userId,duration) as {reset_at:string}|undefined)?.reset_at;}
 // A reset credit empties every window it covers; each starts again at the first use after the reset,
 // while longer windows keep their usage and timing.
-function windowStatus(userId:string,plan:UsagePlan,limit:UsagePlan["tokenLimits"][number],at=new Date(),live:LiveTokenUsage[]=[]):UsageWindowStatus{const reset=applicableReset(userId,limit.durationSeconds);const first=db.prepare(`SELECT created_at FROM token_usage_events WHERE user_id=? AND (? IS NULL OR created_at>?) ORDER BY created_at LIMIT 1`).get(userId,reset??null,reset??null) as {created_at:string}|undefined;const firstAt=firstUseAt(first?new Date(first.created_at).getTime():undefined,live,reset?new Date(reset).getTime():undefined);if(firstAt===undefined)return{...limit,usedTokens:0,percentage:0};const window=anchoredWindow(firstAt,at.getTime(),limit.durationSeconds),start=new Date(window.startsAt);const events=db.prepare("SELECT model_id,input_tokens,output_tokens FROM token_usage_events WHERE user_id=? AND created_at>=? AND created_at<=?").all(userId,start.toISOString(),at.toISOString()) as Array<{model_id:string;input_tokens:number;output_tokens:number}>;const used=weightedTokenUsage([...events.map(event=>({modelId:event.model_id,inputTokens:event.input_tokens,outputTokens:event.output_tokens})),...live],limit.tokenScope,planWeights(plan));return{...limit,usedTokens:used,percentage:Math.min(100,used/limit.tokenLimit*100),startsAt:start.toISOString(),resetsAt:new Date(window.resetsAt).toISOString()};}
+function windowStatus(userId:string,plan:UsagePlan,limit:UsagePlan["tokenLimits"][number],at=new Date(),live:LiveTokenUsage[]=[]):UsageWindowStatus{const reset=applicableReset(userId,limit.durationSeconds);const first=db.prepare(`SELECT created_at FROM token_usage_events WHERE user_id=? AND (? IS NULL OR created_at>?) ORDER BY created_at LIMIT 1`).get(userId,reset??null,reset??null) as {created_at:string}|undefined;const firstAt=firstUseAt(first?new Date(first.created_at).getTime():undefined,live,reset?new Date(reset).getTime():undefined);if(firstAt===undefined)return{...limit,usedTokens:0,percentage:0};const window=anchoredWindow(firstAt,at.getTime(),limit.durationSeconds),start=new Date(window.startsAt);const totals=db.prepare("SELECT model_id AS modelId,SUM(input_tokens) AS inputTokens,SUM(output_tokens) AS outputTokens FROM token_usage_events WHERE user_id=? AND created_at>=? AND created_at<=? GROUP BY model_id").all(userId,start.toISOString(),at.toISOString()) as Array<{modelId:string;inputTokens:number;outputTokens:number}>;const used=weightedTokenUsage([...totals,...live],limit.tokenScope,planWeights(plan));return{...limit,usedTokens:used,percentage:Math.min(100,used/limit.tokenLimit*100),startsAt:start.toISOString(),resetsAt:new Date(window.resetsAt).toISOString()};}
 function creditsFor(userId:string,planId?:string,at=new Date()):ResetCredit[]{return(db.prepare(`SELECT c.* FROM reset_credits c LEFT JOIN reset_credit_redemptions r ON r.credit_id=c.id AND r.user_id=? WHERE r.credit_id IS NULL AND c.expires_at>? AND ((c.target_type='user' AND c.target_id=?) OR (c.target_type='plan' AND c.target_id=?)) ORDER BY c.expires_at`).all(userId,at.toISOString(),userId,planId||"") as Array<{id:string;title:string;max_window_seconds:number;expires_at:string;target_type:"user"|"plan";target_id:string}>).map(row=>({id:row.id,title:row.title,maxWindowSeconds:row.max_window_seconds,expiresAt:row.expires_at,targetType:row.target_type,targetId:row.target_id}));}
 /** `includeLive` adds responses still streaming; admission and output limits use recorded usage only. */
 export function usageStatus(userId:string,at=new Date(),includeLive=false):UsageStatus{const plan=userPlan(userId);if(!plan)return{windows:[],nearestPercentage:0,blocked:false,credits:[]};const live=includeLive?liveEntries(userId):[];const windows=plan.tokenLimits.map(limit=>windowStatus(userId,plan,limit,at,live));const nearestPercentage=windows.reduce((max,item)=>Math.max(max,item.percentage),0);return{plan:{id:plan.id,name:plan.name},windows,nearestPercentage,blocked:windows.some(item=>item.usedTokens>=item.tokenLimit),credits:creditsFor(userId,plan.id,at)};}
+const planAllows=(plan:UsagePlan|undefined,modelId:string,sourceModelId?:string)=>Boolean(plan&&requestAllowedByPlan(plan.servedModelIds,servedModels().models,modelId,sourceModelId));
+/** The models the account's plan lists; none without a plan. */
+export const planServedModelIds=(userId:string):string[]=>idList((db.prepare("SELECT p.served_model_ids AS ids FROM users u JOIN plans p ON p.id=u.plan_id WHERE u.id=?").get(userId) as {ids:string}|undefined)?.ids);
 /** Whether the account's plan serves a model (without checking its token limits). */
-export function planServesModel(userId:string,modelId:string,sourceModelId?:string){const plan=userPlan(userId);return Boolean(plan&&modelAllowedByPlan(plan.servedModelIds,modelId,sourceModelId));}
-export function assertPlanAccess(userId:string,modelId:string,sourceModelId?:string){const plan=userPlan(userId);if(!plan||!modelAllowedByPlan(plan.servedModelIds,modelId,sourceModelId))throw new AuthError("현재 플랜에서 사용할 수 없는 모델입니다.",403);const status=usageStatus(userId);if(status.blocked)throw new AuthError("토큰 사용 한도에 도달했습니다. 한도가 초기화되거나 리셋권을 사용한 뒤 다시 시도해 주세요.",429);}
+export const planServesModel=(userId:string,modelId:string,sourceModelId?:string)=>planAllows(userPlan(userId),modelId,sourceModelId);
+/** Refuses a model the plan does not serve and an account without tokens left. Returns the usage it read. */
+export function assertPlanAccess(userId:string,modelId:string,sourceModelId?:string):UsageStatus{
+  if(!planAllows(userPlan(userId),modelId,sourceModelId))throw new AuthError("현재 플랜에서 사용할 수 없는 모델입니다.",403);
+  const status=usageStatus(userId);
+  if(status.blocked)throw new AuthError("토큰 사용 한도에 도달했습니다. 한도가 초기화되거나 리셋권을 사용한 뒤 다시 시도해 주세요.",429);
+  return status;
+}
 export function acquirePlanAdmission(userId:string,modelId:string,sourceModelId?:string){db.transaction(()=>{db.prepare("DELETE FROM token_usage_admissions WHERE started_at<?").run(new Date(Date.now()-24*3600_000).toISOString());assertPlanAccess(userId,modelId,sourceModelId);try{db.prepare("INSERT INTO token_usage_admissions(user_id,started_at) VALUES(?,?)").run(userId,new Date().toISOString());}catch(error){if(String(error).includes("UNIQUE"))throw new AuthError("이 계정의 다른 응답이 진행 중입니다. 완료된 뒤 다시 시도해 주세요.",429);throw error;}})();}
 /** The account's own plan weights, keyed by served model id. */
 export function planModelWeights(userId:string):Record<string,number>{const plan=userPlan(userId);return plan?planWeights(plan):{};}
 export function releasePlanAdmission(userId:string){return db.prepare("DELETE FROM token_usage_admissions WHERE user_id=?").run(userId).changes>0;}
-export function remainingPlanOutputTokens(userId:string,modelId:string){const plan=userPlan(userId);if(!plan)return;const weight=planWeights(plan)[modelId]||1,windows=usageStatus(userId).windows.filter(item=>item.tokenScope!=="input");if(!windows.length)return;return Math.max(0,Math.floor(Math.min(...windows.map(item=>(item.tokenLimit-item.usedTokens)/weight))));}
+/** At the start of the server: replies run in this process only, so a slot somebody still holds is left from the last one. */
+export const releaseAllPlanAdmissions=()=>db.prepare("DELETE FROM token_usage_admissions").run().changes;
+/** `status`: what assertPlanAccess just returned, so that the usage is added up once. */
+export function remainingPlanOutputTokens(userId:string,modelId:string,status?:UsageStatus){const plan=userPlan(userId);if(!plan)return;const weight=planWeights(plan)[modelId]||1,windows=(status??usageStatus(userId)).windows.filter(item=>item.tokenScope!=="input");if(!windows.length)return;return Math.max(0,Math.floor(Math.min(...windows.map(item=>(item.tokenLimit-item.usedTokens)/weight))));}
 export function recordTokenUsage(userId:string,modelId:string,inputTokens=0,outputTokens=0){if(inputTokens<=0&&outputTokens<=0)return;db.prepare("INSERT INTO token_usage_events(user_id,model_id,input_tokens,output_tokens,created_at) VALUES(?,?,?,?,?)").run(userId,modelId,Math.max(0,Math.floor(inputTokens)),Math.max(0,Math.floor(outputTokens)),new Date().toISOString());}
 
 const creditSchema=z.object({targetType:z.enum(["user","plan"]),targetId:z.string().min(1).optional(),targetIds:z.array(z.string().min(1)).max(10000).optional(),maxWindowSeconds:z.number().int().min(3600).max(31536000),expiresAt:z.string().min(1).max(40),title:z.string().trim().min(1).max(120)});

@@ -8,7 +8,7 @@ export const dynamic = "force-dynamic";
 export async function POST(request: Request) {
   try {
     const { secret } = await request.json() as { secret?: unknown }, done = await collectHandoff(request, String(secret || ""), publicOrigin(request));
-    if (!done) return Response.json({ waiting: true }, { status: 202 });
+    if ("waiting" in done) return Response.json(done, { status: 202 });
     const headers = new Headers({ "Cache-Control": "no-store" });
     for (const item of done.cookies) headers.append("Set-Cookie", item);
     return Response.json({ code: done.code }, { headers });

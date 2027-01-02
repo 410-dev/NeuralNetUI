@@ -1,4 +1,4 @@
-import { grantFor, recordCall } from "@/lib/computer-apps";
+import { grantFor, noteAppUse } from "@/lib/computer-apps";
 import { recordComputerCall } from "@/lib/computer-calls";
 import { computerFetch, LINK_SCHEME } from "@/lib/computers";
 import { db } from "@/lib/database";
@@ -57,7 +57,7 @@ function runTool(grant: Grant, message: Message, signal: AbortSignal) {
       try {
         const connectionId = connectionOf(grant), policy = toolPolicies(connectionId).get(name), started = Date.now();
         if (policy === "blocked") throw new Error(`The owner of this computer has blocked ${name}.`);
-        recordCall(grant, name);
+        noteAppUse(grant.id);
         if (name.startsWith("browser_")) event(answer(message.id, await callObscuraTool(grant.user_id, browserSession(grant), name, (message.params?.arguments || {}) as Record<string, unknown>, stop, undefined, grant.app_name)));
         else {
           let ok = false;

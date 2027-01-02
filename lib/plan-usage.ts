@@ -5,6 +5,17 @@ export const MAX_MODEL_WEIGHT=2_147_483_647;
 
 export function modelAllowedByPlan(servedModelIds:string[],modelId:string,sourceModelId?:string){return servedModelIds.includes(modelId)||Boolean(sourceModelId&&servedModelIds.includes(sourceModelId));}
 
+type ServedModel={id:string;sourceModel?:string};
+/**
+ * Whether a plan allows a request for `modelId`, which runs as `sourceModelId` on the server. Plans list served models
+ * only. A custom model is not among them, so the served model it runs on decides.
+ */
+export function requestAllowedByPlan(planIds:string[],served:ServedModel[],modelId:string,sourceModelId?:string){
+  if(modelAllowedByPlan(planIds,modelId,sourceModelId))return true;
+  if(!sourceModelId||served.some(model=>model.id===modelId))return false;
+  return served.some(model=>(model.sourceModel===sourceModelId||model.id===sourceModelId)&&modelAllowedByPlan(planIds,model.id,model.sourceModel));
+}
+
 /** A plan's own weight wins; otherwise the model's default weight applies, and 1 when neither is set. */
 export function effectiveModelWeights(planWeights:Record<string,number>,defaults:Record<string,number>){return{...defaults,...planWeights};}
 

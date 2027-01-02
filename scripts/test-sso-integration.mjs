@@ -227,7 +227,7 @@ try {
     assert.equal(await outside.signedIn(), undefined, "the browser itself is not signed in"); assert.equal((await collect()).status, 202, "not before it is allowed");
     assert.equal((await outside.json("/api/auth/sso/approve")).app, id);
     await outside.json("/api/auth/sso/approve", { method: "POST", body: { allow } });
-    const answer = await collect(), body = await answer.json(); assert.equal((await collect()).status, 202, "collected once");
+    const answer = await collect(), body = await answer.json(); assert.deepEqual(await (await collect()).json(), body, "a lost answer can be fetched again");
     return answer.ok ? body.code : body.error;
   };
   const phone = new Browser(); assert.equal(await handoff(phone, new Browser(), "login"), ""); assert.equal(await phone.signedIn(), "quiet");

@@ -47,6 +47,7 @@ node scripts/start-server.mjs --check
 | `NEURAL_CHAT_DB_PATH` | `<데이터 디렉터리>/neural-chat.sqlite3` | DB 파일만 다른 위치에 둘 때 |
 | `NEURAL_CHAT_PYTHON` | 자동 탐지 | 검색·PDF 처리에 사용할 Python 실행 파일 |
 | `NEURAL_CHAT_SECRETS_DIR` | `<데이터 디렉터리>/secrets` | 백업에 넣지 않는 키를 두는 디렉터리 |
+| `NEURAL_CHAT_SETUP_CODE` | — | 첫 계정을 만들 때 입력할 설정 코드를 미리 정합니다. 없으면 서버가 만들어 로그와 데이터 폴더의 `setup-code.txt`에 남깁니다. 자동 설치용 |
 | `NEURAL_CHAT_TRUSTED_PROXIES` | — | 접속자 주소를 대신 알려 줄 수 있는 프록시의 주소나 대역(쉼표로 구분). 같은 컴퓨터의 프록시는 항상 신뢰 |
 | `OPENAI_API_KEY` | — | OpenAI 드라이버 연결에 저장된 키가 없을 때의 대체 키 |
 | `GEMINI_API_KEY` (또는 `GOOGLE_API_KEY`) | — | Google 드라이버 연결에 저장된 키가 없을 때의 대체 키 |

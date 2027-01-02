@@ -155,6 +155,12 @@ export async function disposeObscuraConversation(userId: string, conversationId:
   await fs.rm(obscuraProfileDir(userId, conversationId), { recursive: true, force: true }).catch(() => undefined);
 }
 
+/** Stops every browser of an account and deletes all its profiles: they hold the logins of the sites it visited. */
+export async function disposeObscuraAccount(userId: string) {
+  await Promise.all([...broker().sessions.values()].filter(session => session.userId === userId).map(closeSession));
+  await fs.rm(path.dirname(obscuraProfileDir(userId, "_")), { recursive: true, force: true });
+}
+
 export function configureObscura(settings: Partial<ObscuraSettings>) {
   const state = broker();
   state.settings = {

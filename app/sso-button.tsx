@@ -27,7 +27,7 @@ export function SsoButton({ start, label, ko, className = "secondary-button", di
       return;
     }
     setBusy(true);
-    try { await goToSso(start); } catch (error) { onError(error instanceof Error ? error.message : String(error)); setBusy(false); }
+    try { await goToSso(start, ko); } catch (error) { onError(error instanceof Error ? error.message : String(error)); setBusy(false); }
   }
   // Coming back with the browser's back button shows this page as it was left.
   useEffect(() => { const reset = () => setBusy(false); window.addEventListener("pageshow", reset); return () => window.removeEventListener("pageshow", reset); }, []);

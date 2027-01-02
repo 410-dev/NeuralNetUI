@@ -5,7 +5,7 @@ import { FormEvent, useEffect, useState } from "react";
 import { ssoMessage } from "@/lib/sso-messages";
 import { SsoButton } from "../../sso-button";
 
-type Details = { app: { name: string; returnsTo: string }; user: { username: string; displayName: string; hasPassword: boolean } | null; sso?: boolean; confirmed?: boolean; computer?: { name: string }; error?: string };
+type Details = { app: { name: string; returnsTo: string; returnsToApp?: boolean }; user: { username: string; displayName: string; hasPassword: boolean } | null; sso?: boolean; confirmed?: boolean; computer?: { name: string }; error?: string };
 
 /** Another app (Claude, ChatGPT) asks to use the account's computer: the person allows it here, with their password or a new SSO sign-in. */
 export default function AuthorizePage() {
@@ -29,7 +29,7 @@ export default function AuthorizePage() {
     <Monitor size={26} />
     {!details ? error ? <><h1>{ko ? "연결할 수 없습니다" : "This cannot be connected"}</h1><p role="alert">{error}</p></> : <LoaderCircle className="spin" size={22} /> : <>
       <h1>{ko ? `${app}에서 내 컴퓨터를 쓰도록 허용할까요?` : `Let ${app} use your computer?`}</h1>
-      <p>{details.computer ? <>{ko ? "컴퓨터" : "Computer"}: <strong>{details.computer.name}</strong><br /></> : null}{ko ? "연결 후 돌아갈 곳" : "Returns to"}: <strong>{details.app.returnsTo}</strong></p>
+      <p>{details.computer ? <>{ko ? "컴퓨터" : "Computer"}: <strong>{details.computer.name}</strong><br /></> : null}{ko ? "연결 후 돌아갈 곳" : "Returns to"}: <strong>{details.app.returnsToApp ? (ko ? `이 기기의 앱 (${details.app.returnsTo})` : `an app on this device (${details.app.returnsTo})`) : details.app.returnsTo}</strong><br />{ko ? "앱 이름은 앱이 스스로 정한 것입니다. 돌아갈 곳이 아는 주소인지 확인하세요." : "The app chose its name itself. Check that you know the place it returns to."}</p>
       {details.error ? <p role="alert">{details.error}</p> : <>
         <ul><li>{ko ? "이 컴퓨터에서 명령을 실행하고 파일을 읽고 바꿀 수 있습니다." : "It can run commands on this computer and read and change its files."}</li><li>{ko ? "브라우저와 화면을 볼 수 있고, 로그인된 사이트도 쓸 수 있습니다." : "It can see its browser and screen, including sites you are signed in to there."}</li><li>{ko ? "설정 > 컴퓨터에서 언제든 끊을 수 있습니다." : "You can end this at any time in Settings > Computer."}</li></ul>
         <p>{ko ? "직접 연결을 시작한 것이 아니라면 취소하세요." : "If you did not start this yourself, cancel."}</p>

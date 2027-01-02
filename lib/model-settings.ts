@@ -1,46 +1,10 @@
 import { z } from "zod";
+import { modelSchema, presetSchema } from "./model-schema.ts";
 import type { ModelConfig } from "./types";
 
-const samplingSchema = z.object({ topK: z.number().optional(), repeatPenalty: z.number().optional(), presencePenalty: z.number().optional(), topP: z.number().optional(), minP: z.number().optional() }).strict();
-
-const presetSchema = z.object({
-  id: z.string().min(1),
-  name: z.string().min(1),
-  kind: z.enum(["builtin", "custom"]),
-  description: z.string().max(200).optional(),
-  effort: z.string().optional(),
-  systemPrompt: z.string().optional(),
-  systemPromptMode: z.enum(["replace", "prepend", "append"]).optional(),
-  global: z.boolean().optional(),
-  samplingParams: samplingSchema.optional(),
-}).strict();
-
-const modelSchema = z.object({
-  id: z.string().min(1),
-  name: z.string().min(1),
-  sourceModel: z.string().min(1),
-  description: z.string().optional(),
-  systemPrompt: z.string().optional(),
-  isAlias: z.boolean(),
-  visible: z.boolean(),
-  reasoningSupported: z.boolean(),
-  reasoningEfforts: z.array(z.string()).optional(),
-  reasoningPresets: z.array(presetSchema),
-  contextWindowTokens: z.number().int().positive().optional(),
-  apiContextWindowTokens: z.number().int().positive().optional(),
-  visionImageMode: z.enum(["original", "max-resolution"]).optional(),
-  visionMaxEdgePixels: z.number().int().min(128).max(8192).optional(),
-  imageGeneration: z.boolean().optional(),
-  imageInput: z.boolean().optional(),
-  isPublic: z.boolean().optional(),
-  rememberReasoning: z.boolean().optional(),
-  systemPromptEditable: z.boolean().optional(),
-  agentEnabled: z.boolean().optional(),
-  reasoningForceApi: z.boolean().optional(),
-  thinkingTagsCross: z.boolean().optional(),
-  thinkingTags: z.array(z.object({ start: z.string().max(64), end: z.string().max(64) }).strict()).max(12).optional(),
-  samplingParams: samplingSchema.optional(),
-  samplingDefaults: samplingSchema.optional(),
+// The stored shape (lib/model-schema.ts) without what only means something on this server. Unknown fields are refused.
+const portableModelSchema = modelSchema.omit({ ownerId: true, connectionId: true }).extend({
+  reasoningPresets: z.array(presetSchema.omit({ ownerId: true }).strict()),
 }).strict();
 
 const exportSchema = z.object({
@@ -51,12 +15,12 @@ const exportSchema = z.object({
     modelId: z.string().min(1).optional(),
     reasoningPresetId: z.string().min(1).optional(),
   }).strict(),
-  models: z.array(modelSchema).max(10_000),
+  models: z.array(portableModelSchema).max(10_000),
 }).strict();
 
 export type ModelSettingsExport = z.infer<typeof exportSchema>;
 
-function portableModel(model: ModelConfig): ModelSettingsExport["models"][number] {
+function portableModel(model: ModelConfig) {
   const { ownerId: _ownerId, connectionId: _connectionId, reasoningPresets, ...rest } = model;
   return {
     ...rest,

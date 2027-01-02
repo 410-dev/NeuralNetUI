@@ -553,11 +553,14 @@ export interface ConversationSummary {
 export type PublicConnectionConfig = Omit<ConnectionConfig, "apiKey"> & { apiKey: string; hasApiKey: boolean };
 
 export type PublicConfig = Omit<AppConfig, "connections"> & {
+  /** Standard accounts get no addresses, and "Server 1" for a name while connection names are switched off. */
   connections: PublicConnectionConfig[];
   account?: AccountInfo;
+  /** Administrators: the state this copy was read from. A global save sends it back and is refused (409 "stale") when it is old. */
+  configRevision?: string;
   /** Present while weight badges are enabled: the account's plan weights other than 1, keyed by picker model id. */
   modelWeights?: Record<string, number>;
-  /** Runtime-only plan allow-list used by the chat picker, including for administrators. */
+  /** Runtime-only plan allow-list used by the chat picker, including for administrators: ids and served identifiers. */
   planModelIds: string[];
   /** Built-in tool provider ids the account's plan switches off. */
   planDisabledToolIds?: string[];

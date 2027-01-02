@@ -1,6 +1,6 @@
 import { normalizeSamplingParams } from "./sampling-params.ts";
 import { normalizeThinkingTags } from "./thinking-tags.ts";
-import { createHash } from "node:crypto";
+import { ownedCustomModel, privateModelId } from "./custom-model-rules.ts";
 import { serializeModelSettings } from "./model-settings.ts";
 import { applyPreferredOrder } from "./ordered-list.ts";
 import { presetVisibleTo } from "./reasoning-capabilities.ts";
@@ -37,7 +37,8 @@ function readPreset(value: unknown): ReasoningPreset | undefined {
   const id = text(raw.id, 500), kind = raw.kind === "builtin" || raw.kind === "custom" ? raw.kind : undefined;
   if (!id || !kind) return;
   const mode = raw.systemPromptMode === "replace" || raw.systemPromptMode === "prepend" || raw.systemPromptMode === "append" ? raw.systemPromptMode : "append";
-  return { id, name: text(raw.name, 500)?.trim() || id, kind, ...(text(raw.effort, 100) !== undefined ? { effort: text(raw.effort, 100) } : {}), ...(text(raw.systemPrompt) !== undefined ? { systemPrompt: text(raw.systemPrompt) } : {}), systemPromptMode: mode , ...(normalizeSamplingParams(raw.samplingParams) ? { samplingParams: normalizeSamplingParams(raw.samplingParams) } : {}) };
+  const description = text(raw.description, 200);
+  return { id, name: text(raw.name, 500)?.trim() || id, kind, ...(description !== undefined ? { description } : {}), ...(raw.global === true ? { global: true } : {}), ...(text(raw.effort, 100) !== undefined ? { effort: text(raw.effort, 100) } : {}), ...(text(raw.systemPrompt) !== undefined ? { systemPrompt: text(raw.systemPrompt) } : {}), systemPromptMode: mode , ...(normalizeSamplingParams(raw.samplingParams) ? { samplingParams: normalizeSamplingParams(raw.samplingParams) } : {}) };
 }
 
 /** Reads each model on its own and keeps only fields this version understands, so older or newer images still restore what they can. */
@@ -81,12 +82,13 @@ export function readModelSettingsLeniently(value: unknown): { models: Portable[]
   return { models, skipped, defaults: { ...(text(defaults.modelId, 500) ? { modelId: text(defaults.modelId, 500) } : {}), ...(text(defaults.reasoningPresetId, 500) ? { reasoningPresetId: text(defaults.reasoningPresetId, 500) } : {}) } };
 }
 
+/** A stored template keeps whether everyone sees it; a new one is for everyone if the image says so (administrators only). */
 function upsertPresets(existing: ReasoningPreset[], incoming: ReasoningPreset[]) {
   const result = [...existing]; let applied = 0, skipped = 0;
   for (const preset of incoming) {
     const index = result.findIndex((item) => item.id === preset.id);
     if (index < 0) result.push(preset);
-    else if (result[index].kind === "custom" && result[index].ownerId === preset.ownerId) result[index] = preset;
+    else if (result[index].kind === "custom" && result[index].ownerId === preset.ownerId) result[index] = { ...preset, global: result[index].global };
     else { skipped++; continue; }
     applied++;
   }
@@ -112,9 +114,11 @@ export function applyModelSettingsImage(models: ModelConfig[], image: unknown, t
   for (const model of parsed.models) {
     if (!model.isAlias || !ownedIds.has(model.id)) continue;
     // An identifier already used by another account or a served model gets a stable private one.
-    const id = foreignIds.has(model.id) ? `alias-${createHash("sha256").update(`${target.id}\0${model.id}`).digest("hex").slice(0, 24)}` : model.id;
+    const id = foreignIds.has(model.id) ? privateModelId(target.id, model.id) : model.id;
     if (id !== model.id) idMap.set(model.id, id);
-    restored.set(id, { ...model, id, isAlias: true, ownerId: target.id, reasoningPresets: model.reasoningPresets.map((preset) => preset.kind === "custom" ? { ...preset, ownerId: target.id } : preset) });
+    const alias: ModelConfig = { ...model, id, isAlias: true, ownerId: target.id, reasoningPresets: model.reasoningPresets.map((preset) => preset.kind === "custom" ? { ...preset, ownerId: target.id } : preset) };
+    // An image can be edited before it is restored, so a standard account gets only what it could also save.
+    restored.set(id, target.admin ? alias : ownedCustomModel(alias, models.find((item) => item.isAlias && item.id === id), target.id));
   }
   let next: ModelConfig[] = [];
   for (const model of models) {

@@ -23,6 +23,7 @@ try {
   const db = new Database(file), stored = () => db.prepare("SELECT value FROM app_config WHERE id = 1").get().value;
   const store = value => db.prepare("UPDATE app_config SET value = ? WHERE id = 1").run(typeof value === "string" ? value : JSON.stringify(value));
   const base = JSON.parse(stored());
+  delete base.customModelsInTable; // an earlier version keeps custom models among the settings, without this mark
   const model = (id, connectionId, extra = {}) => ({ id, name: id, sourceModel: id, isAlias: false, visible: true, reasoningSupported: false, reasoningPresets: [], connectionId, ...extra });
   base.connections = [{ id: "one", name: "One", driver: "openai", baseUrl: "http://127.0.0.1:9/v1", apiKey: "k1", models: [model("m1", "one"), model("m2", "one")] }, { id: "two", name: "Two", driver: "lmstudio", baseUrl: "http://127.0.0.1:9", apiKey: "k2", models: [model("m3", "two")] }];
   base.models = [...base.connections.flatMap(connection => connection.models), model("alias-1", "one", { isAlias: true, sourceModel: "m1", name: "Mine", systemPrompt: "keep me" })];

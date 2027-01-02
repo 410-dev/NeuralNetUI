@@ -1,4 +1,4 @@
-import { authErrorResponse, createUser, listUsers, requireAdmin } from "@/lib/auth";
+import { authErrorResponse, createUser, listUsers, logAdminAudit, requireAdmin, userSummary } from "@/lib/auth";
 import { readConfig } from "@/lib/config";
 import { listPlans } from "@/lib/plans";
 import type { UserSummary } from "@/lib/types";
@@ -18,6 +18,6 @@ export async function GET(request: Request) {
 }
 
 export async function POST(request: Request) {
-  try { requireAdmin(request); const config = await readConfig(); await createUser(await request.json(),{storage:config.userStorageSettings.defaultQuotaBytes,trash:config.userStorageSettings.defaultTrashQuotaBytes}); return Response.json({ created:true }, { status: 201 }); }
+  try { const actor = requireAdmin(request), config = await readConfig(), input = await request.json(); const id = await createUser(input,{storage:config.userStorageSettings.defaultQuotaBytes,trash:config.userStorageSettings.defaultTrashQuotaBytes}); const created = userSummary(id); logAdminAudit(actor.id, id, "user.create", JSON.stringify({ username: created?.username, role: created?.role })); return Response.json({ created:true }, { status: 201 }); }
   catch (error) { return authErrorResponse(error); }
 }

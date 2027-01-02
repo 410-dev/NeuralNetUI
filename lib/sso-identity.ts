@@ -57,6 +57,8 @@ export function applyRole(userId: string, person: SsoPerson, settings: SsoSettin
   })();
 }
 
+/** Everyone signed in through a server this workspace no longer trusts, except the session that is making the change. */
+export const endIssuerSessions = (issuer: string, exceptSessionId = "") => db.prepare("DELETE FROM sessions WHERE id <> ? AND id IN (SELECT session_id FROM sso_sessions WHERE issuer = ?)").run(exceptSessionId, issuer).changes;
 export const endSsoSessions = (issuer: string, { sid, subject }: { sid?: string; subject?: string }) => sid
   ? db.prepare("DELETE FROM sessions WHERE id IN (SELECT session_id FROM sso_sessions WHERE issuer = ? AND sid = ?)").run(issuer, sid).changes
   : db.prepare("DELETE FROM sessions WHERE id IN (SELECT session_id FROM sso_sessions WHERE issuer = ? AND subject = ?)").run(issuer, subject || "").changes;

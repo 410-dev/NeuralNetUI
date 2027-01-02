@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { authErrorResponse, requireUser } from "@/lib/auth";
-import { canUseModel, inferModel, readConfig, writeConfig } from "@/lib/config";
+import { canUseModel, inferModel, readConfig } from "@/lib/config";
+import { storeContextWindow } from "@/lib/custom-models";
 import { baseModelForAlias, inferApiContextWindowTokens } from "@/lib/model-context";
 import { connectionForModel, connectionHeaders, envApiKey, modelsEndpoint } from "@/lib/connection-drivers";
 import { aliasBaseModel } from "@/lib/alias-base-model";
@@ -45,21 +46,9 @@ export async function POST(request: Request) {
     if (!record) return NextResponse.json({ error: "서버 모델 목록에서 선택한 모델을 찾을 수 없습니다." }, { status: 404 });
 
     const apiContextWindowTokens = inferApiContextWindowTokens(record);
-    const latest = await readConfig();
-    const latestRequested = latest.models.find((model) => model.id === requested.id);
-    const latestBase = aliasBaseModel(latestRequested, latest.models, aliasBaseModelId) || baseModelForAlias(latestRequested, latest.models) || latestRequested;
-    if (!latestBase) return NextResponse.json({ error: "모델 설정이 변경되었습니다." }, { status: 409 });
-    await writeConfig({
-      ...latest,
-      models: latest.models.map((model) => {
-        if (model.id === latestBase.id) return { ...model, apiContextWindowTokens };
-        if (model.isAlias && (model.sourceModel === latestBase.sourceModel || model.sourceModel === latestBase.id)) {
-          return { ...model, apiContextWindowTokens: undefined };
-        }
-        return model;
-      }),
-    });
-    return NextResponse.json({ modelId: latestBase.id, apiContextWindowTokens: apiContextWindowTokens ?? null });
+    // Every finished reply of anyone comes here, so this writes next to the settings, and only a new number.
+    if (apiContextWindowTokens !== base.apiContextWindowTokens) storeContextWindow(base.id, apiContextWindowTokens);
+    return NextResponse.json({ modelId: base.id, apiContextWindowTokens: apiContextWindowTokens ?? null });
   } catch (error) {
     if (error && typeof error === "object" && "status" in error) return authErrorResponse(error);
     return NextResponse.json(

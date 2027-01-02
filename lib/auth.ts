@@ -7,6 +7,7 @@ import { discardChatJobs } from "./chat-disposal";
 import { deleteUploadFiles } from "./uploads";
 import type { AccountInfo, UserRole, UserSummary } from "./types";
 import { resolvedQuota } from "./quota-defaults";
+import { removeOwnedConfigEntries } from "./custom-models";
 
 const scrypt = promisify(scryptCallback);
 const COOKIE_NAME = "neural_chat_session";
@@ -31,7 +32,10 @@ type UserRow = {
 export type AuthUser = AccountInfo & { preferences: Record<string, unknown> };
 
 export class AuthError extends Error {
-  constructor(message = "Authentication required.", public status = 401) { super(message); }
+  readonly status: number;
+  /** A short word the browser acts on ("stale", "setup-code"); the message is for the person. */
+  readonly code?: string;
+  constructor(message = "Authentication required.", status = 401, code?: string) { super(message); this.status = status; this.code = code; }
 }
 
 function accountFrom(row: UserRow): AuthUser {
@@ -51,10 +55,27 @@ export function cookieValue(request: Request, name: string) {
 
 function tokenHash(token: string) { return createHash("sha256").update(token).digest("hex"); }
 
+/**
+ * scrypt is slow on purpose and runs on the few threads that also read files, so only two run at once. The others wait
+ * their turn; when too many wait, new ones are refused instead of holding up everything else.
+ */
+const MAX_SCRYPT = 2, MAX_SCRYPT_WAITING = 60;
+let scryptRunning = 0;
+const scryptWaiting: Array<() => void> = [];
+async function slowHash(password: string, salt: string, length: number) {
+  if (scryptRunning >= MAX_SCRYPT) {
+    if (scryptWaiting.length >= MAX_SCRYPT_WAITING) throw new AuthError("로그인 요청이 많습니다. 잠시 뒤에 다시 시도해 주세요.", 503);
+    await new Promise<void>(resolve => scryptWaiting.push(resolve));
+  } else scryptRunning++;
+  try { return await scrypt(password, salt, length) as Buffer; }
+  // The place goes straight to the next one in line.
+  finally { const next = scryptWaiting.shift(); if (next) next(); else scryptRunning--; }
+}
+
 export async function hashPassword(password: string) {
   if (password.length < 8 || password.length > 200) throw new AuthError("비밀번호는 8자 이상이어야 합니다.", 400);
   const salt = randomBytes(16).toString("hex");
-  const derived = await scrypt(password, salt, 64) as Buffer;
+  const derived = await slowHash(password, salt, 64);
   return `scrypt$${salt}$${derived.toString("hex")}`;
 }
 
@@ -62,9 +83,12 @@ export async function verifyPassword(password: string, encoded: string) {
   const [kind, salt, expectedHex] = encoded.split("$");
   if (kind !== "scrypt" || !salt || !expectedHex) return false;
   const expected = Buffer.from(expectedHex, "hex");
-  const actual = await scrypt(password, salt, expected.length) as Buffer;
+  const actual = await slowHash(password, salt, expected.length);
   return expected.length === actual.length && timingSafeEqual(expected, actual);
 }
+
+/** Nobody's password. Checked when there is no account, so that the answer takes as long as for a real one. */
+const DUMMY_HASH = `scrypt$${"0".repeat(32)}$${"0".repeat(128)}`;
 
 export function setupRequired() {
   return !(db.prepare("SELECT 1 FROM users LIMIT 1").get());
@@ -107,7 +131,7 @@ export function requireAuditor(request: Request) {
 }
 
 export function authErrorResponse(error: unknown) {
-  if (error instanceof AuthError) return Response.json({ error: error.message }, { status: error.status });
+  if (error instanceof AuthError) return Response.json({ error: error.message, ...(error.code ? { code: error.code } : {}) }, { status: error.status });
   const status=(error as {name?:unknown})?.name==="ZodError"?400:typeof (error as {status?:unknown})?.status==="number"?Math.max(400,Math.min(599,Number((error as {status:number}).status))):500;
   const message=(error as {name?:unknown;issues?:Array<{message?:string}>})?.name==="ZodError"?(error as {issues?:Array<{message?:string}>}).issues?.[0]?.message:error instanceof Error?error.message:"요청을 처리하지 못했습니다.";
   return Response.json({ error: message||"입력값을 확인해 주세요." }, { status });
@@ -150,38 +174,49 @@ export async function createFirstUser(
       .run(id, username, displayName, passwordHash, defaultPlan?.storage||defaults.storage, defaultPlan?.trash||defaults.trash, defaultPlan?0:1, defaultPlan?.id||null, stamp, stamp);
     db.prepare("UPDATE conversations SET user_id = ? WHERE user_id IS NULL").run(id);
     db.prepare("UPDATE uploads SET user_id = ? WHERE user_id IS NULL").run(id);
-    const storedConfig = db.prepare("SELECT value FROM app_config WHERE id = 1").get() as { value: string } | undefined;
-    if (storedConfig) {
-      try {
-        type StoredModel = { isAlias?: boolean; ownerId?: string; isPublic?: boolean; reasoningPresets?: Array<{ kind?: string; ownerId?: string }> };
-        const config = JSON.parse(storedConfig.value) as { models?: StoredModel[]; connections?: Array<{ models?: StoredModel[] }> };
-        for (const model of [...(config.models || []), ...(config.connections || []).flatMap((connection) => connection.models || [])]) {
-          if (model.isAlias && !model.ownerId) { model.ownerId = id; model.isPublic = false; }
-          for (const preset of model.reasoningPresets || []) if (preset.kind === "custom" && !preset.ownerId) preset.ownerId = id;
-        }
-        db.prepare("UPDATE app_config SET value = ?, updated_at = ? WHERE id = 1").run(JSON.stringify(config), stamp);
-      } catch { /* invalid config is recovered by the config module */ }
-    }
+    // Models and templates without an owner become theirs when the configuration is read next (lib/config.ts).
   })();
   return id;
 }
 
-export async function authenticate(username: string, password: string) {
+/** `waitingHash`: the password of a sign-up of this name that still waits. Its owner is told so, with the right password only. */
+export async function authenticate(username: string, password: string, waitingHash?: string) {
   const row = db.prepare("SELECT * FROM users WHERE username = ? COLLATE NOCASE").get(username.trim()) as UserRow | undefined;
-  if (!row || !(await verifyPassword(password, row.password_hash))) throw new AuthError("사용자 이름 또는 비밀번호가 올바르지 않습니다.", 401);
+  // One check in every case: a quick answer would tell which usernames exist.
+  const hash = [row ? row.password_hash : waitingHash].find(value => value?.startsWith("scrypt$"));
+  const right = await verifyPassword(password, hash || DUMMY_HASH) && Boolean(hash);
+  if (right && !row) throw new AuthError("가입 신청을 확인하는 중입니다. 관리자가 허용하면 로그인할 수 있습니다.", 403);
+  if (!right || !row) throw new AuthError("사용자 이름 또는 비밀번호가 올바르지 않습니다.", 401);
   return accountFrom(row);
 }
 
-export function listUsers(): UserSummary[] {
-  return (db.prepare(`
-    SELECT ${chatsCount() ? "COALESCE((SELECT SUM(s.bytes) FROM conversations c JOIN conversation_sizes s ON s.conversation_id = c.id WHERE c.user_id = u.id AND c.deleted_at IS NULL), 0)" : "0"} AS chat_bytes, u.id, u.username, u.display_name, u.role, u.created_at, u.storage_quota_bytes, u.trash_quota_bytes, u.audit_enabled, u.storage_quota_uses_default, u.trash_quota_uses_default, u.plan_id,
+/** One account as the sign-in sees it, or nothing. */
+export function accountById(userId: string): AuthUser | undefined {
+  const row = db.prepare("SELECT * FROM users WHERE id = ?").get(userId) as UserRow | undefined;
+  return row && accountFrom(row);
+}
+
+type SummaryRow = Omit<UserRow, "password_hash" | "preferences"> & { storage_used_bytes: number; trash_used_bytes: number; chat_bytes: number };
+function summaries(userId?: string): UserSummary[] {
+  const chats = chatsCount() ? "COALESCE((SELECT SUM(s.bytes) FROM conversations c JOIN conversation_sizes s ON s.conversation_id = c.id WHERE c.user_id = u.id AND c.deleted_at IS NULL), 0)" : "0";
+  const rows = db.prepare(`
+    SELECT ${chats} AS chat_bytes, u.id, u.username, u.display_name, u.role, u.created_at, u.storage_quota_bytes, u.trash_quota_bytes, u.audit_enabled, u.storage_quota_uses_default, u.trash_quota_uses_default, u.plan_id,
            COALESCE(SUM(CASE WHEN up.deleted_at IS NULL THEN up.size ELSE 0 END), 0) AS storage_used_bytes,
            COALESCE(SUM(CASE WHEN up.deleted_at IS NOT NULL THEN up.size ELSE 0 END), 0) AS trash_used_bytes
     FROM users u LEFT JOIN uploads up ON up.user_id = u.id
+    ${userId === undefined ? "" : "WHERE u.id = ?"}
     GROUP BY u.id ORDER BY u.created_at
-  `).all() as Array<Pick<UserRow, "id" | "username" | "display_name" | "role" | "created_at" | "storage_quota_bytes" | "trash_quota_bytes" | "audit_enabled" | "storage_quota_uses_default" | "trash_quota_uses_default" | "plan_id"> & { storage_used_bytes: number; trash_used_bytes: number; chat_bytes: number }>)
-    .map((row) => ({ id: row.id, username: row.username, displayName: row.display_name, role: row.role, canAudit: row.role === "superadmin" || row.role === "admin" && row.audit_enabled === 1, auditEnabled: row.audit_enabled === 1, createdAt: row.created_at, storageQuotaBytes: row.storage_quota_bytes, storageUsedBytes: row.storage_used_bytes + row.chat_bytes, trashQuotaBytes: row.trash_quota_bytes, trashUsedBytes: row.trash_used_bytes, storageQuotaUsesDefault:row.storage_quota_uses_default===1, trashQuotaUsesDefault:row.trash_quota_uses_default===1, ...(row.plan_id ? { planId: row.plan_id } : {}) }));
+  `).all(...(userId === undefined ? [] : [userId])) as SummaryRow[];
+  return rows.map(row => ({
+    id: row.id, username: row.username, displayName: row.display_name, role: row.role, createdAt: row.created_at,
+    canAudit: row.role === "superadmin" || row.role === "admin" && row.audit_enabled === 1, auditEnabled: row.audit_enabled === 1,
+    storageQuotaBytes: row.storage_quota_bytes, storageUsedBytes: row.storage_used_bytes + row.chat_bytes, storageQuotaUsesDefault: row.storage_quota_uses_default === 1,
+    trashQuotaBytes: row.trash_quota_bytes, trashUsedBytes: row.trash_used_bytes, trashQuotaUsesDefault: row.trash_quota_uses_default === 1,
+    ...(row.plan_id ? { planId: row.plan_id } : {}),
+  }));
 }
+export const listUsers = () => summaries();
+export const userSummary = (userId: string): UserSummary | undefined => summaries(userId)[0];
 
 export async function createUser(input: { username?: string; displayName?: string; password?: string; role?: string }, defaults = {storage:512*1024**2,trash:1024*1024**2}) {
   const username = String(input.username || "").trim(); const displayName = String(input.displayName || username).trim();
@@ -224,7 +259,7 @@ export function updateManagedUser(actor: AuthUser, userId: string, input: { disp
   const trashUsesDefault=trash.usesDefault;const trashQuota=trash.bytes;
   if (!Number.isSafeInteger(trashQuota) || trashQuota < 1024 * 1024 || trashQuota > 20 * 1024 ** 4) throw new AuthError("휴지통 할당량은 1MB~20TB 사이여야 합니다.", 400);
   if (input.auditEnabled !== undefined && actor.role !== "superadmin") throw new AuthError("최고 관리자만 감사 권한을 변경할 수 있습니다.", 403);
-  if (actor.role !== "superadmin" && target.audit_enabled === 1 && (input.role !== undefined || input.displayName !== undefined)) throw new AuthError("감사 권한이 있는 관리자는 최고 관리자만 변경할 수 있습니다.", 403);
+  if (input.role !== undefined || input.displayName !== undefined) assertMayManage(actor, target, "감사 권한이 있는 관리자는 최고 관리자만 변경할 수 있습니다.");
   const auditEnabled = role === "admin" && (input.auditEnabled === undefined ? target.audit_enabled === 1 : input.auditEnabled === true);
   let planId=input.planId===undefined?target.plan_id:String(input.planId||"");
   if(planId&&!db.prepare("SELECT 1 FROM plans WHERE id=?").get(planId))throw new AuthError("플랜을 찾을 수 없습니다.",404);
@@ -245,45 +280,26 @@ export function updateManagedUser(actor: AuthUser, userId: string, input: { disp
   logAdminAudit(actor.id, userId, "user.settings.update", JSON.stringify({ role, storageQuotaBytes: quota, trashQuotaBytes: trashQuota,storageUsesDefault,trashUsesDefault,auditEnabled,planId }));
 }
 
-export function logAdminAudit(actorUserId: string, targetUserId: string, action: string, detail?: string) {
+/** `targetUserId` is null for something that is no account (a plan) or an account that is gone; the detail names it then. */
+export function logAdminAudit(actorUserId: string, targetUserId: string | null, action: string, detail?: string) {
   db.prepare("INSERT INTO admin_audit_log(actor_user_id, target_user_id, action, detail, created_at) VALUES (?, ?, ?, ?, ?)")
     .run(actorUserId, targetUserId, action.slice(0, 120), detail?.slice(0, 4000) || null, new Date().toISOString());
 }
 
-/** Removes a departing account's private aliases and reasoning presets from the workspace configuration. */
-export function removeOwnedConfigEntries(userId: string) {
-  const stored = db.prepare("SELECT value FROM app_config WHERE id = 1").get() as { value: string } | undefined;
-  if (stored) {
-    try {
-      type StoredModel = { isAlias?: boolean; ownerId?: string; reasoningPresets?: Array<{ ownerId?: string; global?: boolean }> };
-      const config = JSON.parse(stored.value) as {
-        models?: StoredModel[];
-        connections?: Array<{ models?: StoredModel[] }>;
-      };
-      if (Array.isArray(config.models)) {
-        config.models = config.models
-          .filter((model) => !(model.isAlias && model.ownerId === userId))
-          .map((model) => ({
-            ...model,
-            reasoningPresets: Array.isArray(model.reasoningPresets)
-              ? model.reasoningPresets.filter((preset) => (preset.global || preset.ownerId !== userId))
-              : model.reasoningPresets,
-          }));
-      }
-      for (const connection of config.connections || []) if (Array.isArray(connection.models)) connection.models = connection.models.map((model) => ({ ...model, reasoningPresets: model.reasoningPresets?.filter((preset) => (preset.global || preset.ownerId !== userId)) }));
-      db.prepare("UPDATE app_config SET value = ?, updated_at = ? WHERE id = 1")
-        .run(JSON.stringify(config), new Date().toISOString());
-    } catch { /* invalid config is recovered by the config module */ }
-  }
+/** What only the superadmin may do to an administrator who may read other people's records. */
+function assertMayManage(actor: AuthUser, target: { audit_enabled: number }, message: string) {
+  if (actor.role !== "superadmin" && target.audit_enabled === 1) throw new AuthError(message, 403);
 }
 
 export async function deleteManagedUser(actor: AuthUser, userId: string) {
   if (actor.id === userId) throw new AuthError("현재 로그인한 계정은 삭제할 수 없습니다.", 409);
-  const target = db.prepare("SELECT role FROM users WHERE id = ?").get(userId) as { role: UserRole } | undefined;
+  const target = db.prepare("SELECT username, role, audit_enabled FROM users WHERE id = ?").get(userId) as { username: string; role: UserRole; audit_enabled: number } | undefined;
   if (!target) throw new AuthError("사용자를 찾을 수 없습니다.", 404);
   if (target.role === "superadmin") throw new AuthError("최고 관리자 계정은 삭제할 수 없습니다.", 409);
+  assertMayManage(actor, target, "감사 권한이 있는 관리자는 최고 관리자만 삭제할 수 있습니다.");
 
-  const uploadIds = (db.prepare("SELECT id FROM uploads WHERE user_id = ?").all(userId) as Array<{ id: string }>).map((row) => row.id);
+  const idsOf = (table: "uploads" | "conversations") => (db.prepare(`SELECT id FROM ${table} WHERE user_id = ?`).all(userId) as Array<{ id: string }>).map(row => row.id);
+  const uploadIds = idsOf("uploads"), conversationIds = idsOf("conversations");
   db.transaction(() => {
     // Remove conversations first so message attachment references cannot block
     // deletion of the user's upload rows.
@@ -294,11 +310,35 @@ export async function deleteManagedUser(actor: AuthUser, userId: string) {
 
     const deleted = db.prepare("DELETE FROM users WHERE id = ? AND role != 'superadmin'").run(userId);
     if (!deleted.changes) throw new AuthError("최고 관리자 계정은 삭제할 수 없습니다.", 409);
+    logAdminAudit(actor.id, null, "user.delete", JSON.stringify({ id: userId, username: target.username, role: target.role }));
   })();
 
   discardChatJobs(userId);
-  const cleanup = await Promise.allSettled(uploadIds.map((id) => deleteUploadFiles(id)));
-  for (const result of cleanup) if (result.status === "rejected") console.error("Unable to remove deleted user's upload files", result.reason);
+  // Loaded here because the tools themselves need this module.
+  const { releaseAccountFiles } = await import("./account-disposal");
+  const cleanup = await Promise.allSettled([...uploadIds.map((id) => deleteUploadFiles(id)), releaseAccountFiles(userId, conversationIds)]);
+  for (const result of cleanup) if (result.status === "rejected") console.error("Unable to remove a deleted account's files", result.reason);
+}
+
+/** Ends every sign-in of an account, and the access of the apps that may use its computers. */
+export function endAccountAccess(userId: string) {
+  return db.transaction(() => {
+    db.prepare("DELETE FROM oauth_codes WHERE user_id = ?").run(userId);
+    return {
+      sessions: db.prepare("DELETE FROM sessions WHERE user_id = ?").run(userId).changes,
+      apps: db.prepare("DELETE FROM computer_grants WHERE user_id = ?").run(userId).changes,
+    };
+  })();
+}
+/** The administrators' answer to a stolen account: whoever is signed in anywhere has to sign in again. */
+export function endManagedAccess(actor: AuthUser, userId: string) {
+  const target = db.prepare("SELECT role, audit_enabled FROM users WHERE id = ?").get(userId) as { role: UserRole; audit_enabled: number } | undefined;
+  if (!target) throw new AuthError("사용자를 찾을 수 없습니다.", 404);
+  if (target.role === "superadmin" && actor.role !== "superadmin") throw new AuthError("최고 관리자의 로그인은 끝낼 수 없습니다.", 403);
+  assertMayManage(actor, target, "감사 권한이 있는 관리자의 로그인은 최고 관리자만 끝낼 수 있습니다.");
+  const ended = endAccountAccess(userId);
+  logAdminAudit(actor.id, userId, "user.sessions.end", JSON.stringify(ended));
+  return ended;
 }
 
 /** The first password of an account made through SSO. The caller has just had the person confirm themselves there. */
@@ -314,34 +354,32 @@ export async function changePassword(user: AuthUser, currentPassword: string, ne
   const passwordHash = await hashPassword(nextPassword);
   db.transaction(() => {
     db.prepare("UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?").run(passwordHash, new Date().toISOString(), user.id);
-    db.prepare("DELETE FROM sessions WHERE user_id = ?").run(user.id);
+    // Whoever knew the old password may have let an app of their own onto the person's computer.
+    endAccountAccess(user.id);
   })();
 }
 
-
-/** Replaces the settings-form preferences while keeping values saved elsewhere, such as composer tool switches. */
-export function updateUserPreferences(userId: string, displayName: string, preferences: Record<string, unknown>) {
-  const row = db.prepare("SELECT preferences FROM users WHERE id = ?").get(userId) as { preferences: string } | undefined;
-  let existing: Record<string, unknown> = {};
-  try { existing = JSON.parse(row?.preferences || "{}"); } catch { /* unreadable preferences start again */ }
-  const kept = Object.fromEntries(["enabledTools", "systemPromptOverrides", "personalization", "personalSwitches"].filter(key => key in existing).map(key => [key, existing[key]]));
-  db.prepare("UPDATE users SET display_name = ?, preferences = ?, updated_at = ? WHERE id = ?")
-    .run(displayName, JSON.stringify({ ...kept, ...preferences }), new Date().toISOString(), userId);
+/**
+ * Writes some of an account's preferences and leaves the others alone; `undefined` removes one, so that the account
+ * follows the workspace value again. With `displayName` the name is saved too.
+ */
+export function mergeUserPreferences(userId: string, values: Record<string, unknown>, displayName?: string) {
+  db.transaction(() => {
+    const row = db.prepare("SELECT display_name, preferences FROM users WHERE id = ?").get(userId) as { display_name: string; preferences: string } | undefined;
+    if (!row) throw new AuthError("사용자를 찾을 수 없습니다.", 404);
+    let stored: Record<string, unknown> = {};
+    try { stored = JSON.parse(row.preferences || "{}"); } catch { /* unreadable preferences start again */ }
+    const next = JSON.stringify({ ...stored, ...values });
+    // Every request of the account reads them.
+    if (next.length > MAX_PREFERENCES_LENGTH && next.length > row.preferences.length) throw new AuthError("개인 설정이 너무 큽니다. 모델별 프롬프트를 줄여 주세요.", 413);
+    db.prepare("UPDATE users SET display_name = ?, preferences = ?, updated_at = ? WHERE id = ?").run(displayName ?? row.display_name, next, new Date().toISOString(), userId);
+  })();
 }
+const MAX_PREFERENCES_LENGTH = 4_000_000;
+export const mergeUserPreference = (userId: string, key: string, value: unknown) => mergeUserPreferences(userId, { [key]: value });
 
 /** One account's saved preferences, or none when the account no longer exists. */
 export function readUserPreferences(userId: string): Record<string, unknown> {
   const row = db.prepare("SELECT preferences FROM users WHERE id = ?").get(userId) as { preferences: string } | undefined;
   try { return JSON.parse(row?.preferences || "{}"); } catch { return {}; }
-}
-
-/** Merges one preference key into an account without touching the others. */
-export function mergeUserPreference(userId: string, key: string, value: unknown) {
-  db.transaction(() => {
-    const row = db.prepare("SELECT preferences FROM users WHERE id = ?").get(userId) as { preferences: string } | undefined;
-    if (!row) throw new AuthError("사용자를 찾을 수 없습니다.", 404);
-    let preferences: Record<string, unknown> = {};
-    try { preferences = JSON.parse(row.preferences || "{}"); } catch { /* unreadable preferences start again */ }
-    db.prepare("UPDATE users SET preferences = ?, updated_at = ? WHERE id = ?").run(JSON.stringify({ ...preferences, [key]: value }), new Date().toISOString(), userId);
-  })();
 }

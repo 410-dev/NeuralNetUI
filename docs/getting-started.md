@@ -57,7 +57,7 @@ chmod +x host-linux.sh
 
 ## 최초 설정
 
-1. **최고 관리자 계정 생성** — 사용자 테이블이 비어 있는 첫 접속에서 superadmin 계정을 만듭니다. 구버전에서 이관된 대화와 업로드는 이 계정에 귀속됩니다. 비밀번호는 8자 이상이어야 합니다.
+1. **최고 관리자 계정 생성** — 사용자 테이블이 비어 있는 첫 접속에서 superadmin 계정을 만듭니다. 이때 **설정 코드**를 입력합니다. 코드는 서버 로그(Docker는 `docker compose logs neural-chat`)에 나오고 데이터 폴더의 `setup-code.txt`에도 있으며, 계정을 만들면 지워집니다. 서버에 접근할 수 있는 사람만 최고 관리자가 되도록 하기 위한 것입니다. 구버전에서 이관된 대화와 업로드는 이 계정에 귀속됩니다. 비밀번호는 8자 이상이어야 합니다.
 2. **연결 추가** — 좌측 하단 프로필 → `설정 > 연결`에서 드라이버(OpenAI API, LM Studio, Google Gemini 또는 Anthropic Claude)와 Base URL, API 키를 입력합니다. 기본 연결은 `http://localhost:8888/v1`, LM Studio 기본값은 `http://localhost:1234`, Google 기본값은 `https://generativelanguage.googleapis.com/v1beta/openai`, Anthropic 기본값은 `https://api.anthropic.com/v1`입니다.
 3. **모델 감지** — 연결 카드의 감지 버튼을 누르면 서버가 제공하는 모델 목록과 컨텍스트 길이, Reasoning 지원 여부를 읽어옵니다.
 4. **모델 정리** — `설정 > 모델`에서 표시 여부, 설명, 시스템 프롬프트, 컨텍스트 길이, 이미지 입력 방식을 조정합니다.

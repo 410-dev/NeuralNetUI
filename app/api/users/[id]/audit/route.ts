@@ -1,6 +1,6 @@
 import { createReadStream, existsSync, promises as fs } from "node:fs";
 import { Readable } from "node:stream";
-import { authErrorResponse, listUsers, logAdminAudit, requireAuditor } from "@/lib/auth";
+import { accountById, authErrorResponse, logAdminAudit, requireAuditor, userSummary } from "@/lib/auth";
 import { listConversationsPage, listManagedConversationIds, permanentlyDeleteConversation, purgeExpiredConversations, readManagedConversation, restoreConversation } from "@/lib/conversations";
 import { managedStorageFiles, permanentlyDeleteUpload, purgeDeletedUploads, readManagedUpload, restoreUpload, storagePage, type StorageSort } from "@/lib/uploads";
 import { readConfig } from "@/lib/config";
@@ -15,19 +15,21 @@ const positive=(value:string|null,fallback:number)=>{const number=Number(value);
 const auditState=(value:string|null):"all"|"active"|"deleted"=>value==="active"||value==="deleted"?value:"all";
 
 async function contextFor(request:Request,context:Context){
-  const actor=requireAuditor(request);const{id}=await context.params;const target=listUsers().find(user=>user.id===id);if(!target)throw Object.assign(new Error("User not found."),{status:404});
-  const config=await readConfig();await purgeExpiredConversations(id,config.userStorageSettings.trashRetentionDays);await purgeDeletedUploads(id,config.userStorageSettings.trashRetentionDays);
+  const actor=requireAuditor(request);const{id}=await context.params;const target=accountById(id);if(!target)throw Object.assign(new Error("User not found."),{status:404});
+  const config=await readConfig();
   // Organization mode discloses records to auditors up front; otherwise each auditor must unlock them with a stated reason.
   const organizationMode=config.organizationMode===true;const unlock=organizationMode?undefined:activeAuditUnlock(actor.id,id);
-  return{actor,id,target,organizationMode,unlock,contentAllowed:organizationMode||Boolean(unlock)};
+  return{actor,id,target,config,organizationMode,unlock,contentAllowed:organizationMode||Boolean(unlock)};
 }
 const locked=()=>Response.json({error:"This user's records are locked. Unlock them with a reason first.",locked:true},{status:423});
 
 export async function GET(request:Request,context:Context){
   try{
-    const{actor,id,target,organizationMode,unlock,contentAllowed}=await contextFor(request,context);const query=new URL(request.url).searchParams;const download=query.get("download");
+    const{actor,id,target,config,organizationMode,unlock,contentAllowed}=await contextFor(request,context);const query=new URL(request.url).searchParams;const download=query.get("download");
     const view=query.get("view")||"summary";
-    if(!download&&view==="summary"){logAdminAudit(actor.id,id,"user.audit.inspect");return Response.json({user:target,organizationMode,unlock:unlock?{expiresAt:unlock.expiresAt,reason:unlock.reason}:null});}
+    // Lists and archives show what is still kept; a single file, such as each thumbnail of a page, needs no clean-up.
+    if(download!=="media-file"){await purgeExpiredConversations(id,config.userStorageSettings.trashRetentionDays);await purgeDeletedUploads(id,config.userStorageSettings.trashRetentionDays);}
+    if(!download&&view==="summary"){logAdminAudit(actor.id,id,"user.audit.inspect");return Response.json({user:userSummary(id),organizationMode,unlock:unlock?{expiresAt:unlock.expiresAt,reason:unlock.reason}:null});}
     if(!contentAllowed)return locked();
     if(!download){
       if(view==="conversations"){const result=await listConversationsPage(id,{page:positive(query.get("page"),1),pageSize:10,query:String(query.get("q")||""),state:auditState(query.get("state"))});logAdminAudit(actor.id,id,"user.audit.conversations.inspect",JSON.stringify({page:result.page,query:result.query,state:result.state}));return Response.json(result);}
