@@ -18,7 +18,7 @@ import { restoreToolHistory, settlePendingTools } from "./conversation-messages"
 import { readSsePayload } from "./stream-protocol";
 import { canUseModel, readConfig } from "./config";
 import { aliasBaseModel, aliasWithBaseModel } from "./alias-base-model";
-import { readConversation, writeConversation, renameConversation } from "./conversations";
+import { discardReply, readConversation, renameConversation, saveReply, setConversationSystemPrompts } from "./conversations";
 import { DEFAULT_REPETITION_SETTINGS, detectTextRepetition, detectToolCallRepetition, normalizeRepetitionSettings, toolArgumentText, type RepetitionFinding, type RepetitionSettings } from "./repetition.ts";
 import { readUpload, readUploadModelContent, saveGeneratedImage } from "./uploads";
 import { chatFolder, getFolder, setChatFolder, type FolderTarget } from "./drive-tree";
@@ -413,17 +413,6 @@ function broadcast(job: ChatJob, immediate = false) {
   }
 }
 
-function conversationWithMessage(job: ChatJob) {
-  const stamp = new Date().toISOString();
-  return {
-    ...job.conversation,
-    updatedAt: stamp,
-    branches: job.conversation.branches.map((branch) => branch.id === job.input.branchId
-      ? { ...branch, messages: [...branch.messages.filter((message) => message.id !== job.message.id), ...(job.agentLoop ? [] : [job.message])], updatedAt: stamp }
-      : branch),
-  };
-}
-
 /** Adds the accounts LMFuseFramework reports as failed to the reply (each one once, across the reply's requests). */
 function noteProviderFailures(job: ChatJob, failures: LmfFailure[] | undefined) {
   if (!failures?.length) return;
@@ -451,8 +440,10 @@ function upstreamError(job: ChatJob, detail: string, status: number) {
 
 async function persist(job: ChatJob) {
   if (job.persistTimer) { clearTimeout(job.persistTimer); job.persistTimer = undefined; }
-  job.conversation = conversationWithMessage(job);
-  await writeConversation(job.conversation, job.userId, () => !job.discarded && jobs.get(job.input.conversationId) === job);
+  const { conversationId, branchId } = job.input, current = () => !job.discarded && jobs.get(conversationId) === job;
+  // A looping reply is written again from the start, so nothing of it stays.
+  if (job.agentLoop) discardReply(job.userId, conversationId, job.message.id, current);
+  else saveReply(job.userId, conversationId, branchId, job.message, current);
 }
 
 function schedulePersist(job: ChatJob) {
@@ -855,7 +846,7 @@ async function run(job: ChatJob) {
     const originalUser = messages.findLast(m => m.role === "user");
     // The composer's donut reads the stored counters; the same reading has to drive compaction,
     // or a request the interface calls 89% full is sent untouched.
-    const branchMessages = (job.conversation.branches.find(item => item.id === job.input.branchId) || job.conversation.branches[0])?.messages || [];
+    const branchMessages = (job.conversation.branches.find(item => item.id === job.input.branchId) || job.conversation.branches[0])?.messages.filter(message => message.id !== job.message.id) || [];
     // Tool definitions are counted separately below (overhead), from this request's own list.
     const stored = contextUsage(branchMessages, job.input.sendReasoning === true, "", systemPrompt, 0, contextState);
     let measuredInput = stored.total - stored.definitions;
@@ -1087,7 +1078,8 @@ async function run(job: ChatJob) {
             const reasoningDropped = job.input.sendReasoning ? 0 : result.usage.reasoningTokens || 0;
             const real = contextInput + Math.max(0, (result.usage.outputTokens || 0) - reasoningDropped);
             const stateNow = loadContextState(job.input.branchId);
-            const history = conversationWithMessage(job).branches.find(branch => branch.id === job.input.branchId)?.messages || [];
+            const earlier = job.conversation.branches.find(branch => branch.id === job.input.branchId)?.messages || [];
+            const history = [...earlier.filter(message => message.id !== job.message.id), job.message];
             const estimate = contextUsage(history, job.input.sendReasoning === true, "", systemPrompt, 0, stateNow, { definitions: tools.length ? estimateTokens(tools) : 0 }, false);
             const counted = estimate.response + estimate.reasoning;
             if (estimate.total > counted) job.message = { ...job.message, contextCalibration: { real, estimated: estimate.total - counted, counted } };
@@ -1198,6 +1190,7 @@ export async function startChatJob(input: StartChatJobInput, userId: string, use
     const folder = requestToolState(input.tools).providers.storage?.folder;
     if (folder) setChatFolder(userId, input.conversationId, folder);
   }
+  if (input.systemPromptOverrides) setConversationSystemPrompts(input.conversationId, userId, input.systemPromptOverrides);
   if (!options.agent && input.personalization !== undefined) setChatSwitches(userId, input.conversationId, input.personalization);
   const job: ChatJob = {
     agent: options.agent, scheduled: options.scheduled, userId, userRole, input, conversation: input.systemPromptOverrides ? { ...conversation, systemPromptOverrides: readSystemPromptOverrides(input.systemPromptOverrides) } : conversation, status: "running", waitPhase: "preparing-response", controller: new AbortController(), subscribers: new Set(), waiting: new Map(),

@@ -96,6 +96,7 @@ mkdir -p /opt/neural-chat/scripts
 cp scripts/start-server.mjs /opt/neural-chat/scripts/
 cp scripts/ddgs-search.py /opt/neural-chat/scripts/
 cp scripts/process-pdf.py /opt/neural-chat/scripts/
+cp scripts/read-backup.mjs /opt/neural-chat/scripts/
 cp requirements.txt /opt/neural-chat/
 cp app-config.json /opt/neural-chat/
 ```
