@@ -133,6 +133,7 @@ try {
   // The member loses its alias, then merges it back from the image.
   const trimmed = await json("/api/config", "GET", undefined, memberCookie);
   trimmed.models = trimmed.models.filter(model => model.id !== "member-alias"); trimmed.preferences.defaultModelId = "qa-model"; delete trimmed.preferences.defaultReasoningPresetId;
+  trimmed.removedModelIds = ["member-alias"]; // leaving it out is not enough: the page may just not know it
   await json("/api/config", "PUT", trimmed, memberCookie);
   assert.equal(config().models.some(model => model.id === "member-alias"), false);
   const merged = await restore(memberCookie, "beta18user", memberImage, "merge");
