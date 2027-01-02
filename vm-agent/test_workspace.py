@@ -88,6 +88,49 @@ class Profiles(Case):
         self.assertEqual(os.stat(os.path.join(secret, "secret.txt")).st_uid, 0)
 
 
+# A stand-in for Obscura: answers MCP with who it runs as, adds a cookie when it ends, and "fetches" its cookies.
+OBSCURA = """#!/bin/sh
+case "$*" in
+  *--version*) echo "fake $(id -un)" ;;
+  *fetch*) for last; do [ "$previous" = --storage-dir ] && folder="$last"; previous="$last"; done; id -un; cat "$folder/cookies.json" ;;
+  *) while read -r line; do printf '{"jsonrpc":"2.0","id":1,"result":"%s"}\\n' "$(id -un)"; done
+     printf '[{"name":"new","value":"1","domain":"example.com","path":"/"}]' > "$OBSCURA_STORAGE_DIR/cookies.json" ;;
+esac
+"""
+
+
+class Browser(Case):
+    def setUp(self):
+        super().setUp()
+        vm.CONFIG.obscura = os.path.join(self.root, "obscura")
+        with open(vm.CONFIG.obscura, "w") as handle: handle.write(OBSCURA)
+        os.chmod(vm.CONFIG.obscura, 0o755); vm._obscura_version = None
+        vm.BROWSERS = vm.Browsers()
+        self.who = self.as_account("id -un").strip()
+
+    def test_a_session_runs_as_the_account_and_its_cookies_are_merged(self):
+        vm.write_cookies(self.ws, vm.account_profile(self.ws), [cookie("old")])
+        session = vm.BROWSERS.get(self.ws, "chat")
+        self.assertEqual(session.send({"jsonrpc": "2.0", "id": 1, "method": "ping"}, timeout=10)["result"], self.who)
+        got = []
+        vm.browser_download(self.ws, "chat", "https://example.com/file", got.append)
+        who, cookies = b"".join(got).decode().split("\n", 1)
+        self.assertEqual([who, [c["name"] for c in json.loads(cookies)]], [self.who, ["old"]])
+        vm.BROWSERS.close_all()
+        # The session's own jar held only the new cookie, so the old one was removed in it.
+        self.assertEqual([c["name"] for c in vm.read_cookies(self.ws, vm.account_profile(self.ws))[0]], ["new"])
+        self.assertEqual(os.listdir(os.path.join(vm.browser_root(self.ws), "sessions")), [])
+
+    def test_the_version_is_asked_once_and_not_as_root(self):
+        version = vm.obscura_version()
+        self.assertTrue(version.startswith("fake "))
+        if ACCOUNTS: self.assertEqual(version, "fake nobody")
+        mtime = os.stat(vm.CONFIG.obscura).st_mtime_ns
+        with open(vm.CONFIG.obscura, "w") as handle: handle.write("#!/bin/sh\necho changed\n")
+        os.utime(vm.CONFIG.obscura, ns=(mtime, mtime)); self.assertEqual(vm.obscura_version(), version)
+        os.utime(vm.CONFIG.obscura, ns=(mtime + 1, mtime + 1)); self.assertEqual(vm.obscura_version(), "changed")
+
+
 class Accounts(Case):
     def recreate(self, owner, taken=()):
         """ensure_account with a stand-in for the system's account tools; returns the commands it ran."""
