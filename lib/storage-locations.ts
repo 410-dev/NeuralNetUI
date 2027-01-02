@@ -30,6 +30,11 @@ export function writeLocations(dataDir: string, value: StorageLocations) {
   renameSync(temporary, target);
 }
 
+/** In a folder the uploads are being copied to, until the move is done; names the installation that copies. */
+const COPYING = ".neuralnetui-copying";
+export function beginCopy(target: string, dataDir: string) { mkdirSync(target, { recursive: true }); writeFileSync(path.join(target, COPYING), path.resolve(dataDir)); }
+export function isOwnCopy(target: string, dataDir: string) { try { return readFileSync(path.join(target, COPYING), "utf8") === path.resolve(dataDir); } catch { return false; } }
+
 const stampNow = () => new Date().toISOString().replace(/[-:]/g, "").replace(/\..*/, "").replace("T", "-");
 export const databaseIn = (folder: string) => path.join(folder, DATABASE_NAME);
 export const uploadsIn = (folder: string) => path.join(folder, "uploads");
@@ -88,6 +93,7 @@ function moveUploads(dataDir: string, folder: string, locations: StorageLocation
   else if (existsSync(link)) { leftover = `${link}.moved-${stampNow()}`; renameSync(link, leftover); }
   if (home) { renameSync(destination, link); delete locations.uploads; }
   else { symlinkSync(target, link, "dir"); locations.uploads = target; }
+  rmSync(path.join(link, COPYING), { force: true });
   if (leftover) locations.leftovers = [...(locations.leftovers || []), leftover];
 }
 

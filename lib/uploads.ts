@@ -528,12 +528,15 @@ export async function purgeDeletedUploads(userId:string,retentionDays:number,oth
   await deleteUploadFiles(selected);return selected.length;
 }
 
-/** Removes everything stored under these ids: the files themselves and what was derived from them. Reads the folder once. */
-export async function deleteUploadFiles(ids: string | readonly string[]) {
+/**
+ * Removes everything stored under these ids: the files themselves and what was derived from them (`derivedOnly`: just
+ * that). Reads the folder once.
+ */
+export async function deleteUploadFiles(ids: string | readonly string[], { derivedOnly = false }: { derivedOnly?: boolean } = {}) {
   const wanted = new Set(typeof ids === "string" ? [ids] : ids);
   wanted.forEach(assertId);
   if (!wanted.size) return;
-  const files = (await fs.readdir(uploadsDir).catch(() => [] as string[])).filter(file => file.includes(".") && wanted.has(file.slice(0, file.indexOf("."))));
+  const files = (await fs.readdir(uploadsDir).catch(() => [] as string[])).filter(file => file.includes(".") && wanted.has(file.slice(0, file.indexOf("."))) && !(derivedOnly && /^[^.]+\.(original|thumbnail)$/.test(file)));
   for (let start = 0; start < files.length; start += 32) await Promise.all(files.slice(start, start + 32).map(file => fs.unlink(path.join(uploadsDir, file)).catch((error: NodeJS.ErrnoException) => {
     if (error.code !== "ENOENT") throw error;
   })));
