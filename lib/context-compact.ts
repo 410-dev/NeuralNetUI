@@ -1,6 +1,7 @@
 import { agentConversation } from "./agent/store";
 import { AuthError } from "./auth";
-import { chatReplying, runtimeModel } from "./chat-runtime";
+import { chatReplying } from "./chat-runtime";
+import { runtimeModel } from "./chat/request";
 import { applyContextState, messageBeforeKeptTurns, type ContextState } from "./context-state";
 import { beginCompaction, loadContextState, updateContextState } from "./context-store";
 import { readConfig } from "./config";

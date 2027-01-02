@@ -1,4 +1,4 @@
-import { runtimeModel } from "./chat-runtime";
+import { runtimeModel } from "./chat/request";
 import { canUseModel, readConfig } from "./config";
 import { readUserPreferences } from "./auth";
 import { chatPromptRecords, keepPromptRecord } from "./personal-store";

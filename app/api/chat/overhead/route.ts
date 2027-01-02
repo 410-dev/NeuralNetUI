@@ -1,5 +1,5 @@
 import { authErrorResponse, requireUser } from "@/lib/auth";
-import { estimateRequestOverhead } from "@/lib/chat-runtime";
+import { estimateRequestOverhead } from "@/lib/chat/overhead";
 import { agentConversation } from "@/lib/agent/store";
 
 export const runtime = "nodejs";

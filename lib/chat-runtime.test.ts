@@ -10,6 +10,7 @@ const { createSession } = await import("./auth.ts");
 const { readConfig, writeConfig } = await import("./config.ts");
 const { readConversation, writeConversation } = await import("./conversations.ts");
 const chat = await import("./chat-runtime.ts");
+const { runtimeModel } = await import("./chat/request.ts");
 const { compactConversation } = await import("./context-compact.ts");
 const { loadContextState, updateContextState } = await import("./context-store.ts");
 const { effectiveContextWindowTokens } = await import("./model-context.ts");
@@ -215,7 +216,7 @@ test("an unreachable server of the person's own costs its tools, not the reply",
 test("an alias on the second server uses that server's model for its window and its usage", async () => {
   const userId = user(), c = await newChat(userId), from = requests.length;
   answer = () => ({ text: ["Hi."] });
-  const config = await readConfig(), runtime = chat.runtimeModel(config, { modelId: "al", aliasBaseModelId: "m@@b" }, userId);
+  const config = await readConfig(), runtime = runtimeModel(config, { modelId: "al", aliasBaseModelId: "m@@b" }, userId);
   assert.equal(effectiveContextWindowTokens(runtime.model, config.models), 131_072);
   await chat.startChatJob(c.input({ modelId: "al", aliasBaseModelId: "m@@b" }), userId);
   await ended(c.id, userId);

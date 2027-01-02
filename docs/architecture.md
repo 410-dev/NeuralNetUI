@@ -36,7 +36,12 @@
 | `lib/database.ts` | SQLite 연결, 스키마 마이그레이션 |
 | `lib/config.ts` | 설정 스키마, 기본값, 권한별 공개 범위, 워크스페이스 기본값 |
 | `lib/auth.ts` | 계정, 세션, 계정별 환경설정 |
-| `lib/chat-runtime.ts` | 채팅 작업 수명, 스트리밍, 도구 라운드, 압축 |
+| `lib/chat-runtime.ts` | 답변 작업의 수명: 시작, 구독, 도구 질문에 답하기, 중지 |
+| `lib/chat/reply.ts` | 답변 하나를 처음부터 끝까지 쓰는 순서. 아래 모듈을 차례로 부릅니다 |
+| `lib/chat/reply-request.ts` / `reply-prompt.ts` | 어떤 모델·주소·샘플링으로 물을지 / 모델이 받을 메시지, 시스템 프롬프트, 도구 |
+| `lib/chat/reply-context.ts` | 답변을 쓰는 동안 입력을 컨텍스트 안에 유지: 전송 전 준비, 라운드 사이 압축, 도중에 잘린 답변 이어 쓰기, 서버가 거절한 요청 줄이기 |
+| `lib/chat/stream.ts` / `tool-round.ts` / `model-slot.ts` | 요청 하나의 스트리밍 / 도구 호출 실행·취소·시간 제한 / 모델 점유와 반납 |
+| `lib/chat/live.ts` / `transcript.ts` | 진행 중인 답변을 화면에 보내고 저장 / 메시지의 단계 기록 |
 | `lib/harness.ts` | 토큰 추정, 롤링, 재개 프롬프트, 컨텍스트 초과 해석 |
 | `lib/connection-drivers.ts` / `driver-capabilities.ts` | 드라이버별 동작과 지원 범위 |
 | `lib/model-residency.ts` / `residency-adapter.ts` | 모델 상주 admission, 축출 |

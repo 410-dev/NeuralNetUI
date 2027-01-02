@@ -1,5 +1,5 @@
 import { readUserPreferences } from "../auth";
-import { runtimeModel } from "../chat-runtime";
+import { runtimeModel } from "../chat/request";
 import { readConfig } from "../config";
 import { connectionForModel } from "../connection-drivers";
 import { assertPlanAccess, planAgentAccess, planServesModel } from "../plans";

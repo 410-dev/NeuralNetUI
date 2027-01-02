@@ -8,7 +8,7 @@
   },
   "scripts": {
     "dev": "node scripts/start-server.mjs dev",
-    "test": "node --test --experimental-strip-types \"lib/*.test.ts\" \"lib/tools/*.test.ts\" \"lib/agent/*.test.ts\" \"lib/a2ui/*.test.ts\" \"lib/schedules/*.test.ts\" \"lib/net/*.test.ts\"",
+    "test": "node --test --experimental-strip-types \"lib/*.test.ts\" \"lib/tools/*.test.ts\" \"lib/agent/*.test.ts\" \"lib/a2ui/*.test.ts\" \"lib/schedules/*.test.ts\" \"lib/net/*.test.ts\" \"lib/chat/*.test.ts\"",
     "typecheck": "tsc --noEmit",
     "test:integration": "node scripts/run-integration.mjs",
     "build": "next build && node scripts/clean-standalone.mjs",

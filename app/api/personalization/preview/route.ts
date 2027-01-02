@@ -1,6 +1,6 @@
 import { agentConversation } from "@/lib/agent/store";
 import { authErrorResponse, requireUser } from "@/lib/auth";
-import { runtimeModel } from "@/lib/chat-runtime";
+import { runtimeModel } from "@/lib/chat/request";
 import { readConfig } from "@/lib/config";
 import { isTemporaryConversation } from "@/lib/conversations";
 import { effectiveContextWindowTokens } from "@/lib/model-context";
