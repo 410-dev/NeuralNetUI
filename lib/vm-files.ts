@@ -34,6 +34,8 @@ export async function runVmFileTool(userId: string, name: string, args: Record<s
     const response = await vmFetch(vm, Infinity)(`${base}/files?path=${encodeURIComponent(source)}`, { headers: vmHeaders(vm), signal });
     if (!response.ok || !response.body) throw new Error((await response.text().catch(() => "")) || `The virtual computer answered ${response.status}.`);
     const size = Number(response.headers.get("content-length") || 0);
+    // An answer nobody reads would stay open on both ends.
+    if (size > limit) await response.body.cancel().catch(() => undefined);
     if (size > limit) throw new Error(`The file (${formatBytes(size)}) is larger than the ${formatBytes(limit)} left in private storage.`);
     const work = path.join(dataDir, "tmp", `vm-${randomUUID()}`);
     await fs.mkdir(work, { recursive: true, mode: 0o700 });

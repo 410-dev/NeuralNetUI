@@ -19,6 +19,7 @@ export async function GET(request: Request) {
     try {
       const response = await vmFetch(vm, 4 * 1024 * 1024)(`${vmBaseUrl(vm.url)}/usage`, { headers: vmHeaders(vm), signal: AbortSignal.timeout(12_000) });
       if (response.status === 404) { await response.body?.cancel(); return Response.json({ ...answer, online: true, outdated: true }); }
+      if (!response.ok) await response.body?.cancel().catch(() => undefined);
       if (!response.ok) return Response.json({ ...answer, online: true, error: `The computer answered ${response.status}.` });
       const usage = await response.json() as ComputerUsage;
       return Response.json({ ...answer, online: true, outdated: outdatedComputer(usage.server_version), usage });
