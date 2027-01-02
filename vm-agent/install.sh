@@ -29,7 +29,7 @@ set -euo pipefail
 NNUI_ORIGIN="__NNUI_ORIGIN__"
 KEY="" PORT=8765 BIND=127.0.0.1 TUNNEL="" GUI=0 BROWSER=1 SERVICE=1 FULL=0 CODE="" NAME="" HOW=""
 # The Full Computer version this NeuralNetUI was made with.
-FC_REPO=https://github.com/410-dev/FullComputer FC_REF=b6ac62fa93d11de880c2385557277634e6862a4f
+FC_REPO=https://github.com/410-dev/FullComputer FC_REF=9dd89b2b184b0ccdd67ba0d3498fccde9cc31967
 # Programs of others that this installs: fixed versions, checked against these SHA-256 sums (the Dockerfile has the same).
 OBSCURA_VERSION=v0.3.0 CLOUDFLARED_VERSION=2026.12.2
 sum_of() {

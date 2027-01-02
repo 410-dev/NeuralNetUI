@@ -14,7 +14,7 @@ export function McpElicitationComposer({ ko, event, onSubmit }: { ko: boolean; e
   const args = event.arguments && typeof event.arguments === "object" ? event.arguments as Record<string, unknown> : {};
   const request = (args._mcpElicitation && typeof args._mcpElicitation === "object" ? args._mcpElicitation : {}) as { connectionName?: string; toolName?: string; message?: string; fields?: ElicitationField[] };
   const fields = Array.isArray(request.fields) ? request.fields : [];
-  const [values, setValues] = useState<Record<string, unknown>>({});
+  const [values, setValues] = useState<Record<string, unknown>>(() => Object.fromEntries(fields.filter(field => field.type === "boolean").map(field => [field.key, false])));
   const [busy, setBusy] = useState(false);
   const send = async (answer: ElicitationAnswer) => { setBusy(true); if (!await onSubmit(answer)) setBusy(false); };
   const single = fields.length === 1 && fields[0].type === "enum" ? fields[0] : undefined;
@@ -28,7 +28,7 @@ export function McpElicitationComposer({ ko, event, onSubmit }: { ko: boolean; e
         : <div className="mcp-elicitation-form">{fields.map(field => { const Field = field.type === "enum" ? "div" : "label"; return <Field key={field.key} className="field"><span>{field.title || field.key}{field.required ? " *" : ""}</span>
           {field.type === "enum" ? <SelectMenu label={field.title || field.key} placeholder={ko ? "선택" : "Choose"} value={String(values[field.key] ?? "")} onChange={next => setValues(current => ({ ...current, [field.key]: next }))} options={(field.options || []).map(option => ({ value: option.value, label: option.label }))} />
             : field.type === "boolean" ? <input type="checkbox" checked={values[field.key] === true} onChange={event => setValues(current => ({ ...current, [field.key]: event.target.checked }))} />
-            : <input type={field.type === "number" ? "number" : "text"} value={String(values[field.key] ?? "")} onChange={event => setValues(current => ({ ...current, [field.key]: field.type === "number" ? Number(event.target.value) : event.target.value }))} />}
+            : <input type={field.type === "number" ? "number" : "text"} value={String(values[field.key] ?? "")} onChange={event => setValues(current => ({ ...current, [field.key]: field.type === "number" ? (event.target.value.trim() ? Number(event.target.value) : undefined) : event.target.value }))} />}
           {field.description && <small>{field.description}</small>}</Field>; })}</div>}
     </div>
     <footer className="host-approval-actions">{!single && <button type="button" disabled={busy || !ready} onClick={() => void send({ action: "accept", content: values })}><Check size={15} />{ko ? "보내기" : "Send"}</button>}<button type="button" disabled={busy} onClick={() => void send({ action: "decline" })}><X size={15} />{ko ? "거절" : "Decline"}</button></footer>

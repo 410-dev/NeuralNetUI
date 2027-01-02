@@ -45,14 +45,14 @@ export function InferenceParamsDialog({ ko, model, served, presets, privileged, 
 }) {
   const { ref, close, closing } = useModalTransition(onClose);
   const [allowUsers, setAllowUsers] = useState(userEditable);
-  const [scope, setScope] = useState<"global" | "personal">(privileged ? "global" : "personal");
   const [target, setTarget] = useState(MODEL_TARGET);
   const [global, setGlobal] = useState<Layer>(() => ({ base: toStrings(model.samplingParams), presets: Object.fromEntries(presets.map(preset => [preset.id, toStrings(preset.samplingParams)])) }));
   const [own, setOwn] = useState<Layer>(() => ({ base: toStrings(personal?.base), presets: Object.fromEntries(Object.entries(personal?.presets || {}).map(([id, params]) => [id, toStrings(params)])) }));
   const [tags, setTags] = useState<ThinkingTag[]>(() => (model.thinkingTags ?? DEFAULT_THINKING_TAGS).map(tag => ({ ...tag })));
   const [cross, setCross] = useState(model.thinkingTagsCross === true);
-  const personalShown = !privileged || allowUsers;
-  const activeScope = privileged && !allowUsers ? "global" : scope;
+  // Administrator rights mean the workspace's settings, where personal values are never stored; an administrator's own
+  // values are set in the normal settings like everyone's.
+  const activeScope = privileged ? "global" : "personal";
   // An administrator's workspace values apply to shared templates only; another account's private template is theirs.
   const globalPresets = presets.filter(preset => !preset.ownerId || preset.global || preset.ownerId === accountId);
   const targetPresets = activeScope === "global" ? globalPresets : presets;
@@ -96,7 +96,7 @@ export function InferenceParamsDialog({ ko, model, served, presets, privileged, 
       result.userEditable = allowUsers;
       if (canEditThinkingTags) { result.thinkingTags = tags.map(tag => ({ start: tag.start.trim(), end: tag.end.trim() })); result.thinkingTagsCross = cross; }
     }
-    if (personalShown) {
+    if (!privileged) {
       const presetsOut = Object.fromEntries(Object.entries(own.presets).map(([id, strings]) => [id, toParams(strings)]).filter((entry): entry is [string, SamplingParams] => Boolean(entry[1]) && presets.some(preset => preset.id === entry[0])));
       const base = toParams(own.base);
       result.personal = { ...(base ? { base } : {}), ...(Object.keys(presetsOut).length ? { presets: presetsOut } : {}) };
@@ -121,7 +121,6 @@ export function InferenceParamsDialog({ ko, model, served, presets, privileged, 
   };
   const title = ko ? "추론 파라미터 설정" : "Inference parameters";
   const serverText = ko ? "서버 기본값" : "Server default";
-  const scopeOptions = [{ value: "global", label: ko ? "전역 기본값" : "Workspace defaults" }, { value: "personal", label: ko ? "내 설정" : "My settings" }] as const;
   const targetOptions = [{ value: MODEL_TARGET, label: ko ? "모델 기본" : "Model default" }, ...targetPresets.map(preset => ({ value: preset.id, label: preset.name, detail: ko ? "추론 강도" : "Reasoning template" }))];
   const scopeHelp = activeScope === "global"
     ? ko ? (allowUsers ? "모든 계정의 기본값입니다. 계정이 자기 값을 정하면 그 값이 우선합니다." : "모든 계정의 요청에 적용됩니다.") : (allowUsers ? "The default for every account; an account's own value takes precedence." : "Applied to every account's requests.")
@@ -136,7 +135,6 @@ export function InferenceParamsDialog({ ko, model, served, presets, privileged, 
       <header><div><h2>{title}</h2><small>{model.name}</small></div><button type="button" onClick={() => close()} aria-label={ko ? "닫기" : "Close"}><X size={20} /></button></header>
       <div className="inference-params-body">
         {privileged && <div className="inference-params-switch"><div><strong>{ko ? "일반 사용자 변경 허용" : "Let accounts change these"}</strong><small>{ko ? "모든 모델 공통 설정입니다. 켜면 각 계정이 자기 값을 따로 정할 수 있고, 여기서 정한 전역 값은 그 기본값이 됩니다." : "Applies to every model. When on, each account can keep its own values, and the workspace values here become their defaults."}</small></div><button type="button" role="switch" aria-checked={allowUsers} aria-label={ko ? "일반 사용자 변경 허용" : "Let accounts change these"} className={`toggle ${allowUsers ? "on" : ""}`} onClick={() => setAllowUsers(value => !value)}><i /></button></div>}
-        {privileged && allowUsers && <div className="reason-mode-switch inference-params-scope" role="radiogroup" aria-label={ko ? "설정 범위" : "Scope"}>{scopeOptions.map(option => <button key={option.value} type="button" role="radio" aria-checked={activeScope === option.value} className={activeScope === option.value ? "active" : ""} onClick={() => setScope(option.value)}>{option.label}</button>)}</div>}
         <p className="harness-dialog-help">{scopeHelp}</p>
         {targetOptions.length > 1 && <div className="inference-params-target"><span>{ko ? "적용 대상" : "Applies to"}</span><SelectMenu label={ko ? "적용 대상" : "Applies to"} value={activeTarget} options={targetOptions} onChange={setTarget} /><small>{targetHelp}</small></div>}
         <div className="inference-params-head"><strong>{ko ? "샘플링" : "Sampling"}</strong><button type="button" className="subtle-action" onClick={resetTarget}><RotateCcw size={14} />{activeScope === "global" && activeTarget === MODEL_TARGET && !model.isAlias ? (ko ? "서버 기본값으로" : "Server defaults") : (ko ? "모두 비우기" : "Clear all")}</button></div>

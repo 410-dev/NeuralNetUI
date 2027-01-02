@@ -115,3 +115,15 @@ export function replaceAssistantContent(message: StoredMessage, content: string)
     steps: [...retained.slice(0, insertionIndex), { kind: "content", text: trimmed }, ...retained.slice(insertionIndex)],
   };
 }
+
+/** Without the model's reasoning, which a reply carries twice: as a whole and as steps of its transcript. */
+export function withoutReasoning(message: StoredMessage): StoredMessage {
+  const { reasoning: _reasoning, steps, ...rest } = message;
+  if (!steps) return rest as StoredMessage;
+  return { ...rest, steps: steps.flatMap((step): MessageStep[] => {
+    if (step.kind === "reasoning") return [];
+    if (step.kind !== "compaction") return [step];
+    const { reasoning: _own, ...kept } = step;
+    return [kept];
+  }) } as StoredMessage;
+}

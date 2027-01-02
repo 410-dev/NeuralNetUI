@@ -109,18 +109,24 @@ export function resolveConnectionModels(connections: ConnectionConfig[], aliases
   }
   for (const alias of aliases.filter((model) => model.isAlias)) {
     const connection = connectionForModel(connections, alias);
-    const base = connection?.models.find((model) => !model.isAlias && (model.sourceModel === alias.sourceModel || model.id === alias.sourceModel));
+    const base = connection?.models.find((model) => !model.isAlias && isNamed(model, alias.sourceModel, connection.id));
     models.push({ ...inheritReasoning(alias, base), connectionId: connection?.id });
   }
   return applyPreferredOrder(models, preferredOrder);
 }
 
+/**
+ * Whether a connection's model is the one an alias names: by the id it has in the list of all models, which tells the
+ * same model on two servers apart (see scopedModelId), or by the name requests use.
+ */
+const isNamed = (model: ModelConfig, name: string, connectionId: string) => model.id === name || model.sourceModel === name || scopedModelId(model.id, connectionId) === name;
+
 export function connectionForModel(connections: ConnectionConfig[], model: ModelConfig) {
   if (model.connectionId) {
     const direct = connections.find((connection) => connection.id === model.connectionId);
-    if (direct && (!model.isAlias || direct.models.some(candidate => candidate.sourceModel === model.sourceModel || candidate.id === model.sourceModel))) return direct;
+    if (direct && (!model.isAlias || direct.models.some(candidate => isNamed(candidate, model.sourceModel, direct.id)))) return direct;
   }
-  return connections.find((connection) => connection.models.some((candidate) => candidate.sourceModel === model.sourceModel || candidate.id === model.sourceModel || candidate.id === model.id));
+  return connections.find((connection) => connection.models.some((candidate) => isNamed(candidate, model.sourceModel, connection.id) || candidate.id === model.id));
 }
 
 /** Merge unsaved model edits before rebuilding the connection-derived picker list. */

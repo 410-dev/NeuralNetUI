@@ -28,9 +28,12 @@ if (options.list) { console.log(names.join("\n")); process.exit(0); }
 if (!existsSync(path.join(repository, ".next", "standalone", "server.js"))) refuse("There is no build. Run npm run build first.");
 const jobs = number(options.jobs, "jobs"), limit = number(options.timeout, "timeout") * 1000;
 
-const running = new Set();
+const running = new Map();
 const end = (child, signal) => { try { process.kill(-child.pid, signal); } catch { /* gone already */ } };
-for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, () => { for (const child of running) end(child, "SIGKILL"); process.exit(1); });
+for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, () => {
+  for (const [child, temporary] of running) { end(child, "SIGKILL"); rmSync(temporary, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }); }
+  process.exit(1);
+});
 
 function run(name) {
   const temporary = mkdtempSync(path.join(os.tmpdir(), `nnui-${name}-`)), began = Date.now();
@@ -38,7 +41,7 @@ function run(name) {
   const child = spawn(process.execPath, ["--experimental-strip-types", "--disable-warning=ExperimentalWarning", path.join(folder, `test-${name}-integration.mjs`)], {
     cwd: repository, detached: true, stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, TMPDIR: temporary },
   });
-  running.add(child);
+  running.set(child, temporary);
   let output = "", late = false;
   for (const stream of [child.stdout, child.stderr]) stream.on("data", chunk => { output = (output + chunk).slice(-60_000); });
   // First a request, so that the script still shows its server's log; then the end.

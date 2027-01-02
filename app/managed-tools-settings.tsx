@@ -1,6 +1,8 @@
 "use client";
 import { useEffect, useRef, useState } from "react";
 import { Check, Cookie, Download, Globe2, LoaderCircle, RefreshCw, Trash2, TriangleAlert, Upload, Video } from "lucide-react";
+import { readApiResponse } from "@/lib/client-response";
+import { sizeText } from "@/lib/size-text";
 import type { HarnessSettings, PublicConfig } from "@/lib/types";
 import { DEFAULT_HARNESS_SETTINGS } from "@/lib/harness";
 import { SectionTitle } from "./section-title";
@@ -10,14 +12,7 @@ type BrowserStatus = { host: string; binaries: BinaryStatus[]; ready: boolean; v
 type YtDlpStatus = { installed: boolean; version?: string; target?: string; matchesHost?: boolean; updatedAt?: string; ffmpeg: boolean; error?: string };
 type CookieStatus = { present: boolean; updatedAt?: string; size?: number };
 
-const sizeText = (bytes?: number) => bytes === undefined ? "" : bytes >= 1024 ** 2 ? `${(bytes / 1024 ** 2).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
 const dateText = (value: string | undefined, ko: boolean) => value ? new Date(value).toLocaleString(ko ? "ko-KR" : "en-US") : "";
-
-async function readJson<T>(response: Response): Promise<T> {
-  const body = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error((body as { error?: string }).error || `Request failed (${response.status})`);
-  return body as T;
-}
 
 function Toggle({ label, checked, onChange, disabled }: { label: string; checked: boolean; onChange: () => void; disabled?: boolean }) {
   return <button type="button" role="switch" aria-label={label} aria-checked={checked} disabled={disabled} className={`toggle ${checked ? "on" : ""}`} onClick={onChange}><i /></button>;
@@ -40,26 +35,26 @@ export function BrowserHarnessSection({ draft, setDraft }: { draft: PublicConfig
   const [busy, setBusy] = useState("");
   const [notice, setNotice] = useState("");
   const inputs = useRef<Record<string, HTMLInputElement | null>>({});
-  const load = () => fetch("/api/harness/browser", { cache: "no-store" }).then(readJson<BrowserStatus>).then(setStatus).catch(error => setNotice(error.message));
+  const load = () => fetch("/api/harness/browser", { cache: "no-store" }).then(readApiResponse<BrowserStatus>).then(setStatus).catch(error => setNotice(error.message));
   useEffect(() => { void load(); }, []);
 
   async function upload(kind: BinaryStatus["kind"], file: File) {
     setBusy(kind); setNotice("");
     try {
-      setStatus(await readJson<BrowserStatus>(await fetch(`/api/harness/browser?kind=${kind}`, { method: "PUT", headers: { "Content-Type": "application/octet-stream" }, body: file })));
+      setStatus(await readApiResponse<BrowserStatus>(await fetch(`/api/harness/browser?kind=${kind}`, { method: "PUT", headers: { "Content-Type": "application/octet-stream" }, body: file })));
       setNotice(ko ? `${kind}을(를) 설치했습니다.` : `${kind} installed.`);
     } catch (error) { setNotice(error instanceof Error ? error.message : String(error)); }
     finally { setBusy(""); const input = inputs.current[kind]; if (input) input.value = ""; }
   }
   async function remove(kind: BinaryStatus["kind"]) {
     setBusy(kind); setNotice("");
-    try { setStatus(await readJson<BrowserStatus>(await fetch(`/api/harness/browser?kind=${kind}`, { method: "DELETE" }))); }
+    try { setStatus(await readApiResponse<BrowserStatus>(await fetch(`/api/harness/browser?kind=${kind}`, { method: "DELETE" }))); }
     catch (error) { setNotice(error instanceof Error ? error.message : String(error)); }
     finally { setBusy(""); }
   }
   async function restart() {
     setBusy("restart"); setNotice("");
-    try { setStatus(await readJson<BrowserStatus>(await fetch("/api/harness/browser", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "restart" }) }))); setNotice(ko ? "실행 중인 브라우저 세션을 모두 종료했습니다." : "Every running browser session was stopped."); }
+    try { setStatus(await readApiResponse<BrowserStatus>(await fetch("/api/harness/browser", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "restart" }) }))); setNotice(ko ? "실행 중인 브라우저 세션을 모두 종료했습니다." : "Every running browser session was stopped."); }
     catch (error) { setNotice(error instanceof Error ? error.message : String(error)); }
     finally { setBusy(""); }
   }
@@ -71,7 +66,7 @@ export function BrowserHarnessSection({ draft, setDraft }: { draft: PublicConfig
     <div className="managed-binary-list">
       {(status?.binaries || [{ kind: "obscura", installed: false }, { kind: "obscura-worker", installed: false }] as BinaryStatus[]).map(binary => <div className={`managed-binary ${binary.installed ? (binary.matchesHost ? "ok" : "bad") : "missing"}`} key={binary.kind}>
         <div><strong>{binary.kind}</strong><small>{binary.installed
-          ? <>{binary.matchesHost ? <Check size={12} /> : <TriangleAlert size={12} />}{binary.target} · {sizeText(binary.size)} · {dateText(binary.updatedAt, ko)}{!binary.matchesHost && (ko ? ` · 이 서버(${status?.host})와 맞지 않음` : ` · does not match this server (${status?.host})`)}</>
+          ? <>{binary.matchesHost ? <Check size={12} /> : <TriangleAlert size={12} />}{binary.target} · {sizeText(binary.size ?? 0)} · {dateText(binary.updatedAt, ko)}{!binary.matchesHost && (ko ? ` · 이 서버(${status?.host})와 맞지 않음` : ` · does not match this server (${status?.host})`)}</>
           : (ko ? "설치되지 않음" : "Not installed")}</small></div>
         {superadmin && <div className="managed-binary-actions">
           <input ref={element => { inputs.current[binary.kind] = element; }} type="file" hidden onChange={event => { const file = event.target.files?.[0]; if (file) void upload(binary.kind, file); }} />
@@ -102,16 +97,16 @@ export function YoutubeHarnessSection({ draft, setDraft }: { draft: PublicConfig
   const [busy, setBusy] = useState("");
   const [notice, setNotice] = useState("");
   const [languages, setLanguages] = useState(h.youtubePreferredLanguages.join(", "));
-  useEffect(() => { void fetch("/api/harness/yt-dlp", { cache: "no-store" }).then(readJson<YtDlpStatus>).then(setStatus).catch(error => setNotice(error.message)); }, []);
+  useEffect(() => { void fetch("/api/harness/yt-dlp", { cache: "no-store" }).then(readApiResponse<YtDlpStatus>).then(setStatus).catch(error => setNotice(error.message)); }, []);
   async function update() {
     setBusy("update"); setNotice("");
-    try { const next = await readJson<YtDlpStatus>(await fetch("/api/harness/yt-dlp", { method: "POST" })); setStatus(next); setNotice(ko ? `yt-dlp ${next.version || ""}을(를) 설치했습니다.` : `yt-dlp ${next.version || ""} installed.`); }
+    try { const next = await readApiResponse<YtDlpStatus>(await fetch("/api/harness/yt-dlp", { method: "POST" })); setStatus(next); setNotice(ko ? `yt-dlp ${next.version || ""}을(를) 설치했습니다.` : `yt-dlp ${next.version || ""} installed.`); }
     catch (error) { setNotice(error instanceof Error ? error.message : String(error)); }
     finally { setBusy(""); }
   }
   async function remove() {
     setBusy("remove"); setNotice("");
-    try { setStatus(await readJson<YtDlpStatus>(await fetch("/api/harness/yt-dlp", { method: "DELETE" }))); }
+    try { setStatus(await readApiResponse<YtDlpStatus>(await fetch("/api/harness/yt-dlp", { method: "DELETE" }))); }
     catch (error) { setNotice(error instanceof Error ? error.message : String(error)); }
     finally { setBusy(""); }
   }
@@ -144,16 +139,16 @@ function YoutubeCookies({ ko }: { ko: boolean }) {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const input = useRef<HTMLInputElement>(null);
-  useEffect(() => { void fetch("/api/harness/yt-dlp/cookies", { cache: "no-store" }).then(readJson<CookieStatus>).then(setStatus).catch(() => undefined); }, []);
+  useEffect(() => { void fetch("/api/harness/yt-dlp/cookies", { cache: "no-store" }).then(readApiResponse<CookieStatus>).then(setStatus).catch(() => undefined); }, []);
   async function upload(file: File) {
     setBusy(true); setNotice("");
-    try { setStatus(await readJson<CookieStatus>(await fetch("/api/harness/yt-dlp/cookies", { method: "PUT", headers: { "Content-Type": "text/plain" }, body: await file.text() }))); setNotice(ko ? "쿠키를 저장했습니다." : "Cookies saved."); }
+    try { setStatus(await readApiResponse<CookieStatus>(await fetch("/api/harness/yt-dlp/cookies", { method: "PUT", headers: { "Content-Type": "text/plain" }, body: await file.text() }))); setNotice(ko ? "쿠키를 저장했습니다." : "Cookies saved."); }
     catch (error) { setNotice(error instanceof Error ? error.message : String(error)); }
     finally { setBusy(false); if (input.current) input.current.value = ""; }
   }
   async function remove() {
     setBusy(true); setNotice("");
-    try { setStatus(await readJson<CookieStatus>(await fetch("/api/harness/yt-dlp/cookies", { method: "DELETE" }))); setNotice(ko ? "쿠키를 지웠습니다." : "Cookies removed."); }
+    try { setStatus(await readApiResponse<CookieStatus>(await fetch("/api/harness/yt-dlp/cookies", { method: "DELETE" }))); setNotice(ko ? "쿠키를 지웠습니다." : "Cookies removed."); }
     catch (error) { setNotice(error instanceof Error ? error.message : String(error)); }
     finally { setBusy(false); }
   }
@@ -163,7 +158,7 @@ function YoutubeCookies({ ko }: { ko: boolean }) {
       ? "로그인해야 볼 수 있는 영상이나 \"봇이 아님을 확인\" 오류가 날 때 필요합니다. 브라우저 확장으로 youtube.com 쿠키를 Netscape 형식(cookies.txt)으로 내보내 올립니다. 서버 전체의 유튜브 도구가 이 쿠키를 씁니다."
       : "Needed for videos that require signing in, or when YouTube asks to confirm you are not a bot. Export the youtube.com cookies in the Netscape format (cookies.txt) with a browser extension and upload them. The YouTube tool uses them for every account on this server."}</p>
     <div className="managed-binary-list"><div className={`managed-binary ${status?.present ? "ok" : "missing"}`}>
-      <div><strong>cookies.txt</strong><small>{status?.present ? <><Check size={12} />{ko ? "저장됨" : "Saved"} · {sizeText(status.size)} · {dateText(status.updatedAt, ko)}</> : (ko ? "없음" : "None")}</small></div>
+      <div><strong>cookies.txt</strong><small>{status?.present ? <><Check size={12} />{ko ? "저장됨" : "Saved"} · {sizeText(status.size ?? 0)} · {dateText(status.updatedAt, ko)}</> : (ko ? "없음" : "None")}</small></div>
       <div className="managed-binary-actions">
         <input ref={input} type="file" accept=".txt,text/plain" hidden onChange={event => { const file = event.target.files?.[0]; if (file) void upload(file); }} />
         <button type="button" className="subtle-action" disabled={busy} onClick={() => input.current?.click()}>{busy ? <LoaderCircle className="spin" size={15} /> : <Upload size={15} />}{status?.present ? (ko ? "교체" : "Replace") : (ko ? "업로드" : "Upload")}</button>

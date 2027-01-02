@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { displaySteps, lastContentStep, reasoningStepIsWhole, replaceAssistantContent, stepToolEvents, transcriptSteps } from "./transcript.ts";
+import { displaySteps, lastContentStep, reasoningStepIsWhole, replaceAssistantContent, stepToolEvents, transcriptSteps, withoutReasoning } from "./transcript.ts";
 import type { MessageStep, StoredMessage, ToolEvent } from "./types.ts";
 
 const event = (id: string): ToolEvent => ({ id, name: "internet_search", status: "completed", startedAt: "now" });
@@ -109,4 +109,12 @@ test("the merged reasoning block stays live while its latest pass streams", () =
   assert.equal(shown[0].kind, "reasoning");
   assert.equal(shown[0].live, true);
   assert.equal(shown[0].kind === "reasoning" && shown[0].text, "a\n\nb");
+});
+
+test("an export without reasoning leaves it out of the steps too", () => {
+  const message: StoredMessage = { id: "a", role: "assistant", content: "Answer", reasoning: "secret", createdAt: "2027-01-01T00:00:00.000Z",
+    steps: [{ kind: "reasoning", text: "secret" }, { kind: "compaction", summary: "short", reasoning: "secret" }, { kind: "content", text: "Answer" }] };
+  assert.ok(!JSON.stringify(withoutReasoning(message)).includes("secret"));
+  assert.deepEqual(withoutReasoning(message).steps, [{ kind: "compaction", summary: "short" }, { kind: "content", text: "Answer" }]);
+  assert.ok(!("steps" in withoutReasoning({ id: "u", role: "user", content: "Hi", createdAt: "2027-01-01T00:00:00.000Z" })));
 });

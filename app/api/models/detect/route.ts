@@ -4,11 +4,13 @@ import { AuthError, authErrorResponse, requireAdmin } from "@/lib/auth";
 import { discoverModelRecords, discoverPropsSamplingDefaults } from "@/lib/model-discovery";
 import { lmStudioSamplingDefaults } from "@/lib/lm-studio-progress";
 import { ConnectionError } from "@/lib/connection-errors";
-import { envApiKey, isCloudDriver, isConnectionDriver } from "@/lib/connection-drivers";
+import { draftKeys } from "@/lib/draft-keys";
+import { isCloudDriver, isConnectionDriver } from "@/lib/connection-drivers";
 
 export const dynamic = "force-dynamic";
 
 export async function POST(request: Request) {
+  let keyWithheld = false;
   try {
     requireAdmin(request);
     const body = await request.json().catch(() => ({}));
@@ -18,7 +20,8 @@ export async function POST(request: Request) {
     const driver = body.driver ?? saved?.driver;
     if (!isConnectionDriver(driver)) throw new AuthError("알 수 없는 연결 종류입니다.", 400);
     const baseUrl = String(body.baseUrl || saved?.baseUrl || "");
-    const apiKey = (body.clearApiKey ?? saved?.clearApiKey) ? "" : String(body.apiKey || saved?.apiKey || envApiKey(driver) || "");
+    const { key: apiKey, withheld } = draftKeys({ driver, apiKey: String(body.apiKey || ""), clearApiKey: body.clearApiKey ?? saved?.clearApiKey }, saved)(baseUrl);
+    keyWithheld = withheld;
     const items = await discoverModelRecords(driver, baseUrl, apiKey);
     // Server defaults for the inference parameters; a model whose defaults cannot be read gets none.
     const ids = items.map(item => String(item.key || item.id || "")).filter(Boolean);
@@ -29,6 +32,6 @@ export async function POST(request: Request) {
     if (error && typeof error === "object" && "status" in error && !(error instanceof ConnectionError)) return authErrorResponse(error);
     // The settings screen turns the code into a readable explanation; the detail keeps what the server sent.
     const failure = error instanceof ConnectionError ? error.failure : { code: "unexpected" as const, status: undefined, detail: error instanceof Error ? error.message : String(error) };
-    return NextResponse.json({ error: failure.detail || "Connection failed.", code: failure.code, status: failure.status }, { status: 502 });
+    return NextResponse.json({ error: failure.detail || "Connection failed.", code: failure.code, status: failure.status, ...(keyWithheld ? { keyWithheld } : {}) }, { status: 502 });
   }
 }

@@ -45,12 +45,22 @@ export function readThreadNotice(content: string): { title: string; state: strin
 
 export type SuggestionCard = { title: string; body?: string; options: string[] };
 
+/** The answers a call offers. Tool arguments are stored as the model wrote them, so a list may be anything. */
+const optionsOf = (value: unknown) => Array.isArray(value)
+  ? [...new Set(value.filter((item): item is string => typeof item === "string").map(item => item.trim().slice(0, 60)).filter(Boolean))].slice(0, 4) : [];
+
+/** A request_input call's question, if its arguments hold one. */
+export function questionOf(args: unknown): { question: string; options: string[] } | undefined {
+  const value = args && typeof args === "object" ? args as { question?: unknown; options?: unknown } : {};
+  return typeof value.question === "string" && value.question.trim() ? { question: value.question, options: optionsOf(value.options) } : undefined;
+}
+
 /** A suggest_action call's card, if its arguments make one. */
 export function suggestionOf(args: unknown): SuggestionCard | undefined {
   if (!args || typeof args !== "object") return undefined;
   const value = args as { title?: unknown; body?: unknown; options?: unknown };
   const title = typeof value.title === "string" ? value.title.trim() : "";
-  const options = Array.isArray(value.options) ? value.options.filter((item): item is string => typeof item === "string" && Boolean(item.trim())).map(item => item.trim().slice(0, 60)).slice(0, 4) : [];
+  const options = optionsOf(value.options);
   if (!title || !options.length) return undefined;
   return { title, ...(typeof value.body === "string" && value.body.trim() ? { body: value.body.trim() } : {}), options };
 }

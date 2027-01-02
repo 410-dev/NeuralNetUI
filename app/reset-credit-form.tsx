@@ -4,6 +4,7 @@ import { TicketCheck, UserPlus } from "lucide-react";
 import { FormEvent, useRef, useState } from "react";
 import { SectionTitle } from "./section-title";
 import { UserPickerDialog, type PickedUser } from "./user-directory";
+import { readApiResponse } from "@/lib/client-response";
 
 export type CreditFields = { hours: number; expiry: string; title: string };
 export const emptyCredit = (): CreditFields => ({ hours: 5, expiry: "", title: "" });
@@ -21,8 +22,8 @@ export function ResetCreditForm({ ko, target, fields: kept, onFields, compact = 
     event.preventDefault(); if (busy || !ready) return; setBusy(true); setNotice("");
     try {
       const recipients = target.type === "plan" ? { targetType: "plan", targetId: target.id } : { targetType: "user", targetIds: target.type === "user" ? [target.id] : users.map(user => user.id) };
-      const response = await fetch("/api/reset-credits", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...recipients, maxWindowSeconds: Math.round(fields.hours * 3600), expiresAt: fields.expiry, title: fields.title }) }), body = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(body.error || (ko ? `리셋권 지급 실패 (${response.status})` : `Grant failed (${response.status})`));
+      const response = await fetch("/api/reset-credits", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...recipients, maxWindowSeconds: Math.round(fields.hours * 3600), expiresAt: fields.expiry, title: fields.title }) });
+      await readApiResponse(response, ko ? "ko" : "en");
       const times = count + 1; setCount(times);
       const who = target.type === "pick" ? (ko ? `${users.length}명` : `${users.length} user(s)`) : target.name;
       setNotice(ko ? `${who}에${target.type === "plan" ? "" : "게"} 리셋권을 지급했습니다.${times > 1 ? ` (이번에 ${times}번째)` : ""}` : `Reset credit granted to ${who}.${times > 1 ? ` (${times} so far)` : ""}`);

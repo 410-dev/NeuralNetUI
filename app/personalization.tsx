@@ -1,6 +1,7 @@
 "use client";
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { Bot, Brain, FileText, History, LoaderCircle, MessageCircle, Pencil, Plus, RotateCcw, Settings2, Trash2, UserRound, X, type LucideIcon } from "lucide-react";
+import { readApiResponse } from "@/lib/client-response";
 import { DEFAULT_PERSONAL_SWITCHES, DEFAULT_PERSONALIZATION, defaultSummaryPrompt, MAX_MEMORY_LENGTH, MAX_PERSONAL_INSTRUCTIONS, MAX_PERSONAL_NAME, MAX_SUMMARY_PROMPT, partAvailable, PERSONAL_PARTS, PERSONAL_SCOPES, scopeCovers, type MemoryEntry, type PersonalizationSettings, type PersonalPart, type PersonalScope, type PersonalSwitches } from "@/lib/personalization";
 import type { ModelConfig } from "@/lib/types";
 import { useMessageDialog } from "./message-dialog";
@@ -10,9 +11,7 @@ import "./personalization.css";
 
 async function request<T>(url: string, method = "GET", body?: unknown, keepalive = false): Promise<T> {
   const response = await fetch(url, { method, cache: "no-store", keepalive, ...(body === undefined ? {} : { headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }) });
-  const value = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(value.error || `${response.status}`);
-  return value as T;
+  return readApiResponse<T>(response);
 }
 
 const SCOPE_LABELS: Record<PersonalScope, { ko: string; en: string }> = { off: { ko: "끄기", en: "Off" }, chat: { ko: "채팅만", en: "Chats" }, agent: { ko: "에이전트만", en: "Agent" }, both: { ko: "둘 다", en: "Both" } };
@@ -81,18 +80,17 @@ function Memories({ ko, agentEnabled, scope }: { ko: boolean; agentEnabled: bool
 export function PersonalizationView({ ko, initial, agentEnabled, models, onSaved, onClose }: { ko: boolean; initial: PersonalizationSettings; agentEnabled: boolean; models: ModelConfig[]; onSaved: (settings: PersonalizationSettings) => void; onClose: () => void }) {
   const [settings, setSettings] = useState(initial), [status, setStatus] = useState<"" | "saving" | "saved" | "failed">(""), [problem, setProblem] = useState("");
   const pending = useRef<Partial<PersonalizationSettings>>({}), timer = useRef<number | undefined>(undefined), saved = useRef(onSaved); saved.current = onSaved;
-  const running = useRef<Promise<void>>(Promise.resolve()), shown = useRef(initial), stored = useRef(initial); shown.current = settings;
+  const latest = useRef(settings); latest.current = settings;
+  const running = useRef<Promise<void>>(Promise.resolve());
   const flush = useCallback((leaving = false) => {
     window.clearTimeout(timer.current);
     const patch = pending.current;
     if (!Object.keys(patch).length) return;
     pending.current = {};
-    // Opened again before the server has answered, the view starts with what was typed here.
-    if (leaving) saved.current(shown.current);
     // One save at a time and in order, so an older text never lands on a newer one.
     const send = async () => {
-      try { const body = await request<{ settings: PersonalizationSettings }>("/api/personalization", "PUT", { settings: patch }, leaving && JSON.stringify(patch).length < 15_000); stored.current = body.settings; saved.current(body.settings); if (!Object.keys(pending.current).length) { setStatus("saved"); setProblem(""); } }
-      catch (caught) { if (leaving) saved.current(stored.current); pending.current = { ...patch, ...pending.current }; setStatus("failed"); setProblem(caught instanceof Error ? caught.message : String(caught)); }
+      try { const body = await request<{ settings: PersonalizationSettings }>("/api/personalization", "PUT", { settings: patch }, leaving && JSON.stringify(patch).length < 15_000); saved.current(body.settings); if (!Object.keys(pending.current).length) { setStatus("saved"); setProblem(""); } }
+      catch (caught) { pending.current = { ...patch, ...pending.current }; setStatus("failed"); setProblem(caught instanceof Error ? caught.message : String(caught)); }
     };
     running.current = leaving ? send() : running.current.then(send);
   }, []);
@@ -100,7 +98,10 @@ export function PersonalizationView({ ko, initial, agentEnabled, models, onSaved
     setSettings(current => ({ ...current, ...patch })); pending.current = { ...pending.current, ...patch }; setStatus("saving");
     window.clearTimeout(timer.current); timer.current = window.setTimeout(() => flush(), soon ? 0 : 700);
   };
-  useEffect(() => { const leave = () => flush(true); window.addEventListener("pagehide", leave); return () => { window.removeEventListener("pagehide", leave); flush(true); }; }, [flush]);
+  useEffect(() => { const leave = () => flush(true); window.addEventListener("pagehide", leave); return () => { window.removeEventListener("pagehide", leave);
+    // Opened again before the save is answered, the view starts with what was typed.
+    if (Object.keys(pending.current).length) saved.current(latest.current);
+    flush(true); }; }, [flush]);
   const scope = (part: PersonalPart, label: string) => { const key = `${part}Scope` as const; return <ScopeControl ko={ko} label={label} value={settings[key]} onChange={value => change({ [key]: value }, true)} />; };
   const standard = defaultSummaryPrompt(ko ? "ko" : "en"), missingModel = settings.summaryModelId && !models.some(model => model.id === settings.summaryModelId);
   return <div className="personal-view">

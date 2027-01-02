@@ -1,7 +1,7 @@
 "use client";
 
 import { Cable, CirclePlus, Copy, LogIn, Info, LoaderCircle, Pencil, PlugZap, Save, Settings, ShieldCheck, Trash2, X } from "lucide-react";
-import { FormEvent, useEffect, useState } from "react";
+import { FormEvent, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { McpAuthType, McpConnection, McpEntitlement, McpToolInfo, McpToolPolicy } from "@/lib/types";
 import { useModalFocus } from "@/lib/use-modal-focus";
@@ -60,38 +60,55 @@ function McpConnectionDialog({ ko, initial, onClose, onSaved }: { ko: boolean; i
     ...(oauthClient ? { oauth: { mode: "client", clientId: oauthClientId.trim(), clientSecret: oauthClientSecret.trim(), authorizationUrl: oauthAuthorizationUrl.trim(), tokenUrl: oauthTokenUrl.trim(), scopes: oauthScopes.split(/[\s,]+/).map(item => item.trim()).filter(Boolean) } } : {}) };
   const credentialNeeded = draft.authType !== "none" && !oauthSignIn && !draft.credential.trim() && !(draft.hasCredential && !saved?.oauth);
   const redirectUri = typeof window === "undefined" ? "" : `${window.location.origin}${MCP_OAUTH_CALLBACK_PATH}`;
-  // A public client (PKCE only) has no secret; confidential ones (Google) need theirs, which their server says when missing.
-  const secretNeeded = false;
   async function persist() {
     const response = await fetch(saved ? `/api/mcp-connections/${saved.id}` : "/api/mcp-connections", { method: saved ? "PUT" : "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
     const body = await readApiResponse<{ connection: McpConnection }>(response, ko ? "ko" : "en");
     setSaved(body.connection); setDraft(current => ({ ...current, id: body.connection.id, hasCredential: body.connection.hasCredential, oauthClientSecret: "" }));
     return body.connection;
   }
+  const [windowClosed, setWindowClosed] = useState(false);
+  /** The sign-in being waited for: cancelling, starting over or closing the dialog ends the wait. */
+  const waiting = useRef<AbortController | undefined>(undefined);
+  useEffect(() => () => waiting.current?.abort(), []);
   /** Saves, then opens the provider's sign-in in a new window and waits until the connection reports it is signed in. */
   async function signIn() {
-    if (!valid || secretNeeded) return;
+    if (!valid) return;
+    waiting.current?.abort();
+    const wait = waiting.current = new AbortController(), { signal } = wait;
     const popup = window.open("about:blank", "nnui-mcp-oauth", "width=520,height=720");
-    setSigningIn(true); setNotice("");
+    // The page the provider returns to tells its opener how it went; the list is still asked, as not every provider keeps the opener.
+    let nudge = () => {}, refused = false;
+    window.addEventListener("message", event => { if (event.origin === window.location.origin && event.data?.type === "nnui-mcp-oauth") { refused = event.data.ok !== true; nudge(); } }, { signal });
+    const pause = () => new Promise<void>(resolve => { const timer = setTimeout(resolve, 2000); nudge = () => { clearTimeout(timer); resolve(); }; signal.addEventListener("abort", nudge, { once: true }); });
+    setSigningIn(true); setWindowClosed(false); setNotice("");
     try {
       const connection = await persist();
+      onSaved();
       const started = await readApiResponse<{ url: string; redirectUri: string }>(await fetch(`/api/mcp-connections/${connection.id}/oauth`, { method: "POST" }), ko ? "ko" : "en");
+      if (signal.aborted) { popup?.close(); return; }
       if (popup && !popup.closed) popup.location.href = started.url; else window.open(started.url, "_blank");
       setNotice(ko ? `새 창에서 로그인하고 권한을 허용해 주세요. (리디렉션 URI: ${started.redirectUri})` : `Sign in and allow access in the new window. (Redirect URI: ${started.redirectUri})`);
       const before = connection.updatedAt;
       const deadline = Date.now() + 10 * 60_000;
       while (Date.now() < deadline) {
-        await new Promise(resolve => setTimeout(resolve, 2000));
-        const list = await fetch("/api/mcp-connections", { cache: "no-store" }).then(response => response.ok ? response.json() as Promise<{ connections: McpConnection[] }> : undefined).catch(() => undefined);
+        await pause();
+        if (signal.aborted) return;
+        if (refused) throw new Error(ko ? "로그인하지 못했습니다. 다시 시도해 주세요." : "The sign-in did not succeed. Try again.");
+        const list = await fetch("/api/mcp-connections", { cache: "no-store", signal }).then(response => readApiResponse<{ connections: McpConnection[] }>(response)).catch(() => undefined);
+        if (signal.aborted) return;
         const current = list?.connections.find(item => item.id === connection.id);
         if (current?.oauth?.signedIn && current.updatedAt !== before) {
           setSaved(current); setNotice(ko ? "로그인했습니다. 연결 테스트로 도구를 확인해 보세요." : "Signed in. Use Test connection to check the tools."); onSaved(); return;
         }
+        // Some providers cut the window off from this page, which then looks closed while the person is still signing in:
+        // the wait goes on, but the button works again.
+        if (popup?.closed) setWindowClosed(true);
       }
       setNotice(ko ? "로그인이 확인되지 않았습니다. 다시 시도해 주세요." : "The sign-in was not confirmed. Try again.");
-    } catch (error) { if (popup && !popup.closed) popup.close(); setNotice(error instanceof Error ? error.message : String(error)); }
-    finally { setSigningIn(false); }
+    } catch (error) { if (signal.aborted) return; if (popup && !popup.closed) popup.close(); setNotice(error instanceof Error ? error.message : String(error)); }
+    finally { if (waiting.current === wait) { wait.abort(); setSigningIn(false); } }
   }
+  function cancelSignIn() { waiting.current?.abort(); setSigningIn(false); setNotice(ko ? "로그인을 취소했습니다. 연결은 저장되어 있습니다." : "Sign-in cancelled. The connection is saved."); }
   const valid = Boolean((!removed.length || choice !== undefined) && draft.name.trim() && draft.url.trim() && !credentialNeeded && timeoutValid && (!oauthClient || (draft.oauthClientId.trim() && draft.oauthAuthorizationUrl.trim() && draft.oauthTokenUrl.trim())));
   async function test() {
     if (!valid) return;
@@ -130,7 +147,8 @@ function McpConnectionDialog({ ko, initial, onClose, onSaved }: { ko: boolean; i
         <label className="field"><span>{ko?"권한 범위 (scope)":"Scopes"}</span><textarea rows={3} spellCheck={false} value={draft.oauthScopes} onChange={event=>setDraft(current=>({...current,oauthScopes:event.target.value}))}/><small>{ko?"한 줄에 하나씩. Google Gmail·Calendar MCP 주소를 넣으면 인증·토큰 주소와 권한이 자동으로 채워집니다.":"One per line. Google's Gmail and Calendar MCP URLs fill in the endpoints and scopes."}</small></label>
         <div className="field"><span>{ko?"리디렉션 URI (OAuth 클라이언트에 등록)":"Redirect URI (register it on the OAuth client)"}</span><div className="mcp-oauth-redirect"><code>{redirectUri}</code><button type="button" className="subtle-action" onClick={()=>void navigator.clipboard?.writeText(redirectUri)}><Copy size={13}/>{ko?"복사":"Copy"}</button></div></div></>}
         {oauthSignIn&&<div className="mcp-oauth-status"><span>{saved?.oauth?.signedIn&&saved.oauth.mode===draft.oauthMode?(ko?`로그인됨${saved.oauth.canRefresh?" · 자동 갱신":" · 갱신 토큰 없음(만료되면 다시 로그인)"}`:`Signed in${saved.oauth.canRefresh?" · renews itself":" · no refresh token (sign in again when it expires)"}`):(ko?"로그인 필요":"Not signed in")}</span>
-          <button type="button" className="secondary-button" disabled={!valid||secretNeeded||signingIn||busy} onClick={()=>void signIn()}>{signingIn?<LoaderCircle className="spin" size={15}/>:<LogIn size={15}/>} {saved?.oauth?.signedIn&&saved.oauth.mode===draft.oauthMode?(ko?"다시 로그인":"Sign in again"):(ko?"저장하고 로그인":"Save and sign in")}</button></div>}
+          <button type="button" className="secondary-button" disabled={!valid||signingIn&&!windowClosed||busy} onClick={()=>void signIn()}>{signingIn&&!windowClosed?<LoaderCircle className="spin" size={15}/>:<LogIn size={15}/>} {saved?.oauth?.signedIn&&saved.oauth.mode===draft.oauthMode?(ko?"다시 로그인":"Sign in again"):(ko?"저장하고 로그인":"Save and sign in")}</button>
+          {signingIn&&<button type="button" className="subtle-action" onClick={cancelSignIn}>{ko?"로그인 취소":"Cancel sign-in"}</button>}</div>}
       </div>}
       {draft.authType!=="none"&&!oauthSignIn&&<label className="field"><span>{credentialLabel}</span><input type="password" autoComplete="off" required={!draft.hasCredential} value={draft.credential} onChange={event=>setDraft(current=>({...current,credential:event.target.value}))} placeholder={draft.hasCredential?(ko?"저장된 값 유지":"Keep saved value"):"••••••••"}/><small>{draft.authType==="oauth"?(ko?"이미 발급받은 OAuth 액세스 토큰을 Bearer 인증으로 보냅니다. 만료되면 직접 바꿔 넣어야 합니다. 보통은 자동 등록을 쓰세요.":"Sends an access token you already have as Bearer authentication; replace it yourself when it expires. Automatic registration is usually better."):(ko?"API 키를 Bearer 인증으로 전송합니다.":"The API key is sent as Bearer authentication.")}</small></label>}
       <label className="field"><span>{ko?"도구 정의 전달 방식":"Tool definitions sent to the model"}</span><SelectMenu label={ko?"도구 정의 전달 방식":"Tool definitions"} value={draft.toolDefinitions} options={[{value:"trimmed",label:ko?"길이 제한 (기본)":"Length-capped (default)"},{value:"on_demand",label:ko?"필요할 때만":"On demand"},{value:"full",label:ko?"전체":"Full"}]} onChange={value=>setDraft(current=>({...current,toolDefinitions:value as McpDraft["toolDefinitions"]}))}/><small>{draft.toolDefinitions==="on_demand"
@@ -150,7 +168,7 @@ export function McpSettings({ ko, connections: initialConnections, entitlement: 
   const [connections,setConnections]=useState(initialConnections),[entitlement,setEntitlement]=useState(initialEntitlement),[editing,setEditing]=useState<McpConnection|"new">(),[permissions,setPermissions]=useState<McpConnection>(),[notice,setNotice]=useState("");
   const {dialog,confirm}=useMessageDialog(ko);
   async function refresh(){const response=await fetch("/api/mcp-connections",{cache:"no-store"}),body=await readApiResponse<{connections:McpConnection[];entitlement:McpEntitlement}>(response,ko?"ko":"en");setConnections(body.connections);setEntitlement(body.entitlement);onChanged(body.connections,body.entitlement);}
-  async function remove(connection:McpConnection){const names=usedBy((await loadToolbox(ko).catch(()=>undefined))?.connected.find(item=>item.id===`mcp:${connection.id}`)?.use??{agent:false,tasks:[]},ko);if(!await confirm({tone:"danger",title:ko?"MCP 연결 삭제":"Delete MCP connection",message:ko?`${connection.name} 연결을 삭제할까요?`:`Delete ${connection.name}?`,detail:`${ko?"저장된 인증 정보도 함께 삭제되며 되돌릴 수 없습니다.":"Its saved credential will also be deleted. This cannot be undone."}${names.length?` ${ko?"지금 쓰는 곳:":"In use by:"} ${names.join(", ")}`:""}`,confirmLabel:ko?"삭제":"Delete"}))return;const response=await fetch(`/api/mcp-connections/${connection.id}`,{method:"DELETE"});if(!response.ok){const body=await response.json().catch(()=>({}));setNotice(body.error||"Delete failed.");return;}await refresh();}
+  async function remove(connection:McpConnection){const names=usedBy((await loadToolbox(ko).catch(()=>undefined))?.connected.find(item=>item.id===`mcp:${connection.id}`)?.use??{agent:false,tasks:[]},ko);if(!await confirm({tone:"danger",title:ko?"MCP 연결 삭제":"Delete MCP connection",message:ko?`${connection.name} 연결을 삭제할까요?`:`Delete ${connection.name}?`,detail:`${ko?"저장된 인증 정보도 함께 삭제되며 되돌릴 수 없습니다.":"Its saved credential will also be deleted. This cannot be undone."}${names.length?` ${ko?"지금 쓰는 곳:":"In use by:"} ${names.join(", ")}`:""}`,confirmLabel:ko?"삭제":"Delete"}))return;const response=await fetch(`/api/mcp-connections/${connection.id}`,{method:"DELETE"});try{await readApiResponse(response,ko?"ko":"en");await refresh();}catch(error){setNotice(error instanceof Error?error.message:String(error));}}
   const canAdd=entitlement.enabled&&entitlement.usedConnections<entitlement.maxConnections;
   // The account's computer has its own settings section (computer-settings.tsx).
   const userConnections=connections.filter(connection=>connection.kind!=="vm");

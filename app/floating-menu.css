@@ -22,7 +22,6 @@
 @media (hover: none) { .history-row .history-more { width: 34px; height: 34px; right: 2px; opacity: .6; } .history-row .history-item { padding-right: 38px; } }
 
 .profile-card.menu-open { background: #232329; }
-.personalization-dialog { width: min(560px, calc(100vw - 32px)); min-height: 260px; }
 .chat-data-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .chat-data-actions > button { display: inline-flex; align-items: center; gap: 7px; }
 .chat-data-settings { margin-top: 30px; }

@@ -1,11 +1,12 @@
 "use client";
 
-import { ChevronLeft, ChevronRight, FileText, LoaderCircle, MessageSquare, RotateCcw, X } from "lucide-react";
+import { FileText, LoaderCircle, MessageSquare, RotateCcw, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { readApiResponse } from "@/lib/client-response";
 import { useModalFocus } from "@/lib/use-modal-focus";
-import { sizeText } from "./disk-usage";
+import { sizeText } from "@/lib/size-text";
+import { Pager } from "./pager";
 
 type Item = { id: string; name?: string; title?: string; size?: number; deletedAt?: string };
 type Page = { items: Item[]; page: number; pageCount: number; total: number; retentionDays: number };
@@ -21,6 +22,6 @@ export function TrashDialog({ ko, onClose, onRestored }: { ko: boolean; onClose:
     <div className="segmented-control" role="tablist">{(["files", "chats"] as const).map(item => <button key={item} type="button" role="tab" aria-selected={kind === item} className={kind === item ? "active" : ""} onClick={() => { setKind(item); setPage(1); setNotice(""); }}>{item === "files" ? (ko ? "파일" : "Files") : (ko ? "채팅" : "Chats")}</button>)}</div>
     {notice && <p className="settings-notice" role="status">{notice}</p>}
     {!state ? <div className="storage-loading"><LoaderCircle className="spin" size={20} /></div> : <div className="trash-list">{state.items.map(item => <article key={item.id}>{kind === "files" ? <FileText size={18} /> : <MessageSquare size={18} />}<div><strong>{item.name || item.title}</strong><small>{item.size !== undefined ? `${sizeText(item.size)} · ` : ""}{item.deletedAt ? (ko ? `${new Date(item.deletedAt).toLocaleString("ko-KR")} 삭제` : `Deleted ${new Date(item.deletedAt).toLocaleString()}`) : ""}</small></div><button type="button" className="subtle-action" disabled={Boolean(busy)} onClick={() => void restore(item)}>{busy === item.id ? <LoaderCircle className="spin" size={14} /> : <RotateCcw size={14} />}{ko ? "복원" : "Restore"}</button></article>)}{!state.items.length && <p className="storage-empty">{ko ? "비어 있습니다." : "Nothing here."}</p>}</div>}
-    {state && state.pageCount > 1 && <nav className="audit-pager"><button disabled={state.page <= 1} aria-label={ko ? "이전" : "Previous"} onClick={() => setPage(state.page - 1)}><ChevronLeft size={16} /></button><span>{state.page} / {state.pageCount}<small>{ko ? `총 ${state.total}개` : `${state.total} total`}</small></span><button disabled={state.page >= state.pageCount} aria-label={ko ? "다음" : "Next"} onClick={() => setPage(state.page + 1)}><ChevronRight size={16} /></button></nav>}
+    {state && state.pageCount > 1 && <Pager ko={ko} page={state.page} pageCount={state.pageCount} total={state.total} onPage={setPage} />}
   </section></div>, document.body);
 }

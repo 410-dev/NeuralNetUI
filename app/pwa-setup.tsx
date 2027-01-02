@@ -1,11 +1,13 @@
 "use client";
 
 import { useEffect } from "react";
+import { sweepStoredData } from "@/lib/browser-store";
 
 // The app is installable only when it is opened over HTTPS. On HTTP (including
 // localhost) no manifest is linked and no service worker is registered, so the
 // browser never offers to install it.
 export function PwaSetup() {
+  useEffect(() => sweepStoredData(), []);
   useEffect(() => {
     if (window.location.protocol !== "https:") return;
     const added: HTMLElement[] = [];

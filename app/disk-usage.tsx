@@ -4,8 +4,8 @@ import { AlertTriangle, HardDrive, LoaderCircle } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import type { DiskInfo, DiskSegments, StorageOverview } from "@/lib/disks";
 import { readApiResponse } from "@/lib/client-response";
+import { sizeText } from "@/lib/size-text";
 
-export const sizeText = (bytes: number) => bytes >= 1024 ** 4 ? `${(bytes / 1024 ** 4).toFixed(2)} TB` : bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixed(1)} GB` : bytes >= 1024 ** 2 ? `${(bytes / 1024 ** 2).toFixed(1)} MB` : bytes >= 1024 ? `${Math.round(bytes / 1024)} KB` : `${bytes} B`;
 const messageOf = (error: unknown) => error instanceof Error ? error.message : String(error);
 
 export function useStorageOverview(ko: boolean) {
