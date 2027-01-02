@@ -47,7 +47,7 @@ test("pictures of every accepted format get a preview; a disguised SVG is only d
 });
 
 test("only known types are shown in place, and a page never runs", () => {
-  const of = (mimeType: string, options = {}) => { const headers = fileHeaders({ name: "보고서", mimeType }, options); return [headers["Content-Disposition"].split(";")[0], headers["Content-Type"], "Content-Security-Policy" in headers]; };
+  const of = (mimeType: string, options = {}) => { const headers = fileHeaders({ name: "보고서", mimeType }, options); return [headers["Content-Disposition"].split(";")[0], headers["Content-Type"], headers["Content-Security-Policy"].includes("sandbox")]; };
   assert.deepEqual(of("image/png"), ["inline", "image/png", true]);
   assert.deepEqual(of("image/svg+xml"), ["attachment", "image/svg+xml", true]);
   assert.deepEqual(of("text/html"), ["inline", "text/plain; charset=utf-8", true]);

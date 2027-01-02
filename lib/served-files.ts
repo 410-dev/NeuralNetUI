@@ -18,6 +18,6 @@ export function fileHeaders({ name, mimeType }: { name: string; mimeType: string
     "Vary": "Cookie",
     "X-Content-Type-Options": "nosniff",
     // Browsers do not show a PDF in a sandboxed page; its viewer keeps the document's scripts to itself.
-    ...(type === "application/pdf" && inline ? {} : { "Content-Security-Policy": "sandbox; default-src 'none'; img-src 'self'; style-src 'unsafe-inline'" }),
+    "Content-Security-Policy": `frame-ancestors 'self'${type === "application/pdf" && inline ? "" : "; sandbox; default-src 'none'; img-src 'self'; style-src 'unsafe-inline'"}`,
   };
 }
