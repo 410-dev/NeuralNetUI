@@ -89,11 +89,11 @@ try {
   step('first setup with its code, sign-in in both languages');
 
   const config = await json('/api/config');
-  const model = { id: 'base', sourceModel: 'base', name: 'Base model', isAlias: false, visible: true, connectionId: 'test', reasoningSupported: false, reasoningEfforts: [], reasoningPresets: [], contextWindowTokens: 32000 };
+  const model = { id: 'base', sourceModel: 'base', name: 'Base model', isAlias: false, visible: true, agentEnabled: true, connectionId: 'test', reasoningSupported: false, reasoningEfforts: [], reasoningPresets: [], contextWindowTokens: 32000 };
   config.connections = [{ id: 'test', name: 'Mock', driver: 'openai', baseUrl: `http://127.0.0.1:${mock.address().port}/v1`, apiKey: '', models: [model] }];
   config.models = [model]; config.preferences.defaultModelId = 'base'; config.harnessSettings = { ...config.harnessSettings, titleEnabled: false, compactPrompt: 'Summarize the conversation.' };
   await json('/api/config', 'PUT', config);
-  { const db = new Database(file); db.prepare('UPDATE plans SET served_model_ids = ?').run(JSON.stringify(['base'])); db.close(); }
+  { const db = new Database(file); db.prepare('UPDATE plans SET agent_enabled = 1, mcp_enabled = 1, max_mcp_connections = 5, served_model_ids = ?').run(JSON.stringify(['base'])); db.close(); }
   for (const id of ['alpha', 'beta', 'gamma']) await seed(id, `${id} one`, `${id} two`, `${id} three`, `${id} four`);
 
   const page = await open(); await page.locator('.history-row').first().waitFor();
@@ -183,6 +183,26 @@ try {
   await page.keyboard.press('Escape'); await page.getByRole('alertdialog').getByRole('button', { name: 'Cancel', exact: true }).click(); await page.getByRole('alertdialog').waitFor({ state: 'detached' }); assert.equal(await automatic.getAttribute('aria-checked'), 'true');
   await settings.getByRole('button', { name: 'Save changes' }).click(); await settings.getByText('Saved').first().waitFor(); await page.keyboard.press('Escape'); await settings.waitFor({ state: 'detached' });
   assert.equal(await waiting.count(), 0); await until(() => outside.length >= 2, 'the image loads by itself'); step('external images, the unsaved settings');
+
+  // ---- a message held while the model servers are checked belongs to its chat; writing on takes it back
+  let checks = 0; const hold = async route => { checks += 1; await delay(1500); await route.continue().catch(() => undefined); };
+  await chat(page, 'gamma').click(); await visible(page, 'gamma four!'); await page.route(/\/api\/models\/status$/, hold);
+  await page.locator('.model-trigger').click(); await until(() => checks === 1, 'the check'); await write(page, 'held for gamma'); await page.locator('.send-button.held').waitFor(); await chat(page, 'beta').click(); await visible(page, 'from the old copy'); await delay(2000);
+  assert.equal(requests('held for gamma').length, 0); assert.equal(await field(page).inputValue(), 'held for gamma'); await field(page).fill('');
+  await page.locator('.model-trigger').click(); await until(() => checks === 2, 'the next check'); await write(page, 'held and sent'); await page.locator('.send-button.held').waitFor(); await visible(page, 'Answer to held and sent'); await idle(page); await page.unroute(/\/api\/models\/status$/); step('held messages');
+
+  // ---- the + menu: a click keeps what hovering opened; an MCP server that does not answer is asked once
+  let asked = 0; page.on('request', request => { if (/\/api\/mcp-connections\/[^/]+\/tools$/.test(request.url())) asked += 1; });
+  await json('/api/mcp-connections', 'POST', { name: 'Nobody home', url: 'http://127.0.0.1:9/mcp', authType: 'none' }); await page.reload(); await visible(page, 'from the old copy');
+  await page.locator('.add-menu-wrap > .icon-button').click(); const tools = page.locator('.add-menu-branch', { hasText: 'Tools' }); await tools.hover(); await page.locator('.add-menu-flyout').waitFor(); await tools.click(); await delay(400); assert.equal(await tools.getAttribute('aria-expanded'), 'true');
+  const entry = page.locator('.tool-provider-entry', { hasText: 'Nobody home' }); await entry.getByRole('button', { name: /Expand/ }).click(); await entry.getByRole('button', { name: 'Retry' }).waitFor(); await delay(1500); assert.equal(asked, 1); await entry.getByRole('button', { name: 'Retry' }).click(); await until(() => asked === 2, 'asked again'); await shot(page, 'mcp-retry');
+  await page.keyboard.press('Escape'); await field(page).click(); step('the + menu');
+
+  // ---- the agent takes a message while it replies, and the message stays on screen
+  await page.locator('.agent-nav').click(); await page.waitForURL(/agent=1/); await field(page).waitFor(); await until(() => page.locator('.agent-view-switch').count(), 'the agent'); await write(page, 'SLOW agent'); await visible(page, 'agent:');
+  await write(page, 'also check Tuesday'); await visible(page, 'also check Tuesday'); for (let i = 0; i < 12; i++) { await delay(100); assert.equal(await thread(page).getByText('also check Tuesday', { exact: true }).count(), 1); } await shot(page, 'agent');
+  release('agent'); await until(async () => (await thread(page).getByText(/^Answer to .*also check Tuesday/s).count()) > 0, 'the agent answers it'); assert.equal(await thread(page).getByText('also check Tuesday', { exact: true }).count(), 1); await idle(page);
+  await page.goBack(); await visible(page, 'from the old copy'); step('the agent');
 
   // ---- a server error on the chat list does not take the reply away
   await page.route(/\/api\/conversations$/, route => route.request().method() === 'GET' ? route.fulfill({ status: 502, contentType: 'text/html', body: '<h1>Bad gateway</h1>' }) : route.continue());
