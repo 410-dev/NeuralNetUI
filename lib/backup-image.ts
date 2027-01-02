@@ -91,7 +91,7 @@ export type CheckedImage = { meta: ImageMeta; rows: (table: BackupTable) => Gene
 /** The memory the reading process may use: several times the text, within what this computer can spare. */
 function readerMemoryMb(dataBytes: number) {
   const spare = Math.min(os.totalmem(), process.constrainedMemory?.() || Infinity) * .6 / MB;
-  return Math.floor(Math.min(256 + 6 * dataBytes / MB, 3072, Math.max(512, spare)));
+  return Math.floor(Math.min(128 + 6 * dataBytes / MB, 3072, Math.max(512, spare)));
 }
 
 /** Parses and checks data.json in a separate process (scripts/read-backup.mjs says why). */

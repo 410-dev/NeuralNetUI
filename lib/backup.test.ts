@@ -87,7 +87,7 @@ test("a personal image brings everything of a chat back, and a second time chang
 });
 
 test("data that needs gigabytes once parsed ends the reader, not the server", async () => {
-  const user = account("bomb"), bytes = await forged("bomb", `{"tables":{"conversations":[${"{},".repeat(5_500_000)}{}]}}`);
+  const user = account("bomb"), bytes = await forged("bomb", `{"tables":{"conversations":[${"{},".repeat(4_500_000)}{}]}}`);
   assert.ok(bytes.length < 100_000, `${bytes.length} bytes`);
   const before = process.memoryUsage().rss;
   await assert.rejects(restore(user, bytes), status(413));
