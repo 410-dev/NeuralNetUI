@@ -80,3 +80,13 @@ test("all chats are exported one by one, with the index first", async () => {
   assert.equal(response.status, 200); assert.equal(bytes.length, Number(response.headers.get("content-length")));
   assert.ok(bytes.indexOf("chats.json") > 0 && bytes.indexOf("chats.json") < bytes.indexOf("chats/c1-c1.json"));
 });
+
+test("a bulk deletion that finds another number of chats than the person agreed to deletes nothing", async () => {
+  const mine = cookieOf("cleaner");
+  for (const id of ["k1", "k2", "k3"]) assert.equal((await call(list.POST, "", { body: chat(id, "x"), method: "POST", as: mine })).status, 201);
+  const left = async () => (await call(list.GET, "", { query: "?manage=1", as: mine })).body.total;
+  const refused = await call(list.DELETE, "", { body: { filter: { query: "", inactiveHours: 0 }, expected: 1 }, method: "DELETE", as: mine });
+  assert.deepEqual([refused.status, refused.body.code, await left()], [409, "changed", 3]);
+  const done = await call(list.DELETE, "", { body: { filter: { query: "", inactiveHours: 0 }, expected: 3 }, method: "DELETE", as: mine });
+  assert.deepEqual([done.status, done.body.deleted, [...done.body.ids].sort(), await left()], [200, 3, ["k1", "k2", "k3"], 0]);
+});

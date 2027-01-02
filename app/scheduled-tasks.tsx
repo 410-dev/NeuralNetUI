@@ -3,12 +3,14 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { AlarmClock, Bot, CalendarClock, ChevronLeft, CircleAlert, CircleCheck, CircleDashed, CircleMinus, CirclePause, Clock3, History, LoaderCircle, MessageSquare, MessageSquarePlus, Play, Plus, Repeat, Trash2, X } from "lucide-react";
+import { readApiResponse } from "@/lib/client-response";
 import { useModalFocus } from "@/lib/use-modal-focus";
 import { describeRule, formatClock, minutesWords, normalizeRule, parseClock, upcomingOccurrences, weekdayLabel, type ScheduleRule } from "@/lib/schedules/rules";
 import type { ConversationSummary, ModelConfig } from "@/lib/types";
 import { Collapse, useSlidingThumb, useSwapAnimation } from "./motion";
 import { SelectMenu } from "./select-menu";
 import { useMessageDialog } from "./message-dialog";
+import { NumberInput } from "./number-input";
 import { TaskToolsField } from "./toolbox-settings";
 import { FolderScopePicker } from "./folder-scope";
 import type { StorageFolder } from "@/lib/tools/state";
@@ -33,9 +35,7 @@ export const ScheduledTaskOpener = createContext<((taskId: string) => void) | nu
 async function api<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, { cache: "no-store", ...init, headers: { "Content-Type": "application/json", ...init?.headers } });
   if (response.status === 204) return undefined as T;
-  const body = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(body.error || `Request failed (${response.status})`);
-  return body as T;
+  return readApiResponse<T>(response);
 }
 
 const browserZone = () => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC"; } catch { return "UTC"; } };
@@ -79,8 +79,9 @@ function StatusIcon({ status, size = 14 }: { status?: string; size?: number }) {
   return <CircleDashed size={size} />;
 }
 
+/** When a task runs, in the same words on every screen that lists it. */
 export function timingWords(task: Pick<ScheduleView, "kind" | "rule" | "nextRunAt" | "timeZone">, ko: boolean) {
-  if (task.kind === "recurring" && task.rule) return describeRule(task.rule, ko);
+  if (task.kind === "recurring") return task.rule ? describeRule(task.rule, ko) : (ko ? "반복" : "Repeats");
   return task.nextRunAt ? (ko ? `한 번 · ${formatIn(task.nextRunAt, task.timeZone, ko)}` : `Once · ${formatIn(task.nextRunAt, task.timeZone, ko)}`) : (ko ? "한 번" : "Once");
 }
 
@@ -175,21 +176,30 @@ function Segmented<T extends string>({ value, options, onChange, label }: { valu
 
 // ------------------------------------------------------------------ editor
 
-function Editor({ ko, task, chats, models, minInterval, currentConversationId, currentModelId, onSaved, onDeleted, onBack, onOpenConversation, confirm }: {
-  ko: boolean; task?: ScheduleView; chats: ConversationSummary[]; models: ModelConfig[]; minInterval: number; currentConversationId?: string; currentModelId?: string;
+function Editor({ ko, task, chats, models, minInterval, currentConversationId, currentModelId, justCreated = false, onSaved, onDeleted, onBack, onOpenConversation, confirm }: {
+  ko: boolean; task?: ScheduleView; chats: ConversationSummary[]; models: ModelConfig[]; minInterval: number; currentConversationId?: string; currentModelId?: string; justCreated?: boolean;
   onSaved: (task: ScheduleView) => void; onDeleted: (id: string) => void; onBack?: () => void; onOpenConversation: (id: string) => void;
   confirm: ReturnType<typeof useMessageDialog>["confirm"];
 }) {
-  const initial = useMemo(() => task ? draftOf(task) : blankDraft(currentConversationId), [task, currentConversationId]);
+  // The list is read again every few seconds: only a task whose own fields changed is a new starting point.
+  const fresh = task ? draftOf(task) : blankDraft(currentConversationId), stored = JSON.stringify(fresh);
+  const initial = useMemo(() => fresh, [stored]);
   const [draft, setDraft] = useState<Draft>(initial);
   const [busy, setBusy] = useState<"" | "save" | "run" | "delete" | "toggle">("");
   const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
+  const [notice, setNotice] = useState(justCreated ? (ko ? "저장했습니다." : "Saved.") : "");
   const [runs, setRuns] = useState<RunView[] | null>(null);
   const [advanced, setAdvanced] = useState(Boolean(task && (task.endsAt || task.maxRuns)));
   const [conditions, setConditions] = useState(Boolean(task && (task.runCondition || task.stopCondition)));
-  useEffect(() => { setDraft(initial); setError(""); setNotice(""); }, [initial]);
-  const loadRuns = useCallback(() => { if (!task) { setRuns(null); return; } void api<{ runs: RunView[] }>(`/api/schedules/${task.id}`).then(body => setRuns(body.runs)).catch(() => setRuns([])); }, [task]);
+  // A draft with changes of its own stays as it is, whatever arrives; the comparison is with what it started from.
+  const startedFrom = useRef(stored);
+  useEffect(() => {
+    const from = startedFrom.current; startedFrom.current = stored;
+    setDraft(current => JSON.stringify(current) === from ? initial : current);
+  }, [stored, initial]);
+  // The run history is worth reading again when the task ran, not on every look at the list.
+  const taskId = task?.id, ranAt = `${task?.lastRunAt}:${task?.lastStatus}:${task?.runCount}`;
+  const loadRuns = useCallback(() => { if (!taskId) { setRuns(null); return; } void api<{ runs: RunView[] }>(`/api/schedules/${taskId}`).then(body => setRuns(body.runs)).catch(() => setRuns(current => current ?? [])); }, [taskId, ranAt]);
   useEffect(loadRuns, [loadRuns]);
   const set = <K extends keyof Draft>(key: K, value: Draft[K]) => setDraft(current => ({ ...current, [key]: value }));
   const dirty = JSON.stringify(draft) !== JSON.stringify(initial);
@@ -223,6 +233,8 @@ function Editor({ ko, task, chats, models, minInterval, currentConversationId, c
     try {
       const body = { ...bodyOf(draft), ...(!task || timingDirty ? timingBody(draft) : {}) };
       const saved = task ? await api<{ schedule: ScheduleView }>("/api/schedules", { method: "PATCH", body: JSON.stringify({ id: task.id, ...body }) }) : await api<{ schedule: ScheduleView }>("/api/schedules", { method: "POST", body: JSON.stringify(body) });
+      // What was saved is the new starting point, also where the server wrote it a little differently.
+      const next = draftOf(saved.schedule); startedFrom.current = JSON.stringify(next); setDraft(next);
       onSaved(saved.schedule); setNotice(ko ? "저장했습니다." : "Saved.");
     } catch (caught) { setError(caught instanceof Error ? caught.message : String(caught)); }
     finally { setBusy(""); }
@@ -295,7 +307,7 @@ function Editor({ ko, task, chats, models, minInterval, currentConversationId, c
         <Field label={ko ? "언제" : "When"}><Segmented label={ko ? "반복 방식" : "Repeat"} value={draft.timing} onChange={value => set("timing", value)} options={timingOptions} /></Field>
         {draft.timing === "once" && <Field label={ko ? "실행 시각" : "Runs at"}><input type="datetime-local" value={draft.at} onChange={event => set("at", event.target.value)} /></Field>}
         {draft.timing === "interval" && <>
-          <Field label={ko ? "간격" : "Every"}><div className="sched-inline"><input className="sched-number" type="number" min={1} value={draft.every} onChange={event => set("every", Math.max(1, Math.round(Number(event.target.value) || 1)))} /><SelectMenu compact label={ko ? "단위" : "Unit"} value={String(draft.unit)} onChange={value => set("unit", Number(value))} options={UNITS.map(unit => ({ value: String(unit), label: unit === 1 ? (ko ? "분" : "minutes") : unit === 60 ? (ko ? "시간" : "hours") : (ko ? "일" : "days") }))} /></div></Field>
+          <Field label={ko ? "간격" : "Every"}><div className="sched-inline"><NumberInput className="sched-number" integer min={1} aria-label={ko ? "간격" : "Every"} value={draft.every} onCommit={value => set("every", value)} /><SelectMenu compact label={ko ? "단위" : "Unit"} value={String(draft.unit)} onChange={value => set("unit", Number(value))} options={UNITS.map(unit => ({ value: String(unit), label: unit === 1 ? (ko ? "분" : "minutes") : unit === 60 ? (ko ? "시간" : "hours") : (ko ? "일" : "days") }))} /></div></Field>
           <Field label={ko ? "활성 시간대" : "Active hours"}><div className="sched-inline"><button type="button" role="switch" aria-checked={draft.windowOn} aria-label={ko ? "활성 시간대" : "Active hours"} className={`toggle small ${draft.windowOn ? "on" : ""}`} onClick={() => set("windowOn", !draft.windowOn)}><i /></button>
             {draft.windowOn ? <><input type="time" value={draft.from} onChange={event => set("from", event.target.value)} aria-label={ko ? "시작" : "From"} /><span className="sched-dash">–</span><input type="time" value={draft.until} onChange={event => set("until", event.target.value)} aria-label={ko ? "끝" : "Until"} /></> : <small className="sched-hint inline">{ko ? "하루 종일" : "All day"}</small>}</div></Field>
           <Field label={ko ? "요일" : "Days"}><DayChips ko={ko} value={draft.days} onChange={value => set("days", value)} /></Field>
@@ -371,6 +383,7 @@ export function ScheduledTasksManager({ ko, onClose, chats, models, currentConve
   const [onlyChat, setOnlyChat] = useState(focusConversationId || "");
   const [selected, setSelected] = useState<string | "new" | undefined>(focusId);
   const [wide, setWide] = useState(true);
+  const [created, setCreated] = useState("");
   const tabs = useSlidingThumb<HTMLDivElement>();
   const now = useNow();
   const paneRef = useSwapAnimation<HTMLDivElement>(wide ? selected ?? "" : selected ? "detail" : "list", wide ? "fade" : selected ? "forward" : "back");
@@ -395,7 +408,7 @@ export function ScheduledTasksManager({ ko, onClose, chats, models, currentConve
     try { const body = await api<{ schedule: ScheduleView }>("/api/schedules", { method: "PATCH", body: JSON.stringify({ id: task.id, enabled: !task.enabled }) }); setTasks(list => list?.map(item => item.id === task.id ? body.schedule : item) ?? null); void load(); }
     catch (caught) { setError(caught instanceof Error ? caught.message : String(caught)); }
   }
-  const saved = (task: ScheduleView) => { setTasks(list => list ? (list.some(item => item.id === task.id) ? list.map(item => item.id === task.id ? task : item) : [task, ...list]) : [task]); setSelected(task.id); void load(); };
+  const saved = (task: ScheduleView) => { if (selected === "new") setCreated(task.id); setTasks(list => list ? (list.some(item => item.id === task.id) ? list.map(item => item.id === task.id ? task : item) : [task, ...list]) : [task]); setSelected(task.id); void load(); };
   const deleted = (id: string) => { setTasks(list => list?.filter(item => item.id !== id) ?? null); setSelected(undefined); void load(); };
   const filterChat = onlyChat ? chats.find(chat => chat.id === onlyChat)?.title || (tasks || []).find(task => task.conversationId === onlyChat)?.conversationTitle : undefined;
 
@@ -417,7 +430,7 @@ export function ScheduledTasksManager({ ko, onClose, chats, models, currentConve
     })}</ul> : <div className="sched-empty-state"><AlarmClock size={28} /><p>{tasks.length ? (ko ? "이 보기에 해당하는 작업이 없습니다." : "Nothing here.") : (ko ? "아직 예약된 작업이 없습니다. 채팅에서 \"매일 아침 9시에 날씨 알려줘\"처럼 부탁하거나 새 작업을 만들어 보세요." : "Nothing scheduled yet. Ask in a chat, e.g. \"tell me the weather every morning at 9\", or create a task.")}</p></div>}
   </div>;
 
-  const detail = selected ? <Editor key={selected} ko={ko} task={current} chats={chats} models={models} minInterval={access.minIntervalMinutes} currentConversationId={onlyChat || currentConversationId} currentModelId={currentModelId}
+  const detail = selected ? <Editor key={selected} ko={ko} task={current} chats={chats} models={models} minInterval={access.minIntervalMinutes} currentConversationId={onlyChat || currentConversationId} currentModelId={currentModelId} justCreated={selected === created}
     onSaved={saved} onDeleted={deleted} onBack={wide ? undefined : () => setSelected(undefined)} onOpenConversation={id => { onOpenConversation(id); onClose(); }} confirm={confirm} />
     : <div className="sched-placeholder"><CalendarClock size={30} /><p>{ko ? "작업을 고르거나 새로 만드세요." : "Choose a task or create one."}</p></div>;
 

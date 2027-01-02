@@ -38,6 +38,17 @@ test("a finished sign-in can be collected again when the answer was lost", async
   for (let index = 0; index < 2; index++) assert.deepEqual((await collect(refused.secret)).body, { error: "denied" });
 });
 
+test("allowing answers the sign-in the page showed, not one that took its place", async () => {
+  const approveRoute = await import("../app/api/auth/sso/approve/route.ts");
+  const shown = open(), other = open(); for (const item of [shown, other]) Object.assign(item.handoff, { person });
+  const idOf = (secret: string) => createHash("sha256").update(secret).digest("base64url"), cookie = `nnui_sso_approve=${seal({ app: idOf(other.secret) }, "approve")}`;
+  const answer = (body: object) => approveRoute.POST(request("/api/auth/sso/approve", { method: "POST", body, cookie }));
+  for (const body of [{ allow: true, app: idOf(shown.secret) }, { allow: true }]) assert.equal((await answer(body)).status, 400);
+  assert.equal(other.handoff.approved, undefined);
+  assert.equal((await answer({ allow: true, app: idOf(other.secret) })).status, 200); assert.equal(other.handoff.approved, true);
+  globalThis.neuralSsoHandoffs!.clear();
+});
+
 test("the app stops waiting when the server does not know its sign-in any more", { timeout: 20_000 }, async () => {
   const real = globalThis.fetch, answers = [{ waiting: true, known: false }, { waiting: true, known: true }, { waiting: true, known: false }];
   globalThis.fetch = async () => Response.json(answers.shift(), { status: 202 });

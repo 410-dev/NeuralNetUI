@@ -1,6 +1,7 @@
 "use client";
 
 import { useMemo, useRef, useState } from "react";
+import { forgetStoredChats } from "@/lib/browser-store";
 import { createClientId } from "@/lib/client-id";
 import { readServerEvents } from "@/lib/client-events";
 import { ConversationSaveError, saveChange } from "@/lib/client-persistence";
@@ -111,7 +112,7 @@ export function useOpenChat(handlers: OpenChatHandlers) {
     // A temporary chat ends when the page leaves it. One that is still being created is removed by ask() below.
     if (previous?.temporary && previous.revision !== undefined) void removeTemporary(previous.id);
   }
-  const removeTemporary = (id: string) => fetch(`/api/conversations/${encodeURIComponent(id)}`, { method: "DELETE", keepalive: true }).catch(() => undefined);
+  const removeTemporary = (id: string) => { forgetStoredChats([id]); return fetch(`/api/conversations/${encodeURIComponent(id)}`, { method: "DELETE", keepalive: true }).catch(() => undefined); };
 
   /** Empties the screen for a new chat; an answer to an earlier click does not come back over it. */
   function close(discard = false) { loadRef.current?.abort(); replace(null, discard); }

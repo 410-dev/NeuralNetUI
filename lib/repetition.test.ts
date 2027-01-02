@@ -55,12 +55,24 @@ test("settings fall back to defaults when missing or out of range", () => {
 });
 
 test("identical tool calls in a row and repeated call sequences are loops", () => {
-  const call = { name: "web_search", arguments: { query: "weather seoul" } };
+  const call = { name: "web_search", arguments: { query: "weather seoul" }, result: "sunny" };
   assert.equal(detectToolCallRepetition(Array(4).fill(call), rules), undefined);
   assert.equal(detectToolCallRepetition(Array(5).fill(call), rules)?.kind, "paragraph");
-  const read = { name: "visit_page", arguments: { url: "https://example.com" } };
-  assert.equal(detectToolCallRepetition([call, read, call, read], rules)?.kind, "paragraphGroup");
+  const read = { name: "visit_page", arguments: { url: "https://example.com" }, result: "page" };
+  const rounds = (count: number) => Array.from({ length: count }, () => [call, read]).flat();
+  assert.equal(detectToolCallRepetition(rounds(3), rules), undefined, "looking and acting a few times is normal work");
+  const found = detectToolCallRepetition(rounds(4), rules);
+  assert.equal(found?.kind, "paragraphGroup"); assert.equal(found?.count, 4);
   assert.equal(detectToolCallRepetition([call, read, { name: "web_search", arguments: { query: "other" } }], rules), undefined);
+});
+
+test("calls that bring something new, or that have moved on, are no loop", () => {
+  const poll = (result: string) => ({ name: "job_status", arguments: { id: 1 }, result });
+  assert.equal(detectToolCallRepetition(["10%", "20%", "30%", "40%", "50%", "60%"].map(poll), rules), undefined);
+  const stuck = Array(6).fill(poll("10%"));
+  assert.equal(detectToolCallRepetition([...stuck, { name: "cancel", arguments: {}, result: "ok" }], rules), undefined);
+  assert.equal(detectToolCallRepetition(stuck, rules, { name: "job_status", arguments: { id: 1 } })?.count, 6);
+  assert.equal(detectToolCallRepetition(stuck, rules, { name: "cancel", arguments: {} }), undefined, "the next call is another one");
 });
 
 test("escaped tool argument text is readable for detection", () => {

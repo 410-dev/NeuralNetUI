@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { readApiResponse } from "@/lib/client-response";
 import { isGoodSsoResult, ssoMessage, ssoResultPlace } from "@/lib/sso-messages";
 import { useMessageDialog } from "./message-dialog";
 import { SsoButton } from "./sso-button";
@@ -17,7 +18,7 @@ export function AccountSso({ ko, sso, result, onChanged, reload }: { ko: boolean
   async function unlink() {
     if (!await confirm({ tone: "warning", title: ko ? "SSO 연결 끊기" : "Disconnect SSO", message: ko ? "이 SSO 계정으로는 더 이상 로그인할 수 없습니다. 채팅과 파일은 그대로 남습니다." : "You can no longer sign in with this SSO account. Your chats and files stay.", confirmLabel: ko ? "연결 끊기" : "Disconnect" })) return;
     setBusy(true); setNotice(undefined);
-    try { const response = await fetch("/api/auth/sso/account", { method: "DELETE" }), body = await response.json(); if (!response.ok) throw new Error(body.error); onChanged(body); setNotice({ good: true, text: ko ? "SSO 연결을 끊었습니다." : "SSO is disconnected." }); }
+    try { onChanged(await readApiResponse<SsoAccount>(await fetch("/api/auth/sso/account", { method: "DELETE" }), ko ? "ko" : "en")); setNotice({ good: true, text: ko ? "SSO 연결을 끊었습니다." : "SSO is disconnected." }); }
     catch (error) { fail(error instanceof Error ? error.message : String(error)); } finally { setBusy(false); }
   }
   const status = !linked ? (ko ? "SSO 계정을 연결하면 로그인 화면에서 SSO로 로그인할 수 있습니다. 기존 비밀번호도 그대로 쓸 수 있습니다." : "Connect your SSO account to sign in with it. Your password keeps working.")

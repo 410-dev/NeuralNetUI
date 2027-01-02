@@ -18,7 +18,8 @@ export default function ApprovePage() {
   }, []);
   async function answer(allow: boolean) {
     setBusy(true);
-    const response = await fetch("/api/auth/sso/approve", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ allow }) }).catch(() => undefined);
+    // The answer names the sign-in whose code is on the page: another one started meanwhile is not what the person compared.
+    const response = await fetch("/api/auth/sso/approve", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ allow, app: pending?.app }) }).catch(() => undefined);
     setPending(undefined);
     setMessage(!response?.ok ? ssoMessage("expired", ko) : allow ? (ko ? "허용했습니다. NeuralNetUI 앱으로 돌아가세요." : "Allowed. Go back to the NeuralNetUI app.") : (ko ? "취소했습니다. 이 창을 닫아도 됩니다." : "Cancelled. You can close this window."));
   }

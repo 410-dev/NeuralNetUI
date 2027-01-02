@@ -1,4 +1,5 @@
 import { finishOAuth } from "@/lib/mcp-oauth";
+import { returningBrowser } from "@/lib/mcp-oauth-browser";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -16,7 +17,8 @@ function page(ok: boolean, message: string) {
 /**
  * Where the OAuth provider sends the person back. The session cookie is SameSite=Strict and does not come along on
  * this cross-site redirect, so the one-time state (bound to the account and connection that started the sign-in,
- * valid ten minutes) is what identifies the request.
+ * valid ten minutes) names the request, and a cookie of its own (lib/mcp-oauth-browser.ts) proves that this is the
+ * browser that started it.
  */
 export async function GET(request: Request) {
   const url = new URL(request.url);
@@ -24,7 +26,7 @@ export async function GET(request: Request) {
   if (error) return page(false, `제공자가 로그인을 거부했습니다: ${error}`);
   if (!state || !code) return page(false, "로그인 응답에 필요한 값이 없습니다.");
   try {
-    await finishOAuth(state, code);
+    await finishOAuth(state, code, { browser: returningBrowser(request), issuer: url.searchParams.get("iss") });
     return page(true, "MCP 연결에 로그인했습니다.");
   } catch (failure) { return page(false, failure instanceof Error ? failure.message : String(failure)); }
 }

@@ -47,9 +47,14 @@ export function inferApiContextWindowTokens(record: Record<string, unknown>): nu
   return candidates.length ? Math.min(...candidates) : undefined;
 }
 
+/**
+ * The served model an alias stands on. Two servers may offer the same model; an alias whose base was already applied
+ * (see aliasWithBaseModel) carries its connection, which tells them apart.
+ */
 export function baseModelForAlias(model: ModelConfig | undefined, models: ModelConfig[]): ModelConfig | undefined {
   if (!model?.isAlias) return undefined;
-  return models.find((candidate) => !candidate.isAlias && (candidate.sourceModel === model.sourceModel || candidate.id === model.sourceModel));
+  const matches = models.filter((candidate) => !candidate.isAlias && (candidate.sourceModel === model.sourceModel || candidate.id === model.sourceModel));
+  return matches.find(candidate => model.connectionId !== undefined && candidate.connectionId === model.connectionId) || matches[0];
 }
 
 export function advertisedContextWindowTokens(model: ModelConfig | undefined, models: ModelConfig[] = []): number | undefined {

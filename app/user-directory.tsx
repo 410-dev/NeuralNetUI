@@ -1,29 +1,36 @@
 "use client";
-import { ArrowDownAZ, ArrowUpAZ, Check, ChevronLeft, ChevronRight, ListChecks, Search, UserCheck, X } from "lucide-react";
+import { ArrowDownAZ, ArrowUpAZ, Check, ListChecks, Search, UserCheck, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import type { UsagePlan, UserSummary } from "@/lib/types";
 import { SelectMenu } from "./select-menu";
+import { Pager } from "./pager";
+import { readApiResponse } from "@/lib/client-response";
 import { useModalFocus } from "@/lib/use-modal-focus";
 
 export type PickedUser = Pick<UserSummary, "id" | "username" | "displayName">;
 type Sort = "name" | "username" | "created" | "plan" | "role";
 
+export type UserTotals = { storageUsedBytes: number; storageQuotaBytes: number; trashUsedBytes: number; trashQuotaBytes: number };
+type DirectoryMeta = { currentUserId?: string; currentUserRole?: string; currentUserCanAudit?: boolean; totals?: UserTotals };
+
 // One search, sort and page state shared by every administrator surface that lists accounts.
 export function useUserDirectory({ withPlanFilter = false }: { withPlanFilter?: boolean } = {}) {
   const [query, setQuery] = useState(""), [search, setSearch] = useState(""), [sort, setSort] = useState<Sort>("name"), [dir, setDir] = useState<"asc" | "desc">("asc"), [planId, setPlanId] = useState("");
   const [page, setPage] = useState(1), [pageCount, setPageCount] = useState(1), [total, setTotal] = useState(0), [users, setUsers] = useState<UserSummary[]>([]), [loading, setLoading] = useState(true), [error, setError] = useState(""), [version, setVersion] = useState(0);
+  /** What the list says besides its page: who is asking, and the sums over every account. */
+  const [meta, setMeta] = useState<DirectoryMeta>({});
   useEffect(() => { const timer = window.setTimeout(() => { setSearch(query.trim()); setPage(1); }, 220); return () => window.clearTimeout(timer); }, [query]);
   const params = (extra: Record<string, string> = {}) => new URLSearchParams({ q: search, sort, dir, ...(withPlanFilter && planId ? { planId } : {}), ...extra });
   useEffect(() => {
     const controller = new AbortController(); setLoading(true);
-    fetch(`/api/users?${params({ page: String(page) })}`, { cache: "no-store", signal: controller.signal }).then(async response => { const body = await response.json(); if (!response.ok) throw new Error(body.error); setUsers(body.users); setPageCount(body.pageCount); setTotal(body.total); if (body.page !== page) setPage(body.page); setError(""); })
+    fetch(`/api/users?${params({ page: String(page) })}`, { cache: "no-store", signal: controller.signal }).then(response => readApiResponse<{ users: UserSummary[]; page: number; pageCount: number; total: number } & DirectoryMeta>(response)).then(body => { setMeta({ currentUserId: body.currentUserId, currentUserRole: body.currentUserRole, currentUserCanAudit: body.currentUserCanAudit, totals: body.totals }); setUsers(body.users); setPageCount(body.pageCount); setTotal(body.total); if (body.page !== page) setPage(body.page); setError(""); })
       .catch(reason => { if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : String(reason)); }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [search, sort, dir, planId, page, version]);
-  async function everyMatch(): Promise<PickedUser[]> { const response = await fetch(`/api/users?${params({ all: "1" })}`, { cache: "no-store" }), body = await response.json(); if (!response.ok) throw new Error(body.error); return body.users; }
-  return { query, setQuery, sort, setSort: (value: Sort) => { setSort(value); setPage(1); }, dir, setDir, planId, setPlanId: (value: string) => { setPlanId(value); setPage(1); }, page, setPage, pageCount, total, users, loading, error, reload: () => setVersion(value => value + 1), everyMatch };
+  async function everyMatch(): Promise<PickedUser[]> { return (await readApiResponse<{ users: PickedUser[] }>(await fetch(`/api/users?${params({ all: "1" })}`, { cache: "no-store" }))).users; }
+  return { query, setQuery, sort, setSort: (value: Sort) => { setSort(value); setPage(1); }, dir, setDir, planId, setPlanId: (value: string) => { setPlanId(value); setPage(1); }, page, setPage, pageCount, total, users, meta, loading, error, reload: () => setVersion(value => value + 1), everyMatch };
 }
 type Directory = ReturnType<typeof useUserDirectory>;
 
@@ -39,7 +46,7 @@ export function UserDirectoryToolbar({ directory, ko, plans, sorts = ["name", "u
 }
 
 export function UserDirectoryPager({ directory, ko }: { directory: Directory; ko: boolean }) {
-  return <div className="audit-pager" role="navigation" aria-label={ko ? "페이지" : "Pages"}><button type="button" aria-label={ko ? "이전 페이지" : "Previous page"} disabled={directory.page <= 1} onClick={() => directory.setPage(directory.page - 1)}><ChevronLeft size={16}/></button><span>{directory.page} / {directory.pageCount}<small>{ko ? `총 ${directory.total}명` : `${directory.total} total`}</small></span><button type="button" aria-label={ko ? "다음 페이지" : "Next page"} disabled={directory.page >= directory.pageCount} onClick={() => directory.setPage(directory.page + 1)}><ChevronRight size={16}/></button></div>;
+  return <Pager ko={ko} page={directory.page} pageCount={directory.pageCount} total={directory.total} onPage={directory.setPage} unit="명" />;
 }
 
 export function UserDirectoryStatus({ directory, ko }: { directory: Directory; ko: boolean }) {
@@ -73,8 +80,13 @@ export function PlanUsersDialog({ ko, plans, onClose, onChanged }: { ko: boolean
   const planName = (id?: string) => plans.find(plan => plan.id === id)?.name || (ko ? "플랜 없음" : "No plan");
   async function assign(ids: string[], planId: string) {
     setBusy(true); setNotice(""); const failures: string[] = [];
-    for (const id of ids) { const response = await fetch(`/api/users/${id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ planId }) }); if (!response.ok) { const body = await response.json().catch(() => ({})); failures.push(`${selected.get(id)?.username || directory.users.find(user => user.id === id)?.username || id}: ${body.error || response.status}`); } }
-    setBusy(false); directory.reload(); onChanged();
+    try {
+      for (const id of ids) {
+        // One account that fails, also by a lost connection, is named afterwards; the others still go on.
+        try { await readApiResponse(await fetch(`/api/users/${id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ planId }) }), ko ? "ko" : "en"); }
+        catch (error) { failures.push(`${selected.get(id)?.username || directory.users.find(user => user.id === id)?.username || id}: ${error instanceof Error ? error.message : String(error)}`); }
+      }
+    } finally { setBusy(false); directory.reload(); onChanged(); }
     setNotice(failures.length ? (ko ? `${ids.length - failures.length}명 변경, ${failures.length}명 실패 — ${failures.slice(0, 3).join(", ")}` : `${ids.length - failures.length} updated, ${failures.length} failed — ${failures.slice(0, 3).join(", ")}`) : (ko ? `${ids.length}명의 플랜을 ${planName(planId)}(으)로 변경했습니다.` : `Moved ${ids.length} user(s) to ${planName(planId)}.`));
     if (!failures.length && ids.length > 1) setSelected(new Map());
   }

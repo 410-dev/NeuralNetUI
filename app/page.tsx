@@ -24,10 +24,12 @@ import { UsageDonut } from "./usage-donut";
 import { formatModelWeight } from "@/lib/plan-usage";
 import { BUILTIN_TOOL_PROVIDERS, mcpManifest, pendingApprovalKind, toolRequirementsMet } from "@/lib/tools/catalog";
 import { ClientResponseError, readApiResponse } from "@/lib/client-response";
+import { forgetStoredChats, forgetStoredData } from "@/lib/browser-store";
 import { pushDevice } from "@/lib/client-push";
 import {
   branchOf, changeMessage, editInNewBranch, messageRevisionsOf, switchBranch, withArtifact, withRevision, type MessageRevision,
 } from "@/lib/open-chat";
+import { ErrorBoundary } from "./error-boundary";
 import { RemoteMediaContext } from "./remote-media";
 import { useBrowserTools } from "./use-browser-tools";
 import { useOpenChat, type ChatRequest } from "./use-open-chat";
@@ -1028,7 +1030,7 @@ export default function Home() {
     return {
       ko: locale === "ko", tasks: new Map((agentTasks || []).map(task => [task.id, task] as const)), ...index, busy: isGenerating,
       openTask: (runId: string) => { setAgentTaskId(runId); switchAgentView("tasks"); },
-      choose: (cardId: string, label: string) => { void sendMessage(undefined, { text: label, contextPrefix: choicePrefix(cardId, label) }); },
+      choose: (cardId: string, label: string) => sendMessage(undefined, { text: label, contextPrefix: choicePrefix(cardId, label) }),
       changed: () => { agentRevisionRef.current = undefined; agentSyncRef.current(); },
     };
     // sendMessage is recreated every render; the card calls the latest one through this closure when pressed.
@@ -1207,7 +1209,7 @@ export default function Home() {
   agentSyncRef.current = () => { void syncAgent(); };
 
   /** The person's message to the agent: sent to the agent, which answers now or right after its current reply. */
-  async function sendAgentMessage(text: string, attachments: StoredAttachment[], requestModel: ModelConfig, presetId?: string, contextPrefix?: string) {
+  async function sendAgentMessage(text: string, attachments: StoredAttachment[], requestModel: ModelConfig, presetId?: string, contextPrefix?: string): Promise<boolean> {
     const here = chat.signal();
     // A generated-UI button press (contextPrefix) leaves what the person is typing alone.
     const userMessage: StoredMessage = { id: uid("user"), role: "user", content: text, attachments, createdAt: now(), ...(contextPrefix ? { contextPrefix } : {}) };
@@ -1219,10 +1221,10 @@ export default function Home() {
     } catch (caught) {
       if (!here.aborted) chat.dropEcho(userMessage.id);
       failed(caught); restoreUnsent([{ content: text, attachments, contextPrefix }]);
-      return;
+      return false;
     }
-    if (here.aborted) return;
-    agentRevisionRef.current = undefined; await syncAgent();
+    if (!here.aborted) { agentRevisionRef.current = undefined; await syncAgent(); }
+    return true;
   }
 
   /** Puts text that was not sent back into the composer, above what has been typed since. */
@@ -1286,6 +1288,7 @@ export default function Home() {
       if (chat.current()?.temporary) await fetch(`/api/conversations/${chat.current()!.id}`, { method: "DELETE" }).catch(() => undefined);
       await sendJson("/api/auth/logout", "POST", device.nativeToken ? { nativeToken: device.nativeToken } : { endpoint: device.subscription?.endpoint });
       await device.subscription?.unsubscribe().catch(() => undefined);
+      forgetStoredData();
       window.location.replace("/");
     } catch (caught) { await notify({ tone: "danger", title: c.signOut, message: c.signOutFailed, detail: caught instanceof Error ? caught.message : undefined }); }
   }
@@ -1310,6 +1313,7 @@ export default function Home() {
       if (id === conversation?.id) { await chat.stop(); newChat(); }
       const response = await fetch(`/api/conversations/${id}`, { method: "DELETE" });
       if (!response.ok) { const body = await response.json().catch(() => ({})); throw new Error(body.error || c.deleteChat); }
+      forgetStoredChats([id]);
       // The row folds away before the list closes the gap.
       await animateRemove(document.querySelector(`.history-row[data-history-id="${CSS.escape(id)}"]`));
       setHistories((current) => current.filter((item) => item.id !== id));
@@ -1350,7 +1354,8 @@ export default function Home() {
     try {
       // A temporary chat and the agent's are not in the history and stay.
       if (!agentOpen && conversation?.temporary !== true) { await chat.stop(); newChat(); }
-      await readApiResponse(await fetch("/api/conversations", { method: "DELETE" }), locale);
+      const { ids } = await readApiResponse<{ ids?: string[] }>(await fetch("/api/conversations", { method: "DELETE" }), locale);
+      forgetStoredChats(ids || histories.map(item => item.id));
       setHistories([]);
     } catch (caught) { setError(caught instanceof Error ? caught.message : c.deleteAllChats); }
   }
@@ -1418,8 +1423,11 @@ export default function Home() {
     };
   }
 
-  /** `override` sends a message that is not the composer draft (a generated UI's button), leaving the draft alone. */
-  async function sendMessage(event?: FormEvent, override?: { text: string; contextPrefix?: string }) {
+  /**
+   * `override` sends a message that is not the composer draft (a generated UI's button), leaving the draft alone.
+   * False when the message was not taken.
+   */
+  async function sendMessage(event?: FormEvent, override?: { text: string; contextPrefix?: string }): Promise<boolean> {
     event?.preventDefault();
     const requestModel = visibleModels.find((model) => model.id === selectedModelIdRef.current) || selectedModel;
     const requestPreset = requestModel?.reasoningPresets.find((preset) => preset.id === selectedPresetId) || requestModel?.reasoningPresets[0];
@@ -1429,28 +1437,28 @@ export default function Home() {
     if (compactCommand) {
       if (chat.current() && !chat.busy()) { setDraft(""); followThread(true); }
       await chat.compact(compactCommand, { modelId: selectedModel?.id, aliasBaseModelId: selectedModel?.isAlias ? selectedAliasBase?.id : undefined });
-      return;
+      return true;
     }
     const hasMessage = Boolean(text || attachments.length);
     if (hasMessage) setContextViewOpen(false);
     if (hasMessage && !messages.length) captureComposer();
-    if (requestModel && attachments.some(attachment => !attachmentAllowedForModel(requestModel, attachment))) { setError(c.modelAttachmentUnsupported); return; }
+    if (requestModel && attachments.some(attachment => !attachmentAllowedForModel(requestModel, attachment))) { setError(c.modelAttachmentUnsupported); return false; }
     if (hasMessage && !pendingChoice) {
       // A model list refresh still in flight may be retrying a server; the send waits for its answer.
-      if (serverCheckInFlight) { setHeldSend({ chatKey: chatKey(), text: draft, attachments: draftAttachments, override }); return; }
+      if (serverCheckInFlight) { setHeldSend({ chatKey: chatKey(), text: draft, attachments: draftAttachments, override }); return true; }
       if (automaticSwitchKey && automaticSwitchKey !== acknowledgedSwitchKey) {
-        if (switchNoticeKey !== automaticSwitchKey) { setPresetMenuOpen(false); setSwitchNoticeKey(automaticSwitchKey); return; }
+        if (switchNoticeKey !== automaticSwitchKey) { setPresetMenuOpen(false); setSwitchNoticeKey(automaticSwitchKey); return false; }
         setAcknowledgedSwitchKey(automaticSwitchKey);
       }
       setSwitchNoticeKey("");
     }
     if (!hasMessage || pendingChoice) {
-      if (isGenerating) { if (agentOpen) await fetch("/api/agent/stop", { method: "POST" }).catch(() => undefined); else await chat.stop(); return; }
-      if (!hasMessage) return;
+      if (isGenerating) { if (agentOpen) await fetch("/api/agent/stop", { method: "POST" }).catch(() => undefined); else await chat.stop(); return false; }
+      if (!hasMessage) return false;
     }
-    if (uploadingImages) return;
-    if (!requestModel) { setError(c.noModel); return; }
-    if (agentOpen) { await sendAgentMessage(text, attachments, requestModel, requestPreset?.id, override?.contextPrefix); return; }
+    if (uploadingImages) return false;
+    if (!requestModel) { setError(c.noModel); return false; }
+    if (agentOpen) return sendAgentMessage(text, attachments, requestModel, requestPreset?.id, override?.contextPrefix);
     // A reopened chat starts at its last request rather than following the bottom; a new request follows again.
     if (!isGenerating) { revealHoldRef.current?.(); followThread(true); }
     if (!override) { setDraft(""); setDraftAttachments([]); }
@@ -1459,6 +1467,7 @@ export default function Home() {
       modelId: requestModel.id, aliasBaseModelId: requestModel.isAlias ? selectedAliasBase?.id : undefined, reasoningPresetId: requestPreset?.id, tools: toolState,
       start: (message, request) => { const created = createConversation(message, request); return { chat: created, branchId: created.activeBranchId }; },
     });
+    return true;
   }
 
   /**
@@ -1623,7 +1632,7 @@ export default function Home() {
   if (!auth.authenticated) return <AuthScreen locale={locale} setup={auth.setupRequired} signup={auth.signup || "blocked"} sso={auth.sso === true} result={ssoResult} back={computerInvite ? `/#computer=${computerInvite}` : undefined} onAuthenticated={async () => {
     const next = await readApiResponse<AuthStatus>(await fetch("/api/auth/status", { cache: "no-store" }));
     // What is still in memory belongs to the account whose session ended.
-    if (config.account && next.user?.id !== config.account.id) { window.location.replace("/"); return; }
+    if (config.account && next.user?.id !== config.account.id) { forgetStoredData(); window.location.replace("/"); return; }
     setSsoResult(""); setAuth(next);
   }} />;
 
@@ -1744,8 +1753,8 @@ export default function Home() {
           <button type="button" role="tab" aria-selected={agentView === "chat"} className={agentView === "chat" ? "active" : ""} onClick={() => switchAgentView("chat")}><MessageCircle size={15} /><span>{locale === "ko" ? "채팅" : "Chat"}</span></button>
           <button type="button" role="tab" aria-selected={agentView === "tasks"} className={agentView === "tasks" ? "active" : ""} onClick={() => switchAgentView("tasks")}><ListChecks size={15} /><span>{locale === "ko" ? "작업" : "Tasks"}</span>{agentAttention > 0 && <em aria-label={locale === "ko" ? `확인 필요 ${agentAttention}개` : `${agentAttention} need you`}>{agentAttention}</em>}</button>
         </div>}
-        {agentOpen && agentState && agentView === "tasks" && <div className="conversation-stage agent-tasks-stage"><AgentTasksView ko={locale === "ko"} wide={agentTasksWide} tasks={agentState.tasks || []} schedules={[...(agentState.reminders || []), ...(agentState.recurring || [])]} selectedId={agentTaskId} onSelect={setAgentTaskId} onOpenChat={showTaskInChat} onOpenSchedule={id => setSchedulesOpen({ focusId: id })} onChanged={() => { agentRevisionRef.current = undefined; agentSyncRef.current(); }} /></div>}
-        {agentOpen && agentState && <AgentControlPanel docked={agentDocked && agentView === "chat"} ko={locale === "ko"} state={agentState} cache={lmfCache && lmfCache.conversationId === conversation?.id ? lmfCache : undefined} onChanged={() => { agentRevisionRef.current = undefined; agentSyncRef.current(); }} onOpen={(target, runId) => { if (target === "context") { switchAgentView("chat"); setContextViewOpen(true); void refreshContextState(); } else if (target === "runs") { setAgentTaskId(runId); switchAgentView("tasks"); } else if (target === "schedule") setSchedulesOpen({ focusId: runId }); else setAgentDialog({ kind: target, runId }); }} />}
+        {agentOpen && agentState && agentView === "tasks" && <div className="conversation-stage agent-tasks-stage"><ErrorBoundary ko={locale === "ko"} label={locale === "ko" ? "작업 목록" : "The tasks"} resetKey={agentState}><AgentTasksView ko={locale === "ko"} wide={agentTasksWide} tasks={agentState.tasks || []} schedules={[...(agentState.reminders || []), ...(agentState.recurring || [])]} selectedId={agentTaskId} onSelect={setAgentTaskId} onOpenChat={showTaskInChat} onOpenSchedule={id => setSchedulesOpen({ focusId: id })} onChanged={() => { agentRevisionRef.current = undefined; agentSyncRef.current(); }} /></ErrorBoundary></div>}
+        {agentOpen && agentState && <ErrorBoundary ko={locale === "ko"} label={locale === "ko" ? "에이전트 패널" : "The agent panel"} resetKey={agentState}><AgentControlPanel docked={agentDocked && agentView === "chat"} ko={locale === "ko"} state={agentState} cache={lmfCache && lmfCache.conversationId === conversation?.id ? lmfCache : undefined} onChanged={() => { agentRevisionRef.current = undefined; agentSyncRef.current(); }} onOpen={(target, runId) => { if (target === "context") { switchAgentView("chat"); setContextViewOpen(true); void refreshContextState(); } else if (target === "runs") { setAgentTaskId(runId); switchAgentView("tasks"); } else if (target === "schedule") setSchedulesOpen({ focusId: runId }); else setAgentDialog({ kind: target, runId }); }} /></ErrorBoundary>}
         {!agentOpen && <div className="surface-actions">
           {temporaryActive
             ? conversation?.temporary !== true && messages.length === 0
@@ -1762,10 +1771,10 @@ export default function Home() {
           {!messages.length && !agentOpen ? <div className="idle-center"><div key={temporaryActive ? "temporary" : "regular"} className={`welcome ${modeSwapped ? "mode-swap" : ""}`}><h1>{agentOpen ? (locale === "ko" ? "무엇을 맡길까요?" : "What should I take care of?") : temporaryActive ? c.temporaryGreeting : greeting}</h1><p>{agentOpen ? (locale === "ko" ? "일정·메일 확인, 알림 예약, 사이트·채널 추적처럼 계속 돌봐야 하는 일을 맡겨 보세요." : "Hand over ongoing work: checking schedules and mail, reminders, watching sites and channels.") : temporaryActive ? c.temporaryChatHint : c.welcome}</p></div>{composer}</div> : <>
             <div className="thread-shell">
               <div className={`thread ${activityHidden ? "activity-hidden" : ""}`} ref={threadRef} onScroll={handleThreadScroll} onWheel={markThreadIntent} onTouchStart={markThreadIntent} onTouchMove={markThreadIntent} onPointerDown={markThreadIntent} aria-live="polite">
-                {contextViewOpen ? <ContextView ko={locale === "ko"} messages={messages} state={branchContext} includeReasoning={rememberReasoning} systemPrompt={selectedSystemPrompt} own={chatPrompt.own} hidden={Boolean(hiddenRecord)} outdated={!chatPrompt.own && (chatPrompt.outdated || hiddenRecord?.outdated === true)} onRefresh={() => void changeRecord("refresh", selectedModel?.id || "", selectedPreset?.id)} records={promptRecords.filter(record => record !== chatPrompt.record)} onUseRecord={canEditSystemPrompt ? record => usePromptHere(record.prompt) : undefined} sections={contextSections} onPersonalization={() => showPersonalization()} summaryEditing={contextSummaryEditing} setSummaryEditing={setContextSummaryEditing} onSave={saveContextState} confirm={askConfirm} onClose={() => setContextViewOpen(false)} /> : <>
+                {contextViewOpen ? <ErrorBoundary ko={locale === "ko"} label={locale === "ko" ? "컨텍스트" : "The context"} resetKey={contextState}><ContextView ko={locale === "ko"} messages={messages} state={branchContext} includeReasoning={rememberReasoning} systemPrompt={selectedSystemPrompt} own={chatPrompt.own} hidden={Boolean(hiddenRecord)} outdated={!chatPrompt.own && (chatPrompt.outdated || hiddenRecord?.outdated === true)} onRefresh={() => void changeRecord("refresh", selectedModel?.id || "", selectedPreset?.id)} records={promptRecords.filter(record => record !== chatPrompt.record)} onUseRecord={canEditSystemPrompt ? record => usePromptHere(record.prompt) : undefined} sections={contextSections} onPersonalization={() => showPersonalization()} summaryEditing={contextSummaryEditing} setSummaryEditing={setContextSummaryEditing} onSave={saveContextState} confirm={askConfirm} onClose={() => setContextViewOpen(false)} /></ErrorBoundary> : <>
                 {agentOpen && !visibleTranscript.length && <div className="agent-empty welcome"><h1>{locale === "ko" ? "무엇을 맡길까요?" : "What should I take care of?"}</h1><p>{locale === "ko" ? "일정·메일 확인, 알림 예약, 사이트·채널 추적처럼 계속 돌봐야 하는 일을 맡겨 보세요." : "Hand over ongoing work: checking schedules and mail, reminders, watching sites and channels."}</p></div>}
                 {hiddenMessageCount > 0 && <button className="load-earlier" onClick={loadEarlierMessages}>{c.loadEarlier} · {hiddenMessageCount}</button>}
-                <ScheduledTaskOpener.Provider value={openScheduledTask}><AgentThreadProvider value={agentOpen ? agentThread : null}><A2uiConversation value={a2uiConversation}>{renderedMessages.map(message => <Message key={message.id} c={c} locale={locale} message={message} actions={messageActions} agentMode={agentOpen} agentRunId={agentRunOf.get(message.id)} waitPhase={isGenerating && pendingWait?.messageId === message.id ? pendingWait.phase : undefined} waitProgress={pendingWait?.messageId === message.id ? pendingWait.progress : undefined} waitStartedAt={pendingWait?.messageId === message.id ? pendingWait.startedAt : undefined} renderStrikethrough={config.preferences.renderStrikethrough !== false} appearance={appearance} pending={isGenerating && message.id === chat.liveReplyId} locked={isGenerating} last={message.id === messages[messages.length - 1]?.id} missingTools={chat.missingTools?.messageId === message.id ? chat.missingTools.tools : undefined} revisions={messageRevisions.get(message.revisionGroupId || message.id) || NO_REVISIONS} />)}</A2uiConversation></AgentThreadProvider></ScheduledTaskOpener.Provider>
+                <ScheduledTaskOpener.Provider value={openScheduledTask}><AgentThreadProvider value={agentOpen ? agentThread : null}><A2uiConversation value={a2uiConversation}>{renderedMessages.map(message => <ErrorBoundary key={message.id} ko={locale === "ko"} label={locale === "ko" ? "이 메시지" : "This message"} resetKey={message}><Message c={c} locale={locale} message={message} actions={messageActions} agentMode={agentOpen} agentRunId={agentRunOf.get(message.id)} waitPhase={isGenerating && pendingWait?.messageId === message.id ? pendingWait.phase : undefined} waitProgress={pendingWait?.messageId === message.id ? pendingWait.progress : undefined} waitStartedAt={pendingWait?.messageId === message.id ? pendingWait.startedAt : undefined} renderStrikethrough={config.preferences.renderStrikethrough !== false} appearance={appearance} pending={isGenerating && message.id === chat.liveReplyId} locked={isGenerating} last={message.id === messages[messages.length - 1]?.id} missingTools={chat.missingTools?.messageId === message.id ? chat.missingTools.tools : undefined} revisions={messageRevisions.get(message.revisionGroupId || message.id) || NO_REVISIONS} /></ErrorBoundary>)}</A2uiConversation></AgentThreadProvider></ScheduledTaskOpener.Provider>
                 {chat.compaction?.key === contextKey && <div className="message-row assistant-message manual-compaction"><CompactionStep c={c} locale={locale} step={chat.compaction.step} live={chat.compaction.live} /></div>}
                 </>}
               </div>
@@ -1774,11 +1783,11 @@ export default function Home() {
             {composer}
           </>}
         </div></>}
-        {personalizationOpen && personal && <PersonalizationView ko={locale === "ko"} initial={personal.settings} agentEnabled={personal.agentEnabled} models={configuredVisibleModels.filter(model => model.imageGeneration !== true)} onSaved={settings => setPersonal(current => current && { ...current, settings })} onClose={closeCover} />}
-        {drive && <DriveView ko={locale === "ko"} folderId={drive.folder} onFolder={(folder, replace) => showDrive(folder, replace ? "replace" : "push")} refreshKey={`${storageOpen}:${isGenerating}`} onOpenConversation={id => void loadConversation(id)} onConversationsChanged={() => void managedChatsChanged()} onUseInChat={folder => {
+        {personalizationOpen && personal && <ErrorBoundary ko={locale === "ko"} label={locale === "ko" ? "개인화" : "Personalization"} resetKey={personal}><PersonalizationView ko={locale === "ko"} initial={personal.settings} agentEnabled={personal.agentEnabled} models={configuredVisibleModels.filter(model => model.imageGeneration !== true)} onSaved={settings => setPersonal(current => current && { ...current, settings })} onClose={closeCover} /></ErrorBoundary>}
+        {drive && <ErrorBoundary ko={locale === "ko"} label={locale === "ko" ? "드라이브" : "The drive"} resetKey={drive.folder}><DriveView ko={locale === "ko"} folderId={drive.folder} onFolder={(folder, replace) => showDrive(folder, replace ? "replace" : "push")} refreshKey={`${storageOpen}:${isGenerating}`} onOpenConversation={id => void loadConversation(id)} onConversationsChanged={() => void managedChatsChanged()} onUseInChat={folder => {
           if (agentOpen) newChat(); else closeCover();
           void changeChatFolder({ id: folder.id, access: "write" }, agentOpen ? "" : conversation?.id);
-        }} />}
+        }} /></ErrorBoundary>}
       </section>
 
 

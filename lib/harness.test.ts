@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { blindOverflowStep, contextOverflowDetails, contextThresholdReached, measuredContextInput, onlyOutputTooLarge, outputRoom, projectedInputTokens, DEFAULT_HARNESS_SETTINGS, estimateTokens, rollingMessages } from "./harness.ts";
+import { blindOverflowStep, contextOverflowDetails, contextThresholdReached, measuredContextInput, onlyOutputTooLarge, outputRoom, projectedInputTokens, DEFAULT_HARNESS_SETTINGS, estimateTokens, rollingMessages, textWeight, weightTokens } from "./harness.ts";
 
 test("resume substitution is literal and non-recursive; threshold includes equality", async () => {
   const { resumePrompt, contextThresholdReached } = await import("./harness.ts");
@@ -164,4 +164,17 @@ test("a refusal over the output asked for is told apart from an input that is to
   assert.ok(outputRoom(102400, 2387) + 2424 <= 102400 - 8);
   assert.ok(outputRoom(102400, 90_000) > 11_000);
   assert.ok(outputRoom(4096, 4000) >= 1);
+});
+
+test("a long chat is trimmed in one pass, and a growing text is counted piece by piece", () => {
+  const turn = (index: number) => [{ role: "user", content: `question ${index}` }, { role: "assistant", content: "x".repeat(2000) }];
+  const messages = [{ role: "system", content: "rules" }, ...Array.from({ length: 10_000 }, (_, index) => turn(index)).flat()];
+  const started = performance.now(), rolled = rollingMessages(messages, 30_000);
+  // Counting everything again for each turn took minutes here.
+  assert.ok(performance.now() - started < 5_000);
+  assert.ok(estimateTokens(rolled) <= 30_000 && estimateTokens(rolled) > 29_000);
+  assert.deepEqual([rolled[0].role, rolled[1].role, rolled.at(-2)?.content], ["system", "user", "question 9999"]);
+  assert.throws(() => rollingMessages([{ role: "user", content: "x".repeat(9000) }], 100), /latest turn/);
+  const text = "한글 and English 😀. ".repeat(50), pieces = [...text].map(textWeight).reduce((sum, weight) => sum + weight, 0);
+  assert.ok(Math.abs(weightTokens(pieces) - estimateTokens(text)) <= 1);
 });

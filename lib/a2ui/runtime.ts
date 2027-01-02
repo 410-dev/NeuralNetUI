@@ -51,9 +51,23 @@ export function getAt(model: Json, pointer: string): Json | undefined {
   }
   return node;
 }
-/** Returns a copy with `value` placed at `pointer` (null deletes), creating containers on the way. */
+/** Lists end here, as in the Express SDK: one high index would make a list of billions of empty places. */
+export const MAX_LIST_INDEX = 10_000;
+/** The list index in `pointer` that cannot be written, if there is one. */
+export function badListIndex(model: Json, pointer: string): string | undefined {
+  let node: Json | undefined = model;
+  for (const token of pointerTokens(pointer)) {
+    const existing: Json[] | { [key: string]: Json } | undefined = node !== null && typeof node === "object" ? node : undefined;
+    const list = existing ? Array.isArray(existing) : /^\d+$/.test(token);
+    if (list && token !== "-" && (!/^(0|[1-9]\d*)$/.test(token) || Number(token) > MAX_LIST_INDEX)) return token;
+    node = !existing ? undefined : Array.isArray(existing) ? existing[Number(token)] : existing[token];
+  }
+  return undefined;
+}
+/** Returns a copy with `value` placed at `pointer` (null deletes), creating containers on the way. A list index out of range changes nothing. */
 export function setAt(model: Json, pointer: string, value: Json | undefined): Json {
   const tokens = pointerTokens(pointer);
+  if (badListIndex(model, pointer) !== undefined) return model;
   if (!tokens.length) return value === undefined ? {} : value;
   const write = (node: Json | undefined, index: number): Json => {
     const token = tokens[index];
@@ -203,6 +217,8 @@ export function callFunction(name: string, rawArgs: Record<string, unknown>, sco
   const arg = (key: string) => resolveValue(rawArgs[key], scope);
   const text = (key: string) => resolveString(rawArgs[key], scope);
   const num = (key: string) => { const value = arg(key); return value === undefined || value === null || value === "" ? undefined : Number(value); };
+  // Intl throws on a count outside its range, and a model may ask for any.
+  const decimalPlaces = () => { const value = num("decimals"); return value === undefined || Number.isNaN(value) ? undefined : Math.min(20, Math.max(0, Math.round(value))); };
   switch (name) {
     case "@index": return (scope.index ?? 0) + (Number(arg("offset")) || 0);
     case "required": return { valid: !empty(arg("value")), message: "This field is required." };
@@ -225,12 +241,12 @@ export function callFunction(name: string, rawArgs: Record<string, unknown>, sco
     case "formatString": return interpolate(String(rawArgs.value ?? ""), scope);
     case "formatNumber": {
       const value = Number(arg("value")); if (!Number.isFinite(value)) return "";
-      const decimals = num("decimals"); const grouping = rawArgs.grouping === undefined ? true : resolveBoolean(rawArgs.grouping, scope);
+      const decimals = decimalPlaces(); const grouping = rawArgs.grouping === undefined ? true : resolveBoolean(rawArgs.grouping, scope);
       return new Intl.NumberFormat(scope.locale, { ...(decimals !== undefined ? { minimumFractionDigits: decimals, maximumFractionDigits: decimals } : {}), useGrouping: grouping }).format(value);
     }
     case "formatCurrency": {
       const value = Number(arg("value")); if (!Number.isFinite(value)) return "";
-      const decimals = num("decimals"); const grouping = rawArgs.grouping === undefined ? true : resolveBoolean(rawArgs.grouping, scope);
+      const decimals = decimalPlaces(); const grouping = rawArgs.grouping === undefined ? true : resolveBoolean(rawArgs.grouping, scope);
       try { return new Intl.NumberFormat(scope.locale, { style: "currency", currency: text("currency") || "USD", ...(decimals !== undefined ? { minimumFractionDigits: decimals, maximumFractionDigits: decimals } : {}), useGrouping: grouping }).format(value); }
       catch { return `${value} ${text("currency")}`; }
     }

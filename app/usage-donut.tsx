@@ -2,6 +2,8 @@
 import { ChevronDown, RefreshCw, RotateCcw, X } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { UsageStatus } from "@/lib/types";
+import { readApiResponse } from "@/lib/client-response";
+import { useMessageDialog } from "./message-dialog";
 import type { LmfAgyQuota, LmfQuotaTarget, LmfQuotaWindow } from "@/lib/lmf";
 import { foldedQuotaWindows, quotaPressure } from "@/lib/lmf-quota";
 import { USAGE_REFRESH_EVENT, usageLevel, usagePopoverPlacement } from "@/lib/usage-popover";
@@ -53,7 +55,8 @@ function LmfUsage({sections,agy,ko,showAll}:{sections:LmfUsageSection[];agy:AgyQ
 export function UsageDonut({ko,collapsed,showAllQuotaWindows=false}:{ko:boolean;collapsed:boolean;showAllQuotaWindows?:boolean}){
   const [data,setData]=useState<UsageStatus>();
   const [open,setOpen]=useState(false);
-  const [busy,setBusy]=useState("");
+  const [busy,setBusy]=useState(""),[notice,setNotice]=useState("");
+  const {dialog,confirm}=useMessageDialog(ko);
   const [placement,setPlacement]=useState<React.CSSProperties>();
   const buttonRef=useRef<HTMLButtonElement>(null);
   const wrapRef=useRef<HTMLDivElement>(null);
@@ -95,13 +98,19 @@ export function UsageDonut({ko,collapsed,showAllQuotaWindows=false}:{ko:boolean;
   useEffect(()=>{
     if(!open)return;
     const onKey=(event:KeyboardEvent)=>{if(event.key==="Escape"){setOpen(false);buttonRef.current?.focus();}};
-    const onPointer=(event:PointerEvent)=>{if(!wrapRef.current?.contains(event.target as Node))setOpen(false);};
+    const onPointer=(event:PointerEvent)=>{const target=event.target as Element;if(!wrapRef.current?.contains(target)&&!target.closest?.(".message-dialog-layer"))setOpen(false);};
     document.addEventListener("keydown",onKey);
     document.addEventListener("pointerdown",onPointer);
     return()=>{document.removeEventListener("keydown",onKey);document.removeEventListener("pointerdown",onPointer);};
   },[open]);
   if(!data?.plan)return null;
   async function refresh(){if(refreshing)return;setRefreshing(true);try{await Promise.all([load(),loadLmf(true),loadAgy(true)]);}finally{setRefreshing(false);}}
-  async function redeem(id:string){setBusy(id);try{const response=await fetch("/api/usage",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({creditId:id})});if(response.ok)setData(await response.json());}finally{setBusy("");}}
-  return <div ref={wrapRef} className="usage-donut-wrap"><button ref={buttonRef} className="usage-donut-button" title={ko?"플랜 사용량":"Plan usage"} aria-label={ko?"플랜 사용량":"Plan usage"} aria-expanded={open} aria-haspopup="dialog" onClick={event=>{event.stopPropagation();setOpen(value=>!value);}}><span className="usage-donut" data-level={usageLevel(data.nearestPercentage)} style={{"--usage-fill":`${clamp(data.nearestPercentage)*3.6}deg`} as React.CSSProperties}/></button>{open&&placement&&<div className="usage-popover" role="dialog" aria-label={ko?"플랜 사용량":"Plan usage"} style={placement}><header><div><strong>{data.plan.name}</strong><small>{ko?"사용 구간별 한도 대비 사용률":"Usage against each window limit"}</small></div><div className="usage-popover-actions"><button title={ko?"새로고침":"Refresh"} aria-label={ko?"사용량 새로고침":"Refresh usage"} disabled={refreshing} onClick={()=>void refresh()}><RefreshCw size={14} className={refreshing?"spin":undefined}/></button><button title={ko?"닫기":"Close"} aria-label={ko?"닫기":"Close"} onClick={()=>setOpen(false)}><X size={15}/></button></div></header>{data.windows.length?<div className="usage-window-list">{data.windows.map(window=><div key={window.id} data-level={usageLevel(window.percentage)}><span>{duration(window.durationSeconds,ko)} · {scopeLabels[ko?"ko":"en"][window.tokenScope]}</span><b>{Math.round(clamp(window.percentage))}%</b><i role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(clamp(window.percentage))}><em style={{width:`${clamp(window.percentage)}%`}}/></i>{window.resetsAt&&<small>{ko?`${stamp(window.resetsAt,ko)} 초기화`:`Resets ${stamp(window.resetsAt,ko)}`}</small>}</div>)}</div>:<p>{ko?"토큰 한도가 없습니다.":"No token limits."}</p>}{data.credits.length>0&&<div className="usage-credit-list"><strong>{ko?"리셋권":"Reset credits"}</strong>{data.credits.map(credit=><button key={credit.id} disabled={busy===credit.id} onClick={()=>void redeem(credit.id)}><RotateCcw size={14}/><span>{credit.title}<small>{duration(credit.maxWindowSeconds,ko)} {ko?"이하 구간 초기화":"windows and shorter"} · {ko?`${stamp(credit.expiresAt,ko)} 만료`:`expires ${stamp(credit.expiresAt,ko)}`}</small></span></button>)}</div>}<LmfUsage sections={lmf} agy={agy} ko={ko} showAll={showAllQuotaWindows}/></div>}</div>;
+  async function redeem(credit:UsageStatus["credits"][number]){
+    setNotice("");
+    if(!await confirm({tone:"warning",title:ko?"리셋권 사용":"Use reset credit",message:ko?`“${credit.title}” 리셋권을 지금 쓸까요?`:`Use “${credit.title}” now?`,detail:ko?`${duration(credit.maxWindowSeconds,true)} 이하 구간의 사용량이 초기화됩니다. 한 번 쓰면 되돌릴 수 없습니다.`:`Resets usage in windows of ${duration(credit.maxWindowSeconds,false)} and shorter. A used credit cannot be taken back.`,confirmLabel:ko?"사용":"Use"}))return;
+    setBusy(credit.id);
+    try{setData(await readApiResponse<UsageStatus>(await fetch("/api/usage",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({creditId:credit.id})}),ko?"ko":"en"));}
+    catch(error){setNotice(error instanceof Error?error.message:String(error));}finally{setBusy("");}
+  }
+  return <div ref={wrapRef} className="usage-donut-wrap"><button ref={buttonRef} className="usage-donut-button" title={ko?"플랜 사용량":"Plan usage"} aria-label={ko?"플랜 사용량":"Plan usage"} aria-expanded={open} aria-haspopup="dialog" onClick={event=>{event.stopPropagation();setOpen(value=>!value);}}><span className="usage-donut" data-level={usageLevel(data.nearestPercentage)} style={{"--usage-fill":`${clamp(data.nearestPercentage)*3.6}deg`} as React.CSSProperties}/></button>{open&&placement&&<div className="usage-popover" role="dialog" aria-label={ko?"플랜 사용량":"Plan usage"} style={placement}><header><div><strong>{data.plan.name}</strong><small>{ko?"사용 구간별 한도 대비 사용률":"Usage against each window limit"}</small></div><div className="usage-popover-actions"><button title={ko?"새로고침":"Refresh"} aria-label={ko?"사용량 새로고침":"Refresh usage"} disabled={refreshing} onClick={()=>void refresh()}><RefreshCw size={14} className={refreshing?"spin":undefined}/></button><button title={ko?"닫기":"Close"} aria-label={ko?"닫기":"Close"} onClick={()=>setOpen(false)}><X size={15}/></button></div></header>{data.windows.length?<div className="usage-window-list">{data.windows.map(window=><div key={window.id} data-level={usageLevel(window.percentage)}><span>{duration(window.durationSeconds,ko)} · {scopeLabels[ko?"ko":"en"][window.tokenScope]}</span><b>{Math.round(clamp(window.percentage))}%</b><i role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(clamp(window.percentage))}><em style={{width:`${clamp(window.percentage)}%`}}/></i>{window.resetsAt&&<small>{ko?`${stamp(window.resetsAt,ko)} 초기화`:`Resets ${stamp(window.resetsAt,ko)}`}</small>}</div>)}</div>:<p>{ko?"토큰 한도가 없습니다.":"No token limits."}</p>}{data.credits.length>0&&<div className="usage-credit-list"><strong>{ko?"리셋권":"Reset credits"}</strong>{data.credits.map(credit=><button key={credit.id} disabled={busy===credit.id} onClick={()=>void redeem(credit)}><RotateCcw size={14}/><span>{credit.title}<small>{duration(credit.maxWindowSeconds,ko)} {ko?"이하 구간 초기화":"windows and shorter"} · {ko?`${stamp(credit.expiresAt,ko)} 만료`:`expires ${stamp(credit.expiresAt,ko)}`}</small></span></button>)}{notice&&<p className="usage-credit-error" role="alert">{notice}</p>}</div>}<LmfUsage sections={lmf} agy={agy} ko={ko} showAll={showAllQuotaWindows}/></div>}{dialog}</div>;
 }

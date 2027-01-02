@@ -3,6 +3,7 @@
 import { createClientId } from "@/lib/client-id";
 import { HarnessSettingsPanel, StorageSettingsPanel } from "./harness-settings";
 import { BrowserHarnessSection, YoutubeHarnessSection } from "./managed-tools-settings";
+import { ErrorBoundary } from "./error-boundary";
 import { useMessageDialog } from "./message-dialog";
 import { AccountBackupSettings, DataManagementSettings } from "./backup-settings";
 import { PlanSettings } from "./plan-settings";
@@ -249,6 +250,7 @@ ${c.detectFailedDetail}: ${failure.detail}` : ""}` });
         </nav>
         <div className={`settings-content ${subpages.length ? mobileSub === null ? "subpage-menu-open" : "subpage-open" : ""}`} ref={contentRef} inert={saving}>
           {admin && ["general","appearance","policies","connection","tools","models","reasoning"].includes(tab) && <p className="scope-banner" data-subpage-keep><Globe size={15}/>{["general","appearance"].includes(tab) ? (ko ? "‘기본값’은 사용자가 그 설정을 직접 바꾸기 전까지 적용되고, ‘모두에게 강제’는 사용자가 바꿀 수 없습니다. 내 계정의 설정은 바뀌지 않습니다." : "A default applies until someone changes that setting themselves; a value for everyone cannot be changed by them. Your own account's settings stay as they are.") : (ko ? "이 화면의 설정은 모든 사용자에게 적용됩니다." : "What you set here applies to every account.")}</p>}
+          <ErrorBoundary ko={ko} label={currentSection?.label} resetKey={tab}>
           {tab==="general"&&<GeneralSettings c={c} draft={draft} setDraft={setDraft} admin={admin} onExport={exportSettings} onImport={importSettings} importing={saving}/>}
           {tab==="appearance"&&<AppearanceSettings c={c} draft={draft} setDraft={setDraft} admin={admin}/>}
           {tab==="policies"&&admin&&<PolicySettings ko={ko} draft={draft} setDraft={setDraft} ssoResult={ssoResult}/>}
@@ -259,7 +261,8 @@ ${c.detectFailedDetail}: ${failure.detail}` : ""}` });
           {tab==="tools"&&admin&&<><HarnessSettingsPanel draft={draft} setDraft={setDraft}/><div className="harness-settings"><BrowserHarnessSection draft={draft} setDraft={setDraft}/><YoutubeHarnessSection draft={draft} setDraft={setDraft}/></div><ToolsSettings c={c} draft={draft} setDraft={setDraft}/><StorageSettingsPanel draft={draft} setDraft={setDraft} superadmin={initial.account?.role==="superadmin"}/></>}
           {tab==="models"&&<ModelSettings c={c} draft={draft} availableModels={availableDraftModels} setDraft={setDraft} activeModelId={activeModelId} setActiveModelId={setActiveModelId} activeModel={activeModel} updateModel={updateModel} addAlias={addAlias} account={account} workspace={admin}/>}
           {tab==="reasoning"&&<ReasoningSettings c={c} draft={draft} availableModels={availableDraftModels} setDraft={setDraft} activeModelId={activeModelId} setActiveModelId={setActiveModelId} activeModel={activeModel} updateModel={updateModel} addPreset={addPreset} account={account}/>}
-          {tab==="users"&&admin&&<UsersSettings c={c}/>} {tab==="plans"&&admin&&<PlanSettings models={draft.models} ko={draft.preferences.language==="ko"}/>} {tab==="data"&&admin&&<DataManagementSettings ko={draft.preferences.language==="ko"} superadmin={initial.account?.role==="superadmin"}/>} {tab==="account"&&!admin&&<><AccountSettings c={c} account={initial.account} draft={draft} setDraft={setDraft} onLogout={onLogout} ssoResult={ssoResult}/>{chatData}<AccountBackupSettings ko={draft.preferences.language==="ko"}/></>}
+          {tab==="users"&&admin&&<UsersSettings c={c}/>} {tab==="plans"&&admin&&<PlanSettings models={draft.models} ko={draft.preferences.language==="ko"}/>} {tab==="data"&&admin&&<DataManagementSettings ko={draft.preferences.language==="ko"} superadmin={initial.account?.role==="superadmin"}/>} {tab==="account"&&!admin&&<><AccountSettings c={c} account={initial.account} draft={draft} setDraft={setDraft} onLogout={onLogout} ssoResult={ssoResult}/>{chatData}<AccountBackupSettings ko={draft.preferences.language==="ko"} admin={administrator}/></>}
+          </ErrorBoundary>
           {subpages.length > 0 && mobileSub === null && <div className="settings-subpage-menu" role="navigation" data-subpage-keep aria-label={currentSection?.label}>{subpages.map((page, index) => <button key={`${index}-${page.title}`} type="button" onClick={() => { setMobileSub(index); contentRef.current?.scrollTo({ top: 0 }); }}><span><strong>{page.title}</strong>{page.description && <small>{page.description}</small>}</span><ChevronRight size={17} /></button>)}</div>}
         </div>
       </div>

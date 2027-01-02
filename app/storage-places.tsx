@@ -4,7 +4,8 @@ import { ArrowRight, HardDrive, LoaderCircle, Plus, RotateCw, Trash2, X } from "
 import { FormEvent, useEffect, useState } from "react";
 import type { StorageOverview } from "@/lib/disks";
 import { readApiResponse } from "@/lib/client-response";
-import { DiskBar, diskName, sizeText, useStorageOverview } from "./disk-usage";
+import { sizeText } from "@/lib/size-text";
+import { DiskBar, diskName, useStorageOverview } from "./disk-usage";
 import { useMessageDialog } from "./message-dialog";
 import { SelectMenu } from "./select-menu";
 

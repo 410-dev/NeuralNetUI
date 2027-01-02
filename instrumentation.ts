@@ -6,6 +6,9 @@ export async function register() {
   installComputerHub();
   const { releaseAllPlanAdmissions } = await import("./lib/plans");
   releaseAllPlanAdmissions();
+  // Leftovers of downloads that were running when the last server ended.
+  const { clearWorkFolders } = await import("./lib/work-files");
+  await clearWorkFolders();
   const { announceSetupCode } = await import("./lib/setup-code");
   announceSetupCode();
   const { ensureAgentScheduler } = await import("./lib/agent/runtime");

@@ -435,6 +435,8 @@ export interface StoredMessage {
   /** Accounts the model server tried for this reply and that failed, in order (an LMFuseFramework routing model
    * passes over them; a named account fails alone). Shown above the reply, with a sign-in notice for lost logins. */
   providerFailures?: ProviderFailure[];
+  /** Set when the reply did not end by itself: the output limit cut it off, or the provider's filter stopped it. */
+  finishReason?: "length" | "content_filter";
   /** Agent chat only: "notice" is something the agent told the person on its own; "context" is a result only the model reads. */
   agentKind?: "notice" | "context";
   /** Agent chat only: a line the system puts in front of the content for the model (the time it was sent or a subagent

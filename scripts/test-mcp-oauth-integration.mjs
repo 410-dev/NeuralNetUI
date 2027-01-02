@@ -70,12 +70,15 @@ try {
   // Only the URL: no client id, secret or token.
   const { connection } = await call('/api/mcp-connections', 'POST', { name: 'Journal', url: `${base}/mcp`, authType: 'oauth', oauth: { mode: 'auto' } });
   assert.equal(connection.oauth.mode, 'auto'); assert.equal(connection.oauth.signedIn, false); assert.equal(connection.oauth.registered, false);
-  const started = await call(`/api/mcp-connections/${connection.id}/oauth`, 'POST', undefined, { Origin: root });
+  const start = await api(`/api/mcp-connections/${connection.id}/oauth`, 'POST', undefined, { Origin: root }); assert.equal(start.status, 200);
+  const started = await start.json(), browser = start.headers.get('set-cookie'); assert.match(browser, /HttpOnly; SameSite=Lax/);
   assert.equal(started.redirectUri, `${root}/api/mcp-connections/oauth/callback`);
   assert.equal(clients.size, 1); const registered = [...clients.values()][0];
   assert.equal(registered.token_endpoint_auth_method, 'none'); assert.equal(registered.client_name, 'NeuralNetUI');
   const authorize = await fetch(started.url, { redirect: 'manual' }); assert.equal(authorize.status, 302);
-  const callback = await fetch(authorize.headers.get('location')); const page = await callback.text();
+  // Somebody else who was sent the address cannot finish it; the browser that started it can.
+  const stranger = await fetch(authorize.headers.get('location')); assert.equal(stranger.status, 400); assert.match(await stranger.text(), /시작한 브라우저/);
+  const callback = await fetch(authorize.headers.get('location'), { headers: { cookie: browser.split(';')[0] } }); const page = await callback.text();
   assert.equal(callback.status, 200, page); assert.match(page, /MCP 로그인 완료/);
   const listed = (await call('/api/mcp-connections')).connections.find(item => item.id === connection.id);
   assert.equal(listed.oauth.signedIn, true); assert.equal(listed.oauth.canRefresh, true); assert.equal(listed.oauth.issuer, base); assert.equal(listed.oauth.clientId, '', 'the registered client id is not shown');

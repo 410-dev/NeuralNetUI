@@ -1,3 +1,4 @@
+import { ModelServerError } from "./model-errors.ts";
 import { sniffRasterMimeType } from "./document-processing.ts";
 import { imageEditEndpoint, imageGenerationEndpoint } from "./connection-drivers.ts";
 
@@ -89,7 +90,7 @@ export async function generateCompatibleImage(input: GenerateCompatibleImageInpu
   const payloadBuffer = await boundedResponseBuffer(response, maximumResponseBytes);
   if (!response.ok) {
     const detail = payloadBuffer.toString("utf8").trim().slice(0, 4_096);
-    throw new Error(detail || `Image server responded with ${response.status}.`);
+    throw new ModelServerError(detail || `Image server responded with ${response.status}.`, response.status, detail);
   }
   let payload: Record<string, unknown>;
   try { payload = JSON.parse(payloadBuffer.toString("utf8")) as Record<string, unknown>; }

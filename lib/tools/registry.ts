@@ -11,6 +11,8 @@ export interface ResolvedTools {
   readonly definitions: Array<Record<string, unknown>>;
   /** Function names that were offered but dropped, with the reason, for the server log. */
   rejected: Array<{ provider: string; name: string; reason: string }>;
+  /** Providers that could not list their tools; the reply goes on without them, and `instructions` tells the model. */
+  unavailable: Array<{ provider: string; name: string; reason: string }>;
   /** System prompt additions of the enabled providers (skill instructions), in provider order. */
   instructions: string[];
   has(name: string): boolean;
@@ -50,7 +52,8 @@ export async function resolveTools(input: ToolRequestContext, state: ToolState, 
   const request: ToolRequestContext = { ...rest, ...(storageFolder ? { storageFolder } : {}) };
   const providers = (await Promise.all(sources.map(source => source.providers(request, state)))).flat();
   const environment = environmentOf(request);
-  const offered = await Promise.all(providers.map(async provider => {
+  const unavailable: ResolvedTools["unavailable"] = [];
+  const offer = async (provider: ToolProvider) => {
     const settings = resolveProviderState(state, provider.manifest);
     if (!settings.enabled || !toolRequirementsMet(provider.manifest, environment)) return undefined;
     const ctx: ToolContext = { ...request, options: settings.options, ...(settings.functions ? { functions: settings.functions } : {}) };
@@ -59,7 +62,15 @@ export async function resolveTools(input: ToolRequestContext, state: ToolState, 
     const allowed = settings.functions ? new Set(settings.functions) : undefined;
     const instructions = (await provider.instructions?.(ctx))?.trim() || undefined;
     return { provider, ctx, instructions, specs: allowed ? specs.filter(spec => allowed.has(spec.sourceName ?? spec.name) || (spec.group !== undefined && allowed.has(spec.group))) : specs };
-  }));
+  };
+  // One server that is down or a computer that is switched off must not take the whole reply with it.
+  const offered = await Promise.all(providers.map(provider => offer(provider).catch(error => {
+    request.signal.throwIfAborted();
+    const { id, label } = provider.manifest, reason = error instanceof Error ? error.message : String(error);
+    console.warn(`The tools of ${id} are left out of a reply: ${reason}`);
+    unavailable.push({ provider: id, name: label[request.locale], reason });
+    return undefined;
+  })));
   const bindings = new Map<string, Binding>();
   const rejected: ResolvedTools["rejected"] = [];
   for (const entry of offered) {
@@ -81,8 +92,9 @@ export async function resolveTools(input: ToolRequestContext, state: ToolState, 
   };
   return {
     get definitions() { return [...bindings.values()].map(binding => toModelTool(binding.spec)); },
-    rejected,
-    instructions: offered.flatMap(entry => entry?.instructions ? [entry.instructions] : []),
+    rejected, unavailable,
+    instructions: [...offered.flatMap(entry => entry?.instructions ? [entry.instructions] : []),
+      ...(unavailable.length ? [`These tools are switched on but do not answer right now, so you do not have them: ${unavailable.map(item => item.name).join(", ")}. If the request needs them, say so; otherwise do not mention it.`] : [])],
     has: name => bindings.has(name),
     releasesModel: name => bindings.get(name)?.provider.releasesModelWhileRunning === true,
     async execute(name, args, call) {
