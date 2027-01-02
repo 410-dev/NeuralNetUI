@@ -1,4 +1,6 @@
 import type Database from "better-sqlite3";
+import { chatRevision } from "./053-chat-revision.ts";
+import { uploadPurpose } from "./054-upload-purpose.ts";
 
 /**
  * Schema changes from version 53 on, one file each, applied once in order inside a transaction. Versions 1 to 52 stay in
@@ -8,7 +10,7 @@ import type Database from "better-sqlite3";
  */
 export type Migration = { version: number; name: string; up: (connection: Database.Database) => void };
 
-const MIGRATIONS: Migration[] = [];
+const MIGRATIONS: Migration[] = [chatRevision, uploadPurpose];
 
 export function runMigrations(connection: Database.Database, migrations: Migration[] = MIGRATIONS) {
   const applied = connection.prepare("SELECT 1 FROM schema_migrations WHERE version = ?");

@@ -47,7 +47,7 @@ const referenceProvider = (settings: PersonalizationSettings, language: Locale):
       inputSchema: { type: "object", additionalProperties: false, required: ["chat_id"], properties: { chat_id: { type: "string", description: "From search_past_chats." }, focus: { type: "string", description: "What you need to know from it." } } } },
   ],
   async execute(name, args, ctx) {
-    if (name === "search_past_chats") return { result: searchPastChats(ctx.userId, ctx.conversationId, { query: typeof args.query === "string" ? args.query : undefined, limit: Number(args.limit) }) };
+    if (name === "search_past_chats") return { result: await searchPastChats(ctx.userId, ctx.conversationId, { query: typeof args.query === "string" ? args.query : undefined, limit: Number(args.limit) }, ctx.signal) };
     return { result: await readPastChat(ctx, settings, language, { chatId: String(args.chat_id || ""), focus: typeof args.focus === "string" ? args.focus : undefined }) };
   },
 });

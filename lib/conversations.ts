@@ -3,14 +3,17 @@ import { MAX_SYSTEM_PROMPT_OVERRIDE_LENGTH, readSystemPromptOverrides } from "./
 import path from "node:path";
 import { z } from "zod";
 import { isTextAttachmentType } from "./text-attachments";
-import type { ChatBranch, Conversation, ConversationSummary, ProviderFailure, StoredAttachment, StoredMessage } from "./types";
+import type { ChatBranch, Conversation, ConversationSummary, StoredAttachment, StoredMessage } from "./types";
 import { completeStorageMigration, dataDir, db, storageMigrationCompleted } from "./database";
-import { deleteUploadFiles, ensureLegacyUploadsMigrated } from "./uploads";
+import { MESSAGE_COLUMNS, messageToRow, rowToMessage, type MessageRow } from "./message-fields";
+import { chatsHolding, excerptAround, holdsForm, searchForms } from "./conversation-search";
+import { assertRoomForChat, countedDeletedChatBytes, trashQuotaBytes } from "./storage-usage";
+import { deleteUploadFiles, ensureLegacyUploadsMigrated, purgeDeletedUploads } from "./uploads";
 import { discardChatJobs, hasChatDisposal } from "./chat-disposal";
 import { disposeConversationTools } from "./tools";
 import { requestLmfSessionSweep } from "./lmf-maintenance";
 
-const messageSchema = z.object({
+export const messageSchema = z.object({
   id: z.string().min(1),
   revisionGroupId: z.string().min(1).optional(),
   role: z.enum(["user", "assistant"]),
@@ -62,7 +65,7 @@ const messageSchema = z.object({
     thumbnailUrl: z.string().optional(),
   })).optional(),
   createdAt: z.string(),
-});
+} satisfies Record<keyof StoredMessage, z.ZodType>);
 
 const branchSchema = z.object({
   id: z.string().min(1),
@@ -102,87 +105,157 @@ const conversationsDir = path.join(dataDir, "conversations");
 const legacyMigrationName = "legacy-conversations-v1";
 let legacyMigration: Promise<void> | undefined;
 
-const insertConversation = db.prepare(`
-  INSERT INTO conversations(id, title, model_id, reasoning_preset_id, active_branch_id, created_at, updated_at, user_id, temporary, pinned_at, system_prompt_overrides)
-  VALUES (@id, @title, @modelId, @reasoningPresetId, @activeBranchId, @createdAt, @updatedAt, @userId, @temporary, @pinnedAt, @systemPromptOverrides)
+/** The save was refused because the chat is not what the page thinks it is; `code` tells the page what to do. */
+export class ChatConflictError extends Error {
+  readonly status = 409; readonly code: "stale" | "replying";
+  constructor(code: "stale" | "replying", message: string) { super(message); this.name = "ChatConflictError"; this.code = code; }
+}
+export const staleChat = () => new ChatConflictError("stale", "이 채팅은 다른 탭이나 기기에서 바뀌었습니다. 최신 내용을 불러온 뒤 다시 시도해 주세요.");
+export const replyingChat = () => new ChatConflictError("replying", "이 채팅에서 응답이 진행 중입니다. 응답이 끝난 뒤 다시 시도해 주세요.");
+
+const upsertConversation = db.prepare(`
+  INSERT INTO conversations(id, title, model_id, reasoning_preset_id, active_branch_id, created_at, updated_at, user_id, temporary, system_prompt_overrides, revision)
+  VALUES (@id, @title, @modelId, @reasoningPresetId, @activeBranchId, @createdAt, @updatedAt, @userId, @temporary, @systemPromptOverrides, 1)
+  ON CONFLICT(id) DO UPDATE SET title = excluded.title, model_id = excluded.model_id, reasoning_preset_id = excluded.reasoning_preset_id, active_branch_id = excluded.active_branch_id,
+    created_at = excluded.created_at, updated_at = excluded.updated_at, system_prompt_overrides = excluded.system_prompt_overrides, revision = conversations.revision + 1
 `);
-const insertBranch = db.prepare(`
+const upsertBranch = db.prepare(`
   INSERT INTO branches(id, conversation_id, name, parent_branch_id, forked_from_message_id, position, created_at, updated_at)
   VALUES (@id, @conversationId, @name, @parentBranchId, @forkedFromMessageId, @position, @createdAt, @updatedAt)
+  ON CONFLICT(id) DO UPDATE SET name = excluded.name, parent_branch_id = excluded.parent_branch_id, forked_from_message_id = excluded.forked_from_message_id,
+    position = excluded.position, created_at = excluded.created_at, updated_at = excluded.updated_at
+    WHERE branches.conversation_id = excluded.conversation_id
 `);
-const insertMessage = db.prepare(`
-  INSERT OR IGNORE INTO messages(
-    id, conversation_id, revision_group_id, role, content, reasoning, reasoning_duration_seconds,
-    input_tokens, output_tokens, reasoning_tokens, total_tokens, completion_duration_seconds, time_to_first_token_seconds, tool_events, steps, created_at
-  ) VALUES (
-    @id, @conversationId, @revisionGroupId, @role, @content, @reasoning, @reasoningDurationSeconds,
-    @inputTokens, @outputTokens, @reasoningTokens, @totalTokens, @completionDurationSeconds, @timeToFirstTokenSeconds, @toolEvents, @steps, @createdAt
-  )
+// Ids are chosen by the browser and unique on the whole server: a row of another chat is never touched or linked.
+const upsertMessage = db.prepare(`
+  INSERT INTO messages(conversation_id, ${MESSAGE_COLUMNS.join(", ")}) VALUES (@conversation_id, ${MESSAGE_COLUMNS.map(column => `@${column}`).join(", ")})
+  ON CONFLICT(id) DO UPDATE SET ${MESSAGE_COLUMNS.filter(column => column !== "id").map(column => `${column} = excluded.${column}`).join(", ")}
+    WHERE messages.conversation_id = excluded.conversation_id
 `);
 const insertBranchMessage = db.prepare("INSERT INTO branch_messages(branch_id, message_id, position) VALUES (?, ?, ?)");
 const insertAttachment = db.prepare("INSERT OR IGNORE INTO message_attachments(message_id, upload_id, position) VALUES (?, ?, ?)");
+const taken = (what: string) => new Error(`This ${what} id already belongs to another chat.`);
 
-function storeConversation(record: Conversation, userId: string, guard?: () => boolean) {
-  db.transaction(() => {
-    const owner = db.prepare("SELECT user_id, title, title_managed, temporary, deleted_at, pinned_at, system_prompt_overrides FROM conversations WHERE id = ?").get(record.id) as { user_id: string | null; title: string; title_managed: number; temporary: number; deleted_at:string|null; pinned_at:string|null; system_prompt_overrides:string|null } | undefined;
+function writeMessage(conversationId: string, message: StoredMessage, known?: MessageRow) {
+  const row = messageToRow(message);
+  if (known && MESSAGE_COLUMNS.every(column => known[column] === row[column])) return;
+  if (!upsertMessage.run({ ...row, conversation_id: conversationId }).changes) throw taken("message");
+}
+function writeAttachments(message: StoredMessage, known: readonly string[]) {
+  const ids = [...new Set((message.attachments || []).map(attachment => attachment.id))];
+  if (ids.length === known.length && ids.every((id, index) => id === known[index])) return;
+  db.prepare("DELETE FROM message_attachments WHERE message_id = ?").run(message.id);
+  ids.forEach((id, position) => insertAttachment.run(message.id, id, position));
+}
+function grouped<Row>(rows: Row[], key: (row: Row) => string, value: (row: Row) => string) {
+  const groups = new Map<string, string[]>();
+  for (const row of rows) { const group = groups.get(key(row)); if (group) group.push(value(row)); else groups.set(key(row), [value(row)]); }
+  return groups;
+}
+const storedBytes = (id: string) => (db.prepare("SELECT bytes FROM conversation_sizes WHERE conversation_id = ?").get(id) as { bytes: number } | undefined)?.bytes ?? 0;
+
+/** `client`: the save comes from a page, which has to know the latest revision and may not grow a full account. */
+type SaveOptions = { guard?: () => boolean; client?: { revision?: number } };
+
+/**
+ * Makes the stored chat equal to `record` and writes only what differs. The rows that stay are never deleted in
+ * between: artifact links, context states and whatever else refers to them would go with them.
+ */
+function storeConversation(record: Conversation, userId: string, { guard, client }: SaveOptions = {}) {
+  return db.transaction(() => {
+    type Owner = { user_id: string | null; title: string; title_managed: number; temporary: number; deleted_at: string | null; system_prompt_overrides: string | null; revision: number };
+    const owner = db.prepare("SELECT user_id, title, title_managed, temporary, deleted_at, system_prompt_overrides, revision FROM conversations WHERE id = ?").get(record.id) as Owner | undefined;
     if (guard && (!guard() || !owner)) throw new Error("Conversation was deleted or its task was replaced.");
     if (owner && owner.user_id !== userId) throw new Error("Conversation not found.");
     if (owner?.deleted_at) throw new Error("Conversation was deleted.");
-    const summaries = db.prepare("SELECT cs.* FROM context_summaries cs JOIN branches b ON b.id = cs.branch_id WHERE b.conversation_id = ?").all(record.id) as Array<{branch_id: string; fingerprint: string; covered_count: number; summary: string}>;
-    const contextStates = db.prepare("SELECT cs.* FROM context_states cs JOIN branches b ON b.id = cs.branch_id WHERE b.conversation_id = ?").all(record.id) as Array<{branch_id: string; state: string; updated_at: string}>;
+    if (client && owner && client.revision !== owner.revision) throw staleChat();
+    const bytesBefore = storedBytes(record.id);
     if (owner?.title_managed) record.title = owner.title;
-    db.prepare("DELETE FROM conversations WHERE id = ? AND user_id = ?").run(record.id, userId);
     const temporary = owner ? owner.temporary : Number(record.temporary === true);
     // A record that does not carry the chat's prompts (an older tab, a runtime save) keeps the stored ones.
     const prompts = record.systemPromptOverrides !== undefined ? JSON.stringify(readSystemPromptOverrides(record.systemPromptOverrides)) : owner?.system_prompt_overrides ?? null;
-    insertConversation.run({ ...record, userId, reasoningPresetId: record.reasoningPresetId ?? null, temporary, pinnedAt: owner?.pinned_at ?? null, systemPromptOverrides: prompts });
+    upsertConversation.run({ id: record.id, title: record.title, modelId: record.modelId, activeBranchId: record.activeBranchId, createdAt: record.createdAt, updatedAt: record.updatedAt, userId, reasoningPresetId: record.reasoningPresetId ?? null, temporary, systemPromptOverrides: prompts });
     record.temporary = temporary === 1;
-    for (const [branchPosition, branch] of record.branches.entries()) {
-      insertBranch.run({
-        ...branch,
-        conversationId: record.id,
-        parentBranchId: branch.parentBranchId ?? null,
-        forkedFromMessageId: branch.forkedFromMessageId ?? null,
-        position: branchPosition,
-      });
+
+    const messages = new Map<string, StoredMessage>();
+    for (const branch of record.branches) for (const message of branch.messages) if (!messages.has(message.id)) messages.set(message.id, message);
+    const branchIds = new Set(record.branches.map(branch => branch.id));
+    if (branchIds.size !== record.branches.length) throw new Error("Two branches have the same id.");
+
+    const knownBranches = db.prepare("SELECT id, position FROM branches WHERE conversation_id = ? ORDER BY position").all(record.id) as Array<{ id: string; position: number }>;
+    const knownLinks = grouped(db.prepare("SELECT bm.branch_id, bm.message_id FROM branch_messages bm JOIN branches b ON b.id = bm.branch_id WHERE b.conversation_id = ? ORDER BY bm.branch_id, bm.position").all(record.id) as Array<{ branch_id: string; message_id: string }>, row => row.branch_id, row => row.message_id);
+    for (const { id } of knownBranches) if (!branchIds.has(id)) db.prepare("DELETE FROM branches WHERE id = ?").run(id);
+    // Positions are unique within a chat: the ones in use move out of the way before new ones are given out.
+    if (knownBranches.some(({ id, position }) => record.branches[position]?.id !== id)) db.prepare("UPDATE branches SET position = position + 1000000 WHERE conversation_id = ?").run(record.id);
+    for (const [position, branch] of record.branches.entries()) {
+      const forkedFromMessageId = branch.forkedFromMessageId && messages.has(branch.forkedFromMessageId) ? branch.forkedFromMessageId : null;
+      const { changes } = upsertBranch.run({ id: branch.id, conversationId: record.id, name: branch.name, parentBranchId: branch.parentBranchId ?? null, forkedFromMessageId, position, createdAt: branch.createdAt, updatedAt: branch.updatedAt });
+      if (!changes) throw taken("branch");
     }
-    if (owner?.title_managed) db.prepare("UPDATE conversations SET title_managed = 1 WHERE id = ?").run(record.id);
-    for (const summary of summaries) if (record.branches.some(b => b.id === summary.branch_id)) db.prepare("INSERT INTO context_summaries VALUES (@branch_id, @fingerprint, @covered_count, @summary)").run(summary);
-    for (const state of contextStates) if (record.branches.some(b => b.id === state.branch_id)) db.prepare("INSERT INTO context_states(branch_id, state, updated_at) VALUES (@branch_id, @state, @updated_at)").run(state);
+
+    db.prepare("DELETE FROM messages WHERE conversation_id = ? AND id NOT IN (SELECT value FROM json_each(?))").run(record.id, JSON.stringify([...messages.keys()]));
+    const knownMessages = new Map((db.prepare(`SELECT ${MESSAGE_COLUMNS.join(", ")} FROM messages WHERE conversation_id = ?`).all(record.id) as MessageRow[]).map(row => [String(row.id), row]));
+    const knownAttachments = grouped(db.prepare("SELECT ma.message_id, ma.upload_id FROM message_attachments ma JOIN messages m ON m.id = ma.message_id WHERE m.conversation_id = ? ORDER BY ma.message_id, ma.position").all(record.id) as Array<{ message_id: string; upload_id: string }>, row => row.message_id, row => row.upload_id);
+    for (const message of messages.values()) { writeMessage(record.id, message, knownMessages.get(message.id)); writeAttachments(message, knownAttachments.get(message.id) || []); }
     for (const branch of record.branches) {
-      for (const [messagePosition, message] of branch.messages.entries()) {
-        insertMessage.run({
-          ...message,
-          conversationId: record.id,
-          revisionGroupId: message.revisionGroupId ?? null,
-          reasoning: message.reasoning ?? null,
-          reasoningDurationSeconds: message.reasoningDurationSeconds ?? null,
-          inputTokens: message.inputTokens ?? null,
-          outputTokens: message.outputTokens ?? null,
-          reasoningTokens: message.reasoningTokens ?? null,
-          totalTokens: message.totalTokens ?? null,
-          completionDurationSeconds: message.completionDurationSeconds ?? null,
-          timeToFirstTokenSeconds: message.timeToFirstTokenSeconds ?? null,
-          toolEvents: message.toolEvents?.length ? JSON.stringify(message.toolEvents) : null,
-          steps: message.steps?.length ? JSON.stringify(message.steps) : null,
-        });
-        db.prepare("UPDATE messages SET context_tokens = ?, tool_definition_tokens = ?, prompt_processing_seconds = ?, total_duration_seconds = ? WHERE id = ? AND conversation_id = ?").run(message.contextTokens ?? null, message.toolDefinitionTokens ?? null, message.promptProcessingSeconds ?? null, message.totalDurationSeconds ?? null, message.id, record.id);
-        // A save that does not carry the answering model (an older client, an edited copy) keeps the recorded one.
-        if (message.agentKind) db.prepare("UPDATE messages SET agent_kind = ? WHERE id = ? AND conversation_id = ?").run(message.agentKind, message.id, record.id);
-        if (message.contextPrefix) db.prepare("UPDATE messages SET context_prefix = ? WHERE id = ? AND conversation_id = ?").run(message.contextPrefix, message.id, record.id);
-        if (message.agentRunId) db.prepare("UPDATE messages SET agent_run_id = ? WHERE id = ? AND conversation_id = ?").run(message.agentRunId, message.id, record.id);
-        if (message.scheduledTask) db.prepare("UPDATE messages SET scheduled_task = ? WHERE id = ? AND conversation_id = ?").run(JSON.stringify(message.scheduledTask), message.id, record.id);
-        if (message.contextCalibration) db.prepare("UPDATE messages SET context_calibration = ? WHERE id = ? AND conversation_id = ?").run(JSON.stringify(message.contextCalibration), message.id, record.id);
-        if (message.providerFailures?.length) db.prepare("UPDATE messages SET provider_failures = ? WHERE id = ? AND conversation_id = ?").run(JSON.stringify(message.providerFailures), message.id, record.id);
-        if (message.modelName || message.routedModel) db.prepare("UPDATE messages SET model_name = COALESCE(?, model_name), routed_model = COALESCE(?, routed_model) WHERE id = ? AND conversation_id = ?").run(message.modelName ?? null, message.routedModel ?? null, message.id, record.id);
-        insertBranchMessage.run(branch.id, message.id, messagePosition);
-        for (const [attachmentPosition, attachment] of (message.attachments || []).entries()) {
-          insertAttachment.run(message.id, attachment.id, attachmentPosition);
-        }
-      }
+      const known = knownLinks.get(branch.id) || [], same = branch.messages.findIndex((message, index) => message.id !== known[index]);
+      const from = same < 0 ? branch.messages.length : same;
+      if (known.length > from) db.prepare("DELETE FROM branch_messages WHERE branch_id = ? AND position >= ?").run(branch.id, from);
+      for (let position = from; position < branch.messages.length; position++) insertBranchMessage.run(branch.id, branch.messages[position].id, position);
     }
-  })();
+    // Shrinking, switching branches and renaming stay possible in a full account.
+    if (client && storedBytes(record.id) > bytesBefore) assertRoomForChat(userId);
+    return (owner?.revision ?? 0) + 1;
+  }).immediate();
 }
+
+function assertOwnAttachments(messages: readonly StoredMessage[], userId: string) {
+  const own = db.prepare("SELECT 1 FROM uploads WHERE id = ? AND user_id = ? AND deleted_at IS NULL");
+  for (const id of new Set(messages.flatMap(message => message.attachments?.map(attachment => attachment.id) || []))) if (!own.get(id, userId)) throw new Error("Conversation contains an inaccessible attachment.");
+}
+
+/** The chat a reply is written into, checked inside the transaction that writes. */
+function replyTarget(userId: string, conversationId: string, guard?: () => boolean) {
+  const row = db.prepare("SELECT revision FROM conversations WHERE id = ? AND user_id = ? AND deleted_at IS NULL").get(conversationId, userId) as { revision: number } | undefined;
+  if (!row || guard && !guard()) throw new Error("Conversation was deleted or its task was replaced.");
+  return row.revision + 1;
+}
+
+/**
+ * Writes one assistant message, new or updated, and the chat's time; nothing else of the chat is read or touched. This
+ * is what a reply uses while it streams. A new message goes to the end of the branch.
+ */
+export function saveReply(userId: string, conversationId: string, branchId: string, message: StoredMessage, guard?: () => boolean): { revision: number; updatedAt: string } {
+  const reply = messageSchema.parse(message) as StoredMessage;
+  if (reply.role !== "assistant") throw new Error("Only a reply can be saved on its own.");
+  return db.transaction(() => {
+    const revision = replyTarget(userId, conversationId, guard), updatedAt = new Date().toISOString();
+    if (!db.prepare("UPDATE branches SET updated_at = ? WHERE id = ? AND conversation_id = ?").run(updatedAt, branchId, conversationId).changes) throw new Error("Conversation branch not found.");
+    writeMessage(conversationId, reply);
+    if (reply.attachments) { assertOwnAttachments([reply], userId); writeAttachments(reply, []); }
+    if (!db.prepare("SELECT 1 FROM branch_messages WHERE branch_id = ? AND message_id = ?").get(branchId, reply.id)) {
+      const { next } = db.prepare("SELECT COALESCE(MAX(position), -1) + 1 AS next FROM branch_messages WHERE branch_id = ?").get(branchId) as { next: number };
+      insertBranchMessage.run(branchId, reply.id, next);
+    }
+    db.prepare("UPDATE conversations SET updated_at = ?, revision = ? WHERE id = ?").run(updatedAt, revision, conversationId);
+    return { revision, updatedAt };
+  }).immediate();
+}
+
+/** Takes back a reply that was being written, for one that is going to be written again. */
+export function discardReply(userId: string, conversationId: string, messageId: string, guard?: () => boolean) {
+  db.transaction(() => {
+    const revision = replyTarget(userId, conversationId, guard);
+    db.prepare("DELETE FROM messages WHERE id = ? AND conversation_id = ? AND role = 'assistant'").run(messageId, conversationId);
+    db.prepare("UPDATE conversations SET updated_at = ?, revision = ? WHERE id = ?").run(new Date().toISOString(), revision, conversationId);
+  }).immediate();
+}
+
+/**
+ * Raised by whatever a page's save could undo: messages, branches, the chat's own prompts. Its title, pin and temporary
+ * mark are not in danger, a save keeps the stored ones, so a title that arrives after the reply makes no page stale.
+ */
+export const conversationRevision = (id: string, userId: string) => (db.prepare("SELECT revision FROM conversations WHERE id = ? AND user_id = ?").get(id, userId) as { revision: number } | undefined)?.revision;
 
 async function ensureLegacyConversationsMigrated(userId: string) {
   if (storageMigrationCompleted(legacyMigrationName)) return;
@@ -204,14 +277,17 @@ async function ensureLegacyConversationsMigrated(userId: string) {
   await legacyMigration;
 }
 
+/** Longer than a temporary chat stays open unattended; the page that leaves one deletes it at once. */
+const TEMPORARY_CHAT_HOURS = 12;
+
 /**
- * Removes the caller's temporary chats. A temporary chat only exists so the streaming pipeline has
- * somewhere to write while it runs; leaving one, or abandoning the tab, discards it.
+ * Removes the account's temporary chats that nobody has written in for hours. Another tab or device may still have a
+ * younger one open, so only `all` (the person deletes every chat) takes those too.
  */
-export async function discardTemporaryConversations(userId: string, keepId?: string) {
-  const rows = db.prepare("SELECT id FROM conversations WHERE user_id = ? AND temporary = 1 AND deleted_at IS NULL").all(userId) as Array<{ id: string }>;
-  // A chat still streaming in another tab is not abandoned, so leave it for the next sweep.
-  const doomed = rows.filter((row) => row.id !== keepId && !hasChatDisposal(row.id, userId));
+export async function discardTemporaryConversations(userId: string, { all = false }: { all?: boolean } = {}) {
+  const before = new Date(Date.now() - (all ? 0 : TEMPORARY_CHAT_HOURS * 3600_000)).toISOString();
+  const rows = db.prepare("SELECT id FROM conversations WHERE user_id = ? AND temporary = 1 AND deleted_at IS NULL AND (? OR updated_at < ?)").all(userId, Number(all), before) as Array<{ id: string }>;
+  const doomed = rows.filter(row => !hasChatDisposal(row.id, userId));
   for (const { id } of doomed) await permanentlyDeleteConversation(id, userId, true).catch(() => undefined);
   return doomed.length;
 }
@@ -241,38 +317,59 @@ export async function listConversations(userId: string): Promise<ConversationSum
 
 export async function listManagedConversationIds(userId:string){await ensureLegacyConversationsMigrated(userId);return(db.prepare("SELECT id FROM conversations WHERE user_id=? AND temporary=0 AND id NOT IN (SELECT conversation_id FROM agent_conversations) ORDER BY updated_at DESC").all(userId) as Array<{id:string}>).map(row=>row.id);}
 
-export async function listConversationsPage(userId:string,input:{page?:number;pageSize?:number;query?:string;state?:"all"|"active"|"deleted";inactiveHours?:number}={}){
+const ORDINARY_CHATS = "c.user_id = ? AND c.temporary = 0 AND c.id NOT IN (SELECT conversation_id FROM agent_conversations)";
+type ChatFilter = { query?: string; inactiveHours?: number };
+
+/** The chat manager's filter as a WHERE clause; the search itself has already been done when it is used. */
+async function filteredChats(userId: string, input: ChatFilter, state: "all" | "active" | "deleted", signal?: AbortSignal) {
+  const query = String(input.query || "").trim().slice(0, 200);
+  const inactiveHours = Number.isFinite(input.inactiveHours) && Number(input.inactiveHours) > 0 ? Math.min(24 * 365 * 20, Number(input.inactiveHours)) : 0;
+  let where = ORDINARY_CHATS + (state === "active" ? " AND c.deleted_at IS NULL" : state === "deleted" ? " AND c.deleted_at IS NOT NULL" : "");
+  const args: unknown[] = [userId];
+  if (inactiveHours) { where += " AND c.updated_at <= ?"; args.push(new Date(Date.now() - inactiveHours * 3600_000).toISOString()); }
+  if (query) {
+    const ids: string[] = [], chats = db.prepare(`SELECT c.id, c.title FROM conversations c WHERE ${where}`).all(...args) as Array<{ id: string; title: string }>;
+    const byId = new Set(chats.filter(chat => chat.id.toLowerCase().includes(query.toLowerCase())).map(chat => chat.id));
+    for await (const chat of chatsHolding(chats.filter(item => !byId.has(item.id)), query, signal)) ids.push(chat.id);
+    where += " AND c.id IN (SELECT value FROM json_each(?))"; args.push(JSON.stringify([...byId, ...ids]));
+  }
+  return { where, args, query, inactiveHours };
+}
+
+export async function listConversationsPage(userId: string, input: ChatFilter & { page?: number; pageSize?: number; state?: "all" | "active" | "deleted" } = {}, signal?: AbortSignal) {
   await ensureLegacyConversationsMigrated(userId);
-  const query=String(input.query||"").trim().slice(0,200);const state=input.state==="active"||input.state==="deleted"?input.state:"all";
-  const stateSql=state==="active"?"AND c.deleted_at IS NULL":state==="deleted"?"AND c.deleted_at IS NOT NULL":"";
-  const inactiveHours=Number.isFinite(input.inactiveHours)&&Number(input.inactiveHours)>0?Math.min(24*365*20,Number(input.inactiveHours)):0;
-  const inactiveSql=inactiveHours?"AND c.updated_at <= ?":"";const inactiveArgs=inactiveHours?[new Date(Date.now()-inactiveHours*3600_000).toISOString()]:[];
-  const searchSql=query?"AND (instr(lower(c.id),lower(?))>0 OR instr(lower(c.title),lower(?))>0 OR EXISTS(SELECT 1 FROM branches sb JOIN branch_messages sbm ON sbm.branch_id=sb.id JOIN messages sm ON sm.id=sbm.message_id WHERE sb.conversation_id=c.id AND instr(lower(sm.content),lower(?))>0))":"";
-  const searchArgs=query?[query,query,query]:[];const args=[...inactiveArgs,...searchArgs];const total=(db.prepare(`SELECT COUNT(*) AS total FROM conversations c WHERE c.user_id = ? AND c.temporary = 0 AND c.id NOT IN (SELECT conversation_id FROM agent_conversations) ${stateSql} ${inactiveSql} ${searchSql}`).get(userId,...args) as {total:number}).total;
-  const pageSize=Math.max(1,Math.min(100,Math.floor(input.pageSize||10)));const pageCount=Math.max(1,Math.ceil(total/pageSize));const page=Math.max(1,Math.min(pageCount,Math.floor(input.page||1)));
-  const items=db.prepare(`
-    SELECT c.id,c.title,c.active_branch_id AS activeBranchId,COUNT(b.id) AS branchCount,c.updated_at AS updatedAt,c.deleted_at AS deletedAt
-    FROM conversations c LEFT JOIN branches b ON b.conversation_id=c.id
-    WHERE c.user_id=? AND c.temporary=0 AND c.id NOT IN (SELECT conversation_id FROM agent_conversations) ${stateSql} ${inactiveSql} ${searchSql} GROUP BY c.id
-    ORDER BY c.updated_at DESC,c.id LIMIT ? OFFSET ?
-  `).all(userId,...args,pageSize,(page-1)*pageSize) as Array<ConversationSummary&{deletedAt:string|null}>;
-  return{items:items.map(item=>({...item,deletedAt:item.deletedAt||undefined})),total,page,pageSize,pageCount,query,state,inactiveHours};
+  const state = input.state === "active" || input.state === "deleted" ? input.state : "all";
+  const { where, args, query, inactiveHours } = await filteredChats(userId, input, state, signal);
+  const { total } = db.prepare(`SELECT COUNT(*) AS total FROM conversations c WHERE ${where}`).get(...args) as { total: number };
+  const pageSize = Math.max(1, Math.min(100, Math.floor(input.pageSize || 10))), pageCount = Math.max(1, Math.ceil(total / pageSize));
+  const page = Math.max(1, Math.min(pageCount, Math.floor(input.page || 1)));
+  const items = db.prepare(`
+    SELECT c.id, c.title, c.active_branch_id AS activeBranchId, COUNT(b.id) AS branchCount, c.updated_at AS updatedAt, c.deleted_at AS deletedAt
+    FROM conversations c LEFT JOIN branches b ON b.conversation_id = c.id
+    WHERE ${where} GROUP BY c.id ORDER BY c.updated_at DESC, c.id LIMIT ? OFFSET ?
+  `).all(...args, pageSize, (page - 1) * pageSize) as Array<ConversationSummary & { deletedAt: string | null }>;
+  return { items: items.map(item => ({ ...item, deletedAt: item.deletedAt || undefined })), total, page, pageSize, pageCount, query, state, inactiveHours };
 }
 
 export async function conversationsReferencingUpload(uploadId:string,userId:string){
   await Promise.all([ensureLegacyConversationsMigrated(userId),ensureLegacyUploadsMigrated()]);
   if(!/^[a-zA-Z0-9_-]+$/.test(uploadId))throw new Error("Invalid upload id");
   if(!db.prepare("SELECT 1 FROM uploads WHERE id=? AND user_id=? AND deleted_at IS NULL").get(uploadId,userId))throw Object.assign(new Error("File not found."),{code:"ENOENT"});
-  return db.prepare(`
-    SELECT c.id,c.title,c.active_branch_id AS activeBranchId,COUNT(DISTINCT b.id) AS branchCount,c.updated_at AS updatedAt
+  const rows=db.prepare(`
+    SELECT c.id,c.title,c.active_branch_id AS activeBranchId,COUNT(DISTINCT b.id) AS branchCount,c.updated_at AS updatedAt,c.id IN (SELECT conversation_id FROM agent_conversations) AS agent
     FROM conversations c
     JOIN messages m ON m.conversation_id=c.id
     JOIN message_attachments ma ON ma.message_id=m.id AND ma.upload_id=?
     LEFT JOIN branches b ON b.conversation_id=c.id
     WHERE c.user_id=? AND c.deleted_at IS NULL
     GROUP BY c.id ORDER BY c.updated_at DESC,c.id
-  `).all(uploadId,userId) as ConversationSummary[];
+  `).all(uploadId,userId) as Array<Omit<ConversationSummary,"agent">&{agent:number}>;
+  return rows.map(({agent,...row}):ConversationSummary=>agent?{...row,agent:true}:row);
 }
+
+const isAgentChat = (id: string) => Boolean(db.prepare("SELECT 1 FROM agent_conversations WHERE conversation_id = ?").get(id));
+/** The agent has one chat and no screen to bring it back from the trash. */
+const agentChatKept = () => Object.assign(new Error("에이전트의 채팅에서 쓰고 있어 지울 수 없습니다."), { status: 409 });
 
 export async function deleteConversations(ids:string[],userId:string){
   await ensureLegacyConversationsMigrated(userId);
@@ -292,11 +389,8 @@ export async function deleteConversations(ids:string[],userId:string){
 
 export async function deleteConversationsMatching(userId:string,input:{query?:string;inactiveHours?:number}){
   await ensureLegacyConversationsMigrated(userId);
-  const query=String(input.query||"").trim().slice(0,200);const inactiveHours=Number.isFinite(input.inactiveHours)&&Number(input.inactiveHours)>0?Math.min(24*365*20,Number(input.inactiveHours)):0;
-  const inactiveSql=inactiveHours?"AND c.updated_at <= ?":"";const inactiveArgs=inactiveHours?[new Date(Date.now()-inactiveHours*3600_000).toISOString()]:[];
-  const searchSql=query?"AND (instr(lower(c.id),lower(?))>0 OR instr(lower(c.title),lower(?))>0 OR EXISTS(SELECT 1 FROM branches sb JOIN branch_messages sbm ON sbm.branch_id=sb.id JOIN messages sm ON sm.id=sbm.message_id WHERE sb.conversation_id=c.id AND instr(lower(sm.content),lower(?))>0))":"";
-  const searchArgs=query?[query,query,query]:[];
-  const ids=(db.prepare(`SELECT c.id FROM conversations c WHERE c.user_id=? AND c.temporary=0 AND c.deleted_at IS NULL AND c.id NOT IN (SELECT conversation_id FROM agent_conversations) ${inactiveSql} ${searchSql} ORDER BY c.updated_at`).all(userId,...inactiveArgs,...searchArgs) as Array<{id:string}>).map(row=>row.id);
+  const { where, args } = await filteredChats(userId, input, "active");
+  const ids = (db.prepare(`SELECT c.id FROM conversations c WHERE ${where} ORDER BY c.updated_at`).all(...args) as Array<{ id: string }>).map(row => row.id);
   return ids.length?deleteConversations(ids,userId):[];
 }
 
@@ -309,6 +403,7 @@ export async function deleteReferencedConversationsAndUpload(uploadId:string,con
     if(!db.prepare("SELECT 1 FROM uploads WHERE id=? AND user_id=? AND deleted_at IS NULL").get(uploadId,userId))throw Object.assign(new Error("File not found."),{code:"ENOENT"});
     const referenced=(db.prepare(`SELECT DISTINCT c.id FROM conversations c JOIN messages m ON m.conversation_id=c.id JOIN message_attachments ma ON ma.message_id=m.id WHERE ma.upload_id=? AND c.user_id=? AND c.deleted_at IS NULL ORDER BY c.id`).all(uploadId,userId) as Array<{id:string}>).map(row=>row.id);
     if(referenced.length!==unique.length||referenced.some(id=>!unique.includes(id)))throw new Error("Every active conversation using this file must be selected.");
+    if(referenced.some(isAgentChat))throw agentChatKept();
     if(unique.length){const placeholders=unique.map(()=>"?").join(",");db.prepare(`UPDATE conversations SET deleted_at=? WHERE user_id=? AND deleted_at IS NULL AND id IN (${placeholders})`).run(stamp,userId,...unique);}
     db.prepare("UPDATE uploads SET deleted_at=? WHERE id=? AND user_id=? AND deleted_at IS NULL").run(stamp,uploadId,userId);
     return referenced;
@@ -328,6 +423,7 @@ type ConversationRow = {
   temporary: number;
   deleted_at: string | null;
   system_prompt_overrides?: string | null;
+  revision: number;
 };
 type BranchRow = {
   id: string;
@@ -336,36 +432,6 @@ type BranchRow = {
   forked_from_message_id: string | null;
   created_at: string;
   updated_at: string;
-};
-type MessageRow = {
-  branch_id: string;
-  id: string;
-  revision_group_id: string | null;
-  role: "user" | "assistant";
-  content: string;
-  reasoning: string | null;
-  reasoning_duration_seconds: number | null;
-  input_tokens: number | null;
-  output_tokens: number | null;
-  reasoning_tokens: number | null;
-  total_tokens: number | null;
-  completion_duration_seconds: number | null;
-  time_to_first_token_seconds: number | null;
-  prompt_processing_seconds: number | null;
-  total_duration_seconds: number | null;
-  model_name: string | null;
-  agent_kind: string | null;
-  routed_model: string | null;
-  provider_failures: string | null;
-  context_tokens: number | null;
-  tool_definition_tokens: number | null;
-  context_prefix: string | null;
-  agent_run_id: string | null;
-  scheduled_task: string | null;
-  context_calibration: string | null;
-  tool_events: string | null;
-  steps: string | null;
-  created_at: string;
 };
 type AttachmentRow = {
   message_id: string;
@@ -385,11 +451,10 @@ async function readConversationRecord(id: string, userId: string, includeDeleted
 
   const branchRows = db.prepare("SELECT id, name, parent_branch_id, forked_from_message_id, created_at, updated_at FROM branches WHERE conversation_id = ? ORDER BY position").all(id) as BranchRow[];
   const messageRows = db.prepare(`
-    SELECT bm.branch_id, m.id, m.revision_group_id, m.role, m.content, m.reasoning, m.reasoning_duration_seconds,
-           m.input_tokens, m.output_tokens, m.reasoning_tokens, m.total_tokens, m.completion_duration_seconds, m.time_to_first_token_seconds, m.prompt_processing_seconds, m.total_duration_seconds, m.model_name, m.routed_model, m.provider_failures, m.agent_kind, m.context_prefix, m.agent_run_id, m.scheduled_task, m.context_calibration, m.context_tokens, m.tool_definition_tokens, m.tool_events, m.steps, m.created_at
+    SELECT bm.branch_id, ${MESSAGE_COLUMNS.map(column => `m.${column}`).join(", ")}
     FROM branch_messages bm
-    JOIN messages m ON m.id = bm.message_id
     JOIN branches b ON b.id = bm.branch_id
+    JOIN messages m ON m.id = bm.message_id AND m.conversation_id = b.conversation_id
     WHERE b.conversation_id = ?
     ORDER BY b.position, bm.position
   `).all(id) as MessageRow[];
@@ -414,38 +479,10 @@ async function readConversationRecord(id: string, userId: string, includeDeleted
   }
   const messagesByBranch = new Map<string, StoredMessage[]>();
   for (const row of messageRows) {
-    const values = messagesByBranch.get(row.branch_id) || [];
-    values.push({
-      id: row.id,
-      revisionGroupId: row.revision_group_id ?? undefined,
-      role: row.role,
-      content: row.content,
-      reasoning: row.reasoning ?? undefined,
-      reasoningDurationSeconds: row.reasoning_duration_seconds ?? undefined,
-      inputTokens: row.input_tokens ?? undefined,
-      outputTokens: row.output_tokens ?? undefined,
-      reasoningTokens: row.reasoning_tokens ?? undefined,
-      totalTokens: row.total_tokens ?? undefined,
-      completionDurationSeconds: row.completion_duration_seconds ?? undefined,
-      contextTokens: row.context_tokens ?? undefined,
-      toolDefinitionTokens: row.tool_definition_tokens ?? undefined,
-      timeToFirstTokenSeconds: row.time_to_first_token_seconds ?? undefined,
-      promptProcessingSeconds: row.prompt_processing_seconds ?? undefined,
-      totalDurationSeconds: row.total_duration_seconds ?? undefined,
-      modelName: row.model_name ?? undefined,
-      agentKind: row.agent_kind === "notice" || row.agent_kind === "context" ? row.agent_kind : undefined,
-      contextPrefix: row.context_prefix ?? undefined,
-      agentRunId: row.agent_run_id ?? undefined,
-      scheduledTask: parseScheduledTask(row.scheduled_task),
-      contextCalibration: parseCalibration(row.context_calibration),
-      routedModel: row.routed_model ?? undefined,
-      providerFailures: parseProviderFailures(row.provider_failures),
-      toolEvents: row.tool_events ? JSON.parse(row.tool_events) : undefined,
-      steps: row.steps ? JSON.parse(row.steps) : undefined,
-      attachments: attachments.get(row.id),
-      createdAt: row.created_at,
-    });
-    messagesByBranch.set(row.branch_id, values);
+    const branchId = String(row.branch_id), message = rowToMessage(row), files = attachments.get(message.id);
+    const values = messagesByBranch.get(branchId);
+    if (files) message.attachments = files;
+    if (values) values.push(message); else messagesByBranch.set(branchId, [message]);
   }
   const branches: ChatBranch[] = branchRows.map((row) => ({
     id: row.id,
@@ -468,26 +505,27 @@ async function readConversationRecord(id: string, userId: string, includeDeleted
     createdAt: conversation.created_at,
     updatedAt: conversation.updated_at,
   });
-  return{...parsed,...(conversation.deleted_at?{deletedAt:conversation.deleted_at}:{})};
+  return { ...parsed, revision: conversation.revision, ...(conversation.deleted_at ? { deletedAt: conversation.deleted_at } : {}) };
 }
 
 export async function readConversation(id:string,userId:string):Promise<Conversation|null>{return readConversationRecord(id,userId,false);}
 export async function readManagedConversation(id:string,userId:string){return readConversationRecord(id,userId,true);}
 
-export async function writeConversation(input: unknown, userId: string, guard?: () => boolean): Promise<Conversation> {
+/** Saves a whole chat. The reply carries its new revision, which the next save from a page has to bring back. */
+export async function writeConversation(input: unknown, userId: string, guard?: () => boolean, client?: SaveOptions["client"]): Promise<Conversation> {
   await Promise.all([ensureLegacyConversationsMigrated(userId), ensureLegacyUploadsMigrated()]);
-  const parsed = conversationSchema.parse(input);
-  const attachmentIds = parsed.branches.flatMap((branch) => branch.messages.flatMap((message) => message.attachments?.map((attachment) => attachment.id) || []));
-  for (const uploadId of new Set(attachmentIds)) {
-    if (!db.prepare("SELECT 1 FROM uploads WHERE id = ? AND user_id = ? AND deleted_at IS NULL").get(uploadId, userId)) throw new Error("Conversation contains an inaccessible attachment.");
-  }
-  storeConversation(parsed, userId, guard);
-  return parsed;
+  const parsed: Conversation = conversationSchema.parse(input);
+  assertOwnAttachments(parsed.branches.flatMap(branch => branch.messages), userId);
+  const revision = storeConversation(parsed, userId, { guard, client });
+  return { ...parsed, revision };
 }
 
 export async function deleteConversation(id: string, userId: string) {
   await ensureLegacyConversationsMigrated(userId);
   if (!/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("Invalid conversation id");
+  if (isAgentChat(id)) throw agentChatKept();
+  // A temporary chat has no place in the trash: leaving it is the end of it.
+  if (isTemporaryConversation(id, userId)) return permanentlyDeleteConversation(id, userId, true);
   const result=db.prepare("UPDATE conversations SET deleted_at = ? WHERE id = ? AND user_id = ? AND deleted_at IS NULL").run(new Date().toISOString(),id,userId);
   if(!result.changes)throw Object.assign(new Error("Conversation not found."),{code:"ENOENT"});
   discardChatJobs(userId, id);
@@ -517,7 +555,7 @@ export async function permanentlyDeleteConversation(id:string,userId:string,allo
   })();
   discardChatJobs(userId, id);
   requestLmfSessionSweep();void disposeConversationTools(userId,[id]);
-  await Promise.all(orphanedIds.map((uploadId) => deleteUploadFiles(uploadId)));
+  await deleteUploadFiles(orphanedIds);
 }
 
 export async function restoreConversation(id:string,userId:string){
@@ -526,17 +564,33 @@ export async function restoreConversation(id:string,userId:string){
   if(!result.changes)throw Object.assign(new Error("Deleted conversation not found."),{code:"ENOENT"});
 }
 
-export async function purgeExpiredConversations(userId:string,retentionDays:number){
-  const cutoff=new Date(Date.now()-Math.max(1,Math.min(60,Math.floor(retentionDays)))*86400_000).toISOString();
-  const ids=(db.prepare("SELECT id FROM conversations WHERE user_id=? AND deleted_at IS NOT NULL AND deleted_at<=? ORDER BY deleted_at").all(userId,cutoff) as Array<{id:string}>).map(row=>row.id);
-  for(const id of ids)await permanentlyDeleteConversation(id,userId);
-  return ids.length;
+/**
+ * Removes for good what has been in the trash too long, and the oldest of it, chats and files alike, while the trash
+ * holds more than the account's trash quota.
+ */
+export async function purgeTrash(userId: string, retentionDays: number) {
+  const cutoff = new Date(Date.now() - Math.max(1, Math.min(60, Math.floor(retentionDays))) * 86400_000).toISOString();
+  const counted = countedDeletedChatBytes(userId) > 0;
+  const items = db.prepare(`
+    SELECT c.id, 1 AS chat, c.deleted_at, COALESCE(s.bytes, 0) AS bytes, 0 AS referenced FROM conversations c LEFT JOIN conversation_sizes s ON s.conversation_id = c.id WHERE c.user_id = ? AND c.deleted_at IS NOT NULL
+    UNION ALL SELECT u.id, 0, u.deleted_at, u.size, EXISTS (SELECT 1 FROM message_attachments WHERE upload_id = u.id) FROM uploads u WHERE u.user_id = ? AND u.deleted_at IS NOT NULL
+    ORDER BY 3, 1
+  `).all(userId, userId) as Array<{ id: string; chat: number; deleted_at: string; bytes: number; referenced: number }>;
+  const size = (item: typeof items[number]) => item.chat && !counted ? 0 : item.bytes;
+  let excess = items.reduce((sum, item) => sum + size(item), 0) - trashQuotaBytes(userId), removed = 0;
+  for (const item of items) {
+    // A file of a deleted chat goes after that chat; files as such are purgeDeletedUploads' work.
+    if (item.referenced || item.deleted_at > cutoff && (excess <= 0 || !size(item))) continue;
+    excess -= size(item);
+    if (item.chat) { await permanentlyDeleteConversation(item.id, userId); removed += 1; }
+  }
+  return removed + await purgeDeletedUploads(userId, retentionDays, countedDeletedChatBytes(userId));
 }
 
 export async function deleteAllConversations(userId: string) {
   const conversations = await listConversations(userId);
   for (const conversation of conversations) await deleteConversation(conversation.id, userId);
-  await discardTemporaryConversations(userId);
+  await discardTemporaryConversations(userId, { all: true });
   return conversations.length;
 }
 
@@ -553,7 +607,7 @@ function storedPrompts(value: string) {
 export function setConversationSystemPrompts(id: string, userId: string, overrides: unknown) {
   const prompts = readSystemPromptOverrides(overrides);
   if (Object.values(prompts).some(presets => Object.values(presets).some(prompt => prompt.length > MAX_SYSTEM_PROMPT_OVERRIDE_LENGTH))) return false;
-  return db.prepare("UPDATE conversations SET system_prompt_overrides = ? WHERE id = ? AND user_id = ? AND deleted_at IS NULL").run(JSON.stringify(prompts), id, userId).changes > 0;
+  return db.prepare("UPDATE conversations SET system_prompt_overrides = ?, revision = revision + 1 WHERE id = ? AND user_id = ? AND deleted_at IS NULL").run(JSON.stringify(prompts), id, userId).changes > 0;
 }
 
 /** Pins a saved chat to the top of the history list, or unpins it. */
@@ -561,42 +615,22 @@ export function setConversationPinned(id: string, userId: string, pinned: boolea
   return db.prepare("UPDATE conversations SET pinned_at = ? WHERE id = ? AND user_id = ? AND temporary = 0 AND deleted_at IS NULL").run(pinned ? new Date().toISOString() : null, id, userId).changes > 0;
 }
 
-export async function searchConversations(userId: string, query: string) {
+const MAX_SEARCH_RESULTS = 100;
+/** Every branch that holds the query (or whose chat's title does), the newest chats first. */
+export async function searchConversations(userId: string, input: string, signal?: AbortSignal) {
   await ensureLegacyConversationsMigrated(userId);
-  const needle = query.trim().slice(0, 200).toLocaleLowerCase();
-  if (!needle) return [];
-  const rows = db.prepare(`SELECT c.id, c.title, c.active_branch_id AS activeBranchId, b.id AS branchId, b.name AS branchName, m.content
-    FROM conversations c JOIN branches b ON b.conversation_id = c.id JOIN branch_messages bm ON bm.branch_id = b.id JOIN messages m ON m.id = bm.message_id
-    WHERE c.user_id = ? AND c.temporary = 0 AND c.deleted_at IS NULL AND c.id NOT IN (SELECT conversation_id FROM agent_conversations) ORDER BY c.updated_at DESC, b.position, bm.position`).all(userId) as Array<{id:string;title:string;activeBranchId:string;branchId:string;branchName:string;content:string}>;
-  const seen = new Set<string>();
-  return rows.filter(row => { const key = row.id + ":" + row.branchId; if (seen.has(key) || !(row.content.toLocaleLowerCase().includes(needle) || row.title.toLocaleLowerCase().includes(needle))) return false; seen.add(key); return true; }).slice(0, 100).map(row => { const at = row.content.toLocaleLowerCase().indexOf(needle); return {...row, content: row.content.slice(Math.max(0, at - 60), Math.max(0, at - 60) + 240), otherBranch: row.branchId !== row.activeBranchId}; });
-}
-
-function parseProviderFailures(value: string | null): ProviderFailure[] | undefined {
-  if (!value) return undefined;
-  try {
-    const parsed = JSON.parse(value);
-    if (!Array.isArray(parsed)) return undefined;
-    const items = parsed.flatMap((item): ProviderFailure[] => item && typeof item.provider === "string" && typeof item.error === "string"
-      ? [{ provider: item.provider, label: typeof item.label === "string" ? item.label : item.provider, ...(typeof item.model === "string" ? { model: item.model } : {}), error: item.error, auth: item.auth === true, ...(item.rateLimited === true ? { rateLimited: true } : {}) }] : []);
-    return items.length ? items : undefined;
-  } catch { return undefined; }
-}
-
-function parseScheduledTask(value: string | null): StoredMessage["scheduledTask"] {
-  if (!value) return undefined;
-  try {
-    const parsed = JSON.parse(value) as Record<string, unknown>;
-    if (typeof parsed.id !== "string" || typeof parsed.title !== "string") return undefined;
-    return { id: parsed.id, title: parsed.title, ...(typeof parsed.runId === "string" ? { runId: parsed.runId } : {}), ...(parsed.mode === "wake" || parsed.mode === "prompt" ? { mode: parsed.mode } : {}) };
-  } catch { return undefined; }
-}
-
-function parseCalibration(value: string | null) {
-  if (!value) return undefined;
-  try {
-    const parsed = JSON.parse(value) as { real?: unknown; estimated?: unknown; counted?: unknown };
-    const real = Number(parsed.real), estimated = Number(parsed.estimated), counted = Number(parsed.counted);
-    return [real, estimated, counted].every(item => Number.isFinite(item) && item >= 0) ? { real, estimated, counted } : undefined;
-  } catch { return undefined; }
+  const query = input.trim().slice(0, 200);
+  if (!query) return [];
+  type Chat = { id: string; title: string; activeBranchId: string };
+  const chats = db.prepare(`SELECT c.id, c.title, c.active_branch_id AS activeBranchId FROM conversations c WHERE ${ORDINARY_CHATS} AND c.deleted_at IS NULL ORDER BY c.updated_at DESC`).all(userId) as Chat[];
+  const forms = searchForms(query), first = (condition: string) => `(SELECT m.content FROM branch_messages bm JOIN messages m ON m.id = bm.message_id WHERE bm.branch_id = b.id ${condition} ORDER BY bm.position LIMIT 1)`;
+  const branches = db.prepare(`SELECT b.id AS branchId, b.name AS branchName, ${first(`AND ${holdsForm("m.content", forms)}`)} AS hit, ${first("")} AS opening FROM branches b WHERE b.conversation_id = ? ORDER BY b.position`);
+  const results = [];
+  for await (const chat of chatsHolding(chats, query, signal)) {
+    const rows = branches.all(...forms, chat.id) as Array<{ branchId: string; branchName: string; hit: string | null; opening: string | null }>;
+    const titled = rows.every(row => row.hit === null);
+    for (const { branchId, branchName, hit, opening } of rows) if (hit !== null || titled && opening !== null) results.push({ ...chat, branchId, branchName, content: excerptAround(hit ?? opening ?? "", query).text, otherBranch: branchId !== chat.activeBranchId });
+    if (results.length >= MAX_SEARCH_RESULTS) break;
+  }
+  return results.slice(0, MAX_SEARCH_RESULTS);
 }

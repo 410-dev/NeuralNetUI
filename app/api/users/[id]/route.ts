@@ -5,7 +5,7 @@ import {
   updateManagedUser,
 } from "@/lib/auth";
 import { readConfig } from "@/lib/config";
-import { purgeDeletedUploads } from "@/lib/uploads";
+import { purgeTrash } from "@/lib/conversations";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -17,7 +17,7 @@ export async function PATCH(request: Request, context: Context) {
     const actor = requireAdmin(request);
     const { id } = await context.params;
     const config=await readConfig();updateManagedUser(actor,id,await request.json(),{storage:config.userStorageSettings.defaultQuotaBytes,trash:config.userStorageSettings.defaultTrashQuotaBytes});
-    await purgeDeletedUploads(id,config.userStorageSettings.trashRetentionDays);
+    await purgeTrash(id,config.userStorageSettings.trashRetentionDays);
     return Response.json({ updated:true });
   } catch (error) {
     return authErrorResponse(error);

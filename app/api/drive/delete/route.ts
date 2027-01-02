@@ -1,7 +1,7 @@
 import { requireUser } from "@/lib/auth";
 import { readConfig } from "@/lib/config";
 import { deleteDriveItems } from "@/lib/drive";
-import { purgeDeletedUploads } from "@/lib/uploads";
+import { purgeTrash } from "@/lib/conversations";
 import { driveErrorResponse, idList } from "../respond";
 
 export const runtime = "nodejs";
@@ -12,7 +12,7 @@ export async function POST(request: Request) {
   try {
     const user = requireUser(request), body = await request.json();
     const deleted = await deleteDriveItems(user.id, { fileIds: idList(body.fileIds), folderIds: idList(body.folderIds) });
-    await purgeDeletedUploads(user.id, (await readConfig()).userStorageSettings.trashRetentionDays);
+    await purgeTrash(user.id, (await readConfig()).userStorageSettings.trashRetentionDays);
     return Response.json(deleted);
   } catch (error) { return driveErrorResponse(error); }
 }

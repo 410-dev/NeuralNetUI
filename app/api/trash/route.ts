@@ -1,8 +1,8 @@
 import { AuthError, authErrorResponse, requireUser } from "@/lib/auth";
 import { readConfig } from "@/lib/config";
-import { listConversationsPage, purgeExpiredConversations, restoreConversation } from "@/lib/conversations";
+import { listConversationsPage, purgeTrash, restoreConversation } from "@/lib/conversations";
 import { policiesFor } from "@/lib/policies";
-import { purgeDeletedUploads, restoreUpload, storagePage } from "@/lib/uploads";
+import { restoreUpload, storagePage } from "@/lib/uploads";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -16,7 +16,7 @@ async function allowed(request: Request) {
 export async function GET(request: Request) {
   try {
     const { user, days } = await allowed(request), query = new URL(request.url).searchParams, page = Number(query.get("page") || 1);
-    await purgeExpiredConversations(user.id, days); await purgeDeletedUploads(user.id, days);
+    await purgeTrash(user.id, days);
     if (query.get("kind") === "chats") { const result = await listConversationsPage(user.id, { page, pageSize: 12, state: "deleted" }); return Response.json({ items: result.items, page: result.page, pageCount: result.pageCount, total: result.total, retentionDays: days }); }
     const result = await storagePage(user.id, { page, pageSize: 12, state: "deleted" });
     return Response.json({ items: result.files, page: result.page, pageCount: result.pageCount, total: result.total, retentionDays: days });

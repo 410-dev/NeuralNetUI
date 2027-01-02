@@ -100,10 +100,12 @@ const rowOf = (conversationId: string) => db.prepare("SELECT switches, prompts, 
 
 function keep(userId: string, conversationId: string, column: keyof PersonalRow, value: unknown) {
   if (!db.prepare("SELECT 1 FROM conversations WHERE id = ? AND user_id = ?").get(conversationId, userId)) return false;
-  db.prepare("DELETE FROM conversation_personal WHERE conversation_id NOT IN (SELECT id FROM conversations)").run();
   db.prepare(`INSERT INTO conversation_personal(conversation_id, ${column}) VALUES (?, ?) ON CONFLICT(conversation_id) DO UPDATE SET ${column} = excluded.${column}`).run(conversationId, value === undefined ? null : JSON.stringify(value));
   return true;
 }
+
+/** Rows of chats that are gone (deleted with their account, for instance); part of the hourly maintenance. */
+export const removeOrphanedPersonal = () => db.prepare("DELETE FROM conversation_personal WHERE conversation_id NOT IN (SELECT id FROM conversations)").run().changes;
 
 export const ownsConversation = (userId: string, conversationId: string) => Boolean(db.prepare("SELECT 1 FROM conversations WHERE id = ? AND user_id = ? AND deleted_at IS NULL").get(conversationId, userId));
 
@@ -156,10 +158,10 @@ export function restorePersonalRows(userId: string, rows: { user_memories: Rows;
   for (const row of rows.user_memories) if (typeof row.id === "string" && typeof row.content === "string" && row.content.trim())
     db.prepare("INSERT INTO user_memories(id, user_id, content, created_at, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(user_id, id) DO UPDATE SET content = excluded.content, updated_at = excluded.updated_at")
       .run(row.id.slice(0, 64), userId, row.content.slice(0, MAX_MEMORY_LENGTH), String(row.created_at || stamp), String(row.updated_at || stamp));
-  for (const id of ownConversations) db.prepare("DELETE FROM conversation_personal WHERE conversation_id = ?").run(id);
+  const forget = db.prepare("DELETE FROM conversation_personal WHERE conversation_id = ?"), insert = db.prepare("INSERT OR REPLACE INTO conversation_personal(conversation_id, switches, prompts) VALUES (?, ?, ?)");
+  for (const id of ownConversations) forget.run(id);
   for (const row of rows.conversation_personal) if (ownConversations.has(row.conversation_id)) {
     const switches = parsed(row.switches ? String(row.switches) : null), prompts = readPromptRecords(parsed(row.prompts ? String(row.prompts) : null));
-    if (switches) keep(userId, String(row.conversation_id), "switches", normalizePersonalSwitches(switches));
-    if (prompts.length) keep(userId, String(row.conversation_id), "prompts", prompts);
+    if (switches || prompts.length) insert.run(row.conversation_id, switches ? JSON.stringify(normalizePersonalSwitches(switches)) : null, prompts.length ? JSON.stringify(prompts) : null);
   }
 }

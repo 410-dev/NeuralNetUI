@@ -1,5 +1,6 @@
 import { connectionForModel } from "./connection-drivers";
 import { canUseModel } from "./config";
+import { chatsHolding, excerptAround, holdsForm, searchForms } from "./conversation-search";
 import { readConversation } from "./conversations";
 import { db } from "./database";
 import { estimateTokens } from "./harness";
@@ -17,24 +18,23 @@ const ORDINARY = "c.user_id = ? AND c.temporary = 0 AND c.deleted_at IS NULL AND
 const MAX_TERMS = 6, MAX_RESULTS = 20;
 
 function excerpt(text: string, term: string) {
-  const at = Math.max(0, text.toLowerCase().indexOf(term) - 60), part = text.slice(at, at + 200).replace(/\s+/g, " ").trim();
-  return `${at > 0 ? "…" : ""}${part}${at + 200 < text.length ? "…" : ""}`;
+  const { start, text: part } = excerptAround(text, term, 60, 200);
+  return `${start > 0 ? "…" : ""}${part.replace(/\s+/g, " ").trim()}${start + 200 < text.length ? "…" : ""}`;
 }
 
-export function searchPastChats(userId: string, currentId: string, input: { query?: string; limit?: number }) {
+export async function searchPastChats(userId: string, currentId: string, input: { query?: string; limit?: number }, signal?: AbortSignal) {
   const limit = Math.max(1, Math.min(MAX_RESULTS, Math.floor(Number(input.limit)) || 8));
   const terms = [...new Set(String(input.query || "").toLowerCase().split(/\s+/).filter(Boolean))].slice(0, MAX_TERMS);
   type Row = { id: string; title: string; updatedAt: string };
   if (!terms.length) return { chats: (db.prepare(`SELECT c.id, c.title, c.updated_at AS updatedAt FROM conversations c WHERE ${ORDINARY} AND c.id <> ? ORDER BY c.updated_at DESC LIMIT ?`).all(userId, currentId, limit) as Row[]).map(row => ({ chat_id: row.id, title: row.title, updated_at: row.updatedAt })) };
   const found = new Map<string, Row & { hits: string[] }>();
-  const search = db.prepare(`SELECT c.id, c.title, c.updated_at AS updatedAt FROM conversations c WHERE ${ORDINARY} AND c.id <> ?
-    AND (instr(lower(c.title), ?) > 0 OR EXISTS (SELECT 1 FROM messages m WHERE m.conversation_id = c.id AND instr(lower(m.content), ?) > 0))`);
-  for (const term of terms) for (const row of search.all(userId, currentId, term, term) as Row[]) { const known = found.get(row.id); if (known) known.hits.push(term); else found.set(row.id, { ...row, hits: [term] }); }
-  const line = db.prepare("SELECT content FROM messages WHERE conversation_id = ? AND instr(lower(content), ?) > 0 ORDER BY created_at DESC LIMIT 1");
+  const all = db.prepare(`SELECT c.id, c.title, c.updated_at AS updatedAt FROM conversations c WHERE ${ORDINARY} AND c.id <> ?`).all(userId, currentId) as Row[];
+  for (const term of terms) for await (const row of chatsHolding(all, term, signal)) { const known = found.get(row.id); if (known) known.hits.push(term); else found.set(row.id, { ...row, hits: [term] }); }
+  const line = (id: string, term: string) => { const forms = searchForms(term); return db.prepare(`SELECT content FROM messages WHERE conversation_id = ? AND ${holdsForm("content", forms)} ORDER BY created_at DESC LIMIT 1`).get(id, ...forms); };
   // Chats with more of the words first, then the newest.
   const best = [...found.values()].sort((left, right) => right.hits.length - left.hits.length || right.updatedAt.localeCompare(left.updatedAt));
   return { total: best.length, chats: best.slice(0, limit).map(row => {
-    const term = [...row.hits].sort((left, right) => right.length - left.length)[0], match = line.get(row.id, term) as { content: string } | undefined;
+    const term = [...row.hits].sort((left, right) => right.length - left.length)[0], match = line(row.id, term) as { content: string } | undefined;
     return { chat_id: row.id, title: row.title, updated_at: row.updatedAt, ...(match ? { excerpt: excerpt(match.content, term) } : {}) };
   }) };
 }

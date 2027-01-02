@@ -86,7 +86,9 @@ export function sniffRasterMimeType(buffer: Buffer) {
   if (buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return "image/jpeg";
   if (["GIF87a", "GIF89a"].includes(buffer.subarray(0, 6).toString("ascii"))) return "image/gif";
   if (buffer.subarray(0, 4).toString("ascii") === "RIFF" && buffer.subarray(8, 12).toString("ascii") === "WEBP") return "image/webp";
-  if (buffer.subarray(4, 8).toString("ascii") === "ftyp" && /^(avif|avis)$/.test(buffer.subarray(8, 12).toString("ascii"))) return "image/avif";
+  // An AVIF file starts with the length of its first box. Without that check any text with "ftypavif" in it would do.
+  const box = buffer.length >= 16 ? buffer.readUInt32BE(0) : 0;
+  if (box >= 16 && box <= 1024 && box % 4 === 0 && buffer.subarray(4, 8).toString("ascii") === "ftyp" && /^(avif|avis)$/.test(buffer.subarray(8, 12).toString("ascii"))) return "image/avif";
   return undefined;
 }
 
@@ -111,7 +113,17 @@ function pythonInterpreter() {
   return process.env.NEURAL_CHAT_PYTHON || (existsSync(virtualEnvPython) ? virtualEnvPython : "python3");
 }
 
-async function runPdfProcessor(filePath: string, settings: ToolSettings, renderDirectory?: string, signal?: AbortSignal): Promise<PdfExtraction> {
+/** Each helper may use a gigabyte (scripts/process-pdf.py), so only two run at once; the time limit starts with the turn. */
+const MAX_PDF_HELPERS = 2;
+let pdfHelpers = 0;
+const waitingForHelper: Array<() => void> = [];
+async function runPdfProcessor(...args: Parameters<typeof startPdfProcessor>) {
+  if (pdfHelpers >= MAX_PDF_HELPERS) await new Promise<void>(resolve => waitingForHelper.push(resolve)); else pdfHelpers += 1;
+  // A finished helper hands its place to the next in line, or gives it back.
+  try { return await startPdfProcessor(...args); } finally { const next = waitingForHelper.shift(); if (next) next(); else pdfHelpers -= 1; }
+}
+
+async function startPdfProcessor(filePath: string, settings: ToolSettings, renderDirectory?: string, signal?: AbortSignal): Promise<PdfExtraction> {
   signal?.throwIfAborted();
   const script = path.join(process.cwd(), "scripts", "process-pdf.py");
   const args = [script, filePath, "--max-pages", String(settings.pdfPageLimit), "--max-chars", String(settings.pdfTextCharacterLimit)];
@@ -147,22 +159,31 @@ export async function extractPdf(filePath: string, settings: ToolSettings, signa
   return runPdfProcessor(filePath, settings, undefined, signal);
 }
 
-export async function cleanupTemporaryDocuments(settings: ToolSettings) {
-  const tempRoot = os.tmpdir(); const cutoff = Date.now() - settings.temporaryFileTtlMinutes * 60 * 1_000;
+/** Working folders this app makes in the system's temporary folder, by what follows "neural-". */
+const DOCUMENT_FOLDERS = ["chat-download", "chat-pdf"];
+/** Left behind only by a crash: unpacked backups, exports and downloads on their way into storage. */
+const WORK_FOLDERS = [...DOCUMENT_FOLDERS, "backup", "restore", "upload", "chat-export", "chat-url-import"];
+/** Nothing works in such a folder this long. Another NeuralNetUI on this computer may share the temporary folder. */
+const WORK_FOLDER_HOURS = 12;
+
+async function removeWorkFolders(names: readonly string[], before: number) {
+  const tempRoot = os.tmpdir(), own = process.getuid?.();
+  const pattern = new RegExp(`^neural-(?:${names.join("|")})-[A-Za-z0-9]{6}$`);
   let entries: import("node:fs").Dirent[] = [];
   try { entries = await fs.readdir(tempRoot, { withFileTypes: true }); } catch { return 0; }
-  const candidates = entries.filter((entry) => entry.isDirectory() && (entry.name.startsWith("neural-chat-download-") || entry.name.startsWith("neural-chat-pdf-")));
   let removed = 0;
-  for (const entry of candidates) {
+  for (const entry of entries) if (entry.isDirectory() && pattern.test(entry.name)) {
     const target = path.join(tempRoot, entry.name);
     try {
-      const metadata = await fs.stat(target);
-      if (metadata.mtimeMs >= cutoff) continue;
+      const metadata = await fs.lstat(target);
+      if (metadata.mtimeMs >= before || own !== undefined && metadata.uid !== own) continue;
       await fs.rm(target, { recursive: true, force: true }); removed += 1;
     } catch { /* Another request or the OS may already have removed it. */ }
   }
   return removed;
 }
+export const cleanupTemporaryDocuments = (settings: ToolSettings) => removeWorkFolders(DOCUMENT_FOLDERS, Date.now() - settings.temporaryFileTtlMinutes * 60 * 1_000);
+export const cleanupWorkFolders = (now = Date.now()) => removeWorkFolders(WORK_FOLDERS, now - WORK_FOLDER_HOURS * 3600_000);
 
 export async function pdfModelContent(filePath: string, label: string, settings: ToolSettings, cached?: PdfExtraction, signal?: AbortSignal): Promise<{ result: Record<string, unknown>; content: ModelContentPart[] }> {
   signal?.throwIfAborted();
@@ -176,9 +197,10 @@ export async function pdfModelContent(filePath: string, label: string, settings:
     }
     const description = `[PDF: ${label}; ${extraction.pageCount} page(s); processed ${extraction.processedPages}${extraction.truncated ? "; truncated by configured limits" : ""}]`;
     const content: ModelContentPart[] = [{ type: "text", text: extraction.text.trim() ? `${description}\n\n${extraction.text}` : `${description}\nNo extractable text was found. Review the rendered page images.` }];
-    for (const rendered of extraction.renderedPages) {
-      const image = await fs.readFile(rendered.path, signal ? { signal } : undefined);
-      content.push({ type: "image_url", image_url: { url: `data:${rendered.mimeType};base64,${image.toString("base64")}` } });
+    for (const rendered of workDir ? extraction.renderedPages : []) {
+      // Only pictures this run has drawn into its own folder.
+      const image = await fs.readFile(path.join(workDir!, path.basename(rendered.path)), signal ? { signal } : undefined);
+      content.push({ type: "image_url", image_url: { url: `data:image/jpeg;base64,${image.toString("base64")}` } });
     }
     return {
       result: {
