@@ -2,8 +2,8 @@ import { db } from "./database.ts";
 
 const bytes = (sql: string, ...args: unknown[]) => (db.prepare(sql).get(...args) as { bytes: number }).bytes;
 const CHATS = "SELECT COALESCE(SUM(s.bytes), 0) AS bytes FROM conversations c JOIN conversation_sizes s ON s.conversation_id = c.id WHERE c.user_id = ?";
-/** Bytes an account's own chats take (not the deleted ones). */
-export const chatBytes = (userId: string) => bytes(`${CHATS} AND c.deleted_at IS NULL`, userId);
+/** Bytes an account's own chats take: not the deleted ones, nor the agent's work, which the person cannot see or delete (it is cleared by age). */
+export const chatBytes = (userId: string) => bytes(`${CHATS} AND c.deleted_at IS NULL AND c.id NOT IN (SELECT conversation_id FROM agent_conversations WHERE kind = 'sub')`, userId);
 export const deletedChatBytes = (userId: string) => bytes(`${CHATS} AND c.deleted_at IS NOT NULL`, userId);
 /** Whether chats count toward the storage quota (Settings > Policies; on unless switched off). */
 export const chatsCount = () => (db.prepare("SELECT json_extract(value, '$.policies.chatsCountTowardStorage') AS counted FROM app_config WHERE id = 1").get() as { counted: number | null } | undefined)?.counted !== 0;

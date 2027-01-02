@@ -61,3 +61,46 @@ test("a lost connection and an abort end what was running", async () => {
   await assert.rejects(text, /gone/);
   await assert.rejects(link.fetch("/mcp"), /not connected/);
 });
+
+test("a computer that sends more than its credit loses the connection instead of filling the memory", async () => {
+  const { link, on, answer } = pair();
+  on(() => undefined);
+  const pending = link.fetch("/files");
+  answer(FRAME.HEAD, 1, json({ status: 200, headers: {} }));
+  for (let index = 0; index < 16; index++) answer(FRAME.DATA, 1, new Uint8Array(65_536));
+  assert.throws(() => answer(FRAME.DATA, 1, new Uint8Array(1)), /more than it was allowed/);
+  // What the reader takes is allowed again.
+  const reader = (await pending).body!.getReader();
+  let taken = 0; while (taken < WINDOW_BYTES) taken += (await reader.read()).value!.length;
+  const next = pair(); next.on(() => undefined);
+  const second = next.link.fetch("/files"); next.answer(FRAME.HEAD, 1, json({ status: 200, headers: {} }));
+  const other = (await second).body!.getReader();
+  for (let round = 0; round < 40; round++) { next.answer(FRAME.DATA, 1, new Uint8Array(65_536)); assert.equal((await other.read()).value!.length, 65_536); }
+});
+
+test("many tiny frames arrive whole and in order", async () => {
+  const { link, on, answer } = pair();
+  on(() => undefined);
+  const pending = link.fetch("/files");
+  answer(FRAME.HEAD, 1, json({ status: 200, headers: {} }));
+  const sent = Buffer.from(Array.from({ length: 50_000 }, (_, index) => index % 251));
+  for (const byte of sent) answer(FRAME.DATA, 1, Uint8Array.of(byte));
+  answer(FRAME.END, 1);
+  assert.ok(Buffer.from(await (await pending).arrayBuffer()).equals(sent));
+});
+
+test("an answer that cannot be one fails the request", async () => {
+  for (const head of [{ status: 600, headers: {} }, { status: 200, headers: { "bad name": "x" } }]) {
+    const { link, sent, on, answer } = pair();
+    on(({ type, stream }) => { if (type === FRAME.END) answer(FRAME.HEAD, stream, json(head)); });
+    await assert.rejects(link.fetch("/mcp"), /could not be used/);
+    assert.ok(sent.some(frame => frame.type === FRAME.RESET));
+    assert.equal(link.streams.size, 0);
+  }
+});
+
+test("reports about the computer are taken at a steady pace, whatever it sends", () => {
+  const seen: unknown[] = [], link = new ComputerLink(() => undefined, info => seen.push(info));
+  for (let index = 0; index < 1000; index++) link.receive(encodeFrame(FRAME.INFO, 0, json({ index })));
+  assert.deepEqual(seen, [{ index: 0 }]);
+});

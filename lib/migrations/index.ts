@@ -3,6 +3,7 @@ import { chatRevision } from "./053-chat-revision.ts";
 import { uploadPurpose } from "./054-upload-purpose.ts";
 import { customModels } from "./055-custom-models.ts";
 import { contextWindows } from "./056-context-windows.ts";
+import { agentRuns } from "./057-agent-runs.ts";
 
 /**
  * Schema changes from version 53 on, one file each, applied once in order inside a transaction. Versions 1 to 52 stay in
@@ -12,7 +13,7 @@ import { contextWindows } from "./056-context-windows.ts";
  */
 export type Migration = { version: number; name: string; up: (connection: Database.Database) => void };
 
-const MIGRATIONS: Migration[] = [chatRevision, uploadPurpose, customModels, contextWindows];
+const MIGRATIONS: Migration[] = [chatRevision, uploadPurpose, customModels, contextWindows, agentRuns];
 
 export function runMigrations(connection: Database.Database, migrations: Migration[] = MIGRATIONS) {
   const applied = connection.prepare("SELECT 1 FROM schema_migrations WHERE version = ?");

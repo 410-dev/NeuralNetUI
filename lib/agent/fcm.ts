@@ -1,5 +1,5 @@
 import { createSign } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { dataDir } from "../database";
 
@@ -23,19 +23,27 @@ function parseAccount(text: string): ServiceAccount {
   return parsed as ServiceAccount;
 }
 
-let account: { value?: ServiceAccount; source?: "upload" | "file"; checked: number } = { checked: 0 };
+/** Which files are there right now, and which version of them. */
+const keyFiles = () => [uploadedPath(), hostPath()].map(file => {
+  try { const { ino, size, mtimeMs } = statSync(/* turbopackIgnore: true */ file); return `${ino}:${size}:${mtimeMs}`; } catch { return ""; }
+}).join("|");
+
+let account: { value?: ServiceAccount; source?: "upload" | "file"; files?: string } = {};
+/**
+ * Read again whenever a file changed. The build holds two copies of this module (the routes, and the clocks that send
+ * most notifications), so telling only this copy about a new key would leave the other one signing in with the old.
+ */
 function serviceAccount(): ServiceAccount | undefined {
-  // Re-read at most once a minute so a key put in place by the host is picked up without a restart.
-  if (account.value || Date.now() - account.checked < 60_000) return account.value;
-  account = { checked: Date.now() };
+  const files = keyFiles();
+  if (account.files === files) return account.value;
+  account = { files }; token = undefined;
   for (const [file, source] of [[uploadedPath(), "upload"], [hostPath(), "file"]] as const) {
     if (!existsSync(/* turbopackIgnore: true */ file)) continue;
-    try { account = { value: parseAccount(readFileSync(/* turbopackIgnore: true */ file, "utf8")), source, checked: Date.now() }; break; }
+    try { account = { value: parseAccount(readFileSync(/* turbopackIgnore: true */ file, "utf8")), source, files }; break; }
     catch (error) { console.warn(`Firebase credentials in ${file} could not be used`, error instanceof Error ? error.message : error); }
   }
   return account.value;
 }
-function forget() { account = { checked: 0 }; token = undefined; }
 
 export type FirebaseStatus = { configured: boolean; source?: "upload" | "file"; projectId?: string; clientEmail?: string; hostFile: boolean };
 export function firebaseStatus(): FirebaseStatus {
@@ -53,11 +61,10 @@ export async function saveFirebaseCredentials(text: string) {
   chmodSync(/* turbopackIgnore: true */ path.dirname(file), 0o700);
   writeFileSync(/* turbopackIgnore: true */ `${file}.tmp`, text, { mode: 0o600 });
   renameSync(/* turbopackIgnore: true */ `${file}.tmp`, file);
-  forget();
   return firebaseStatus();
 }
 
-export function removeUploadedFirebaseCredentials() { rmSync(/* turbopackIgnore: true */ uploadedPath(), { force: true }); forget(); return firebaseStatus(); }
+export function removeUploadedFirebaseCredentials() { rmSync(/* turbopackIgnore: true */ uploadedPath(), { force: true }); return firebaseStatus(); }
 
 export function fcmConfigured() { return Boolean(serviceAccount()); }
 
@@ -66,8 +73,10 @@ const base64url = (input: string | Buffer) => Buffer.from(input).toString("base6
 let token: { value: string; expires: number } | undefined;
 async function accessToken(sa: ServiceAccount) {
   if (token && token.expires - 60_000 > Date.now()) return token.value;
-  token = await signIn(sa);
-  return token.value;
+  const fresh = await signIn(sa);
+  // The key may have been replaced while Google answered: a token of the old one is not kept.
+  if (serviceAccount() === sa) token = fresh;
+  return fresh.value;
 }
 
 async function signIn(sa: ServiceAccount) {

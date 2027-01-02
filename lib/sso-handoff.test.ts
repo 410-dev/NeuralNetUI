@@ -49,5 +49,6 @@ test("leaving an SSO server ends the sign-ins it opened, except the one that lea
   const mine = session(root); session(kim); auth.createSession(kim, request("/"));
   const response = await systemRoute.POST(request("/api/system/sso", { method: "POST", body: { action: "disconnect" }, cookie: mine }));
   assert.equal(response.status, 200);
-  assert.deepEqual(db.prepare("SELECT user_id AS user, COUNT(*) AS count FROM sessions GROUP BY user_id ORDER BY count").all(), [{ user: root, count: 1 }, { user: kim, count: 1 }]);
+  const left = (user: string) => (db.prepare("SELECT COUNT(*) AS count FROM sessions WHERE user_id = ?").get(user) as { count: number }).count;
+  assert.deepEqual([left(root), left(kim)], [1, 1]);
 });

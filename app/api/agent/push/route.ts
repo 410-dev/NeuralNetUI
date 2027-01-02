@@ -1,17 +1,19 @@
 import { authErrorResponse, requireUser } from "@/lib/auth";
-import { hasNativePushToken, hasPushSubscription, pushDeviceCount, pushToUser, rememberPushSubject, removeNativePushToken, removePushSubscription, saveNativePushToken, savePushSubscription, vapidPublicKey } from "@/lib/agent/push";
+import { hasNativePushToken, hasPushSubscription, listPushDevices, pushDeviceCount, pushToUser, rememberPushSubject, removeNativePushToken, removePushDevices, removePushSubscription, saveNativePushToken, savePushSubscription, vapidPublicKey } from "@/lib/agent/push";
 import { fcmConfigured, firebaseProjectId } from "@/lib/agent/fcm";
 import { publicOrigin } from "@/lib/vm-installer";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
+/** `endpoint` or `nativeToken` names the asking device; `list=1` adds every device of the account. */
 export async function GET(request: Request) {
   try {
     const user = requireUser(request); const params = new URL(request.url).searchParams;
     const endpoint = params.get("endpoint"), nativeToken = params.get("nativeToken");
     return Response.json({ publicKey: vapidPublicKey(), devices: pushDeviceCount(user.id), nativeAvailable: fcmConfigured(), nativeProjectId: firebaseProjectId(),
-      ...(endpoint ? { registered: hasPushSubscription(user.id, endpoint) } : nativeToken ? { registered: hasNativePushToken(user.id, nativeToken) } : {}) });
+      ...(endpoint ? { registered: hasPushSubscription(user.id, endpoint) } : nativeToken ? { registered: hasNativePushToken(user.id, nativeToken) } : {}),
+      ...(params.get("list") === "1" ? { deviceList: listPushDevices(user.id, endpoint ?? nativeToken ?? undefined) } : {}) });
   } catch (error) { return authErrorResponse(error); }
 }
 
@@ -33,15 +35,18 @@ export async function POST(request: Request) {
       return Response.json({ subscribed: true, devices: pushDeviceCount(user.id), nativeAvailable: fcmConfigured(), nativeProjectId: firebaseProjectId() });
     }
     savePushSubscription(user.id, body, request.headers.get("user-agent") || undefined);
-    rememberPushSubject(publicOrigin(request));
+    rememberPushSubject(publicOrigin(request), user.role === "superadmin");
     return Response.json({ subscribed: true, devices: pushDeviceCount(user.id) });
   } catch (error) { return authErrorResponse(error); }
 }
 
+/** Body: this device's `endpoint` or `nativeToken`, the `deviceId` of one in the list, or `{ all: true }`. */
 export async function DELETE(request: Request) {
   try {
-    const user = requireUser(request); const body = await request.json().catch(() => ({})) as { endpoint?: unknown; nativeToken?: unknown };
-    if (typeof body.nativeToken === "string") removeNativePushToken(user.id, body.nativeToken); else removePushSubscription(user.id, String(body.endpoint || ""));
+    const user = requireUser(request); const body = await request.json().catch(() => ({})) as { endpoint?: unknown; nativeToken?: unknown; deviceId?: unknown; all?: unknown };
+    if (body.all === true) removePushDevices(user.id, "all");
+    else if (typeof body.deviceId === "string") removePushDevices(user.id, { id: body.deviceId });
+    else if (typeof body.nativeToken === "string") removeNativePushToken(user.id, body.nativeToken); else removePushSubscription(user.id, String(body.endpoint || ""));
     return Response.json({ devices: pushDeviceCount(user.id) });
   }
   catch (error) { return authErrorResponse(error); }

@@ -1,4 +1,6 @@
+import { createHash } from "node:crypto";
 import { Agent } from "node:https";
+import { isIP } from "node:net";
 import webpush from "web-push";
 import { db } from "../database";
 import { assertOutboundUrl, guardedLookup } from "../net/outbound";
@@ -23,9 +25,18 @@ function vapidKeys(): Keys {
 
 export function vapidPublicKey() { return vapidKeys().publicKey; }
 
-/** Push services (Apple's in particular) want a reachable contact: this NeuralNetUI's https address, saved when a device subscribes. */
-export function rememberPushSubject(origin: string) {
-  if (!/^https:\/\//.test(origin)) return;
+/** A name push services can look up: not this machine, the local network or a bare address. */
+const publicHost = (host: string) => host.includes(".") && !isIP(host) && !/\.(localhost|local|lan|internal|home|test|invalid|example|arpa)$/i.test(host);
+
+/**
+ * Push services (Apple's in particular) want a reachable contact: this NeuralNetUI's https address, as seen when a device
+ * subscribes. One value signs everybody's notifications and the address comes from the request, so an ordinary account
+ * only fills it in while there is none that could work; the superadmin's own registration may correct it.
+ */
+export function rememberPushSubject(origin: string, trusted: boolean) {
+  const works = (value: string | undefined) => { try { const url = new URL(value ?? ""); return url.protocol === "https:" && publicHost(url.hostname); } catch { return false; } };
+  const saved = (db.prepare("SELECT value FROM app_secrets WHERE name = 'vapid_subject'").get() as { value: string } | undefined)?.value;
+  if (!works(origin) || saved === origin || (!trusted && works(saved))) return;
   db.prepare("INSERT INTO app_secrets(name, value, created_at) VALUES ('vapid_subject', ?, ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value").run(origin, new Date().toISOString());
 }
 function pushSubject() {
@@ -69,6 +80,30 @@ export function pushDeviceCount(userId: string) {
   const web = (db.prepare("SELECT COUNT(*) AS n FROM push_subscriptions WHERE user_id = ?").get(userId) as { n: number }).n;
   const native = (db.prepare("SELECT COUNT(*) AS n FROM native_push_tokens WHERE user_id = ?").get(userId) as { n: number }).n;
   return web + native;
+}
+
+/** One registered device, as the person can recognize it. The endpoint and the token stay here: who has them can send. */
+export type PushDevice = { id: string; kind: "browser" | "android" | "ios"; userAgent?: string; service?: string; createdAt: string; lastUsedAt?: string; current: boolean };
+type DeviceRow = { address: string; platform: string | null; user_agent: string | null; created_at: string; last_used_at: string | null };
+const deviceId = (address: string) => createHash("sha256").update(address).digest("hex").slice(0, 24);
+const deviceRows = (userId: string) => [
+  ...db.prepare("SELECT endpoint AS address, NULL AS platform, user_agent, created_at, last_used_at FROM push_subscriptions WHERE user_id = ?").all(userId),
+  ...db.prepare("SELECT token AS address, platform, user_agent, created_at, last_used_at FROM native_push_tokens WHERE user_id = ?").all(userId),
+] as DeviceRow[];
+
+/** `current`: the endpoint or token of the device that asks. */
+export function listPushDevices(userId: string, current?: string): PushDevice[] {
+  return deviceRows(userId).map(row => ({
+    id: deviceId(row.address), kind: row.platform === "ios" ? "ios" as const : row.platform ? "android" as const : "browser" as const, userAgent: row.user_agent ?? undefined,
+    ...(row.platform ? {} : { service: new URL(row.address).host }), createdAt: row.created_at, lastUsedAt: row.last_used_at ?? undefined, current: row.address === current,
+  })).sort((a, b) => Number(b.current) - Number(a.current) || (b.lastUsedAt ?? b.createdAt).localeCompare(a.lastUsedAt ?? a.createdAt));
+}
+
+/** Removes one device by the id of the list, or every device of the account. */
+export function removePushDevices(userId: string, which: { id: string } | "all") {
+  const gone = deviceRows(userId).filter(row => which === "all" || deviceId(row.address) === which.id);
+  for (const row of gone) if (row.platform) removeNativePushToken(userId, row.address); else removePushSubscription(userId, row.address);
+  return gone.length;
 }
 
 /** `urgent` interrupts the person (sound, heads-up); otherwise the notification waits quietly where they will see it. */

@@ -26,7 +26,7 @@ export type Computer = { id: string; name: string; kind: ComputerKind; online: b
 export type ComputerUsage = { server_version: string; cpu: { percent: number | null; cores: number }; memory: { used: number; total: number }; disk: { used: number; total: number }; tabs: number | null; tab_kind: "tabs" | "sessions" };
 
 /** The version of vm-agent/neuralnetui_vm.py that this NeuralNetUI hands out; a computer with an older one needs an update. */
-export const VM_SERVER_VERSION = "1.5.0";
+export const VM_SERVER_VERSION = "1.6.0";
 export function outdatedComputer(version: string | undefined) {
   if (!version) return false; // it has not told us yet
   const [have, want] = [version, VM_SERVER_VERSION].map(value => value.split(".").map(part => Number.parseInt(part, 10) || 0));

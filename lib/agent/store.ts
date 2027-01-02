@@ -3,7 +3,9 @@ import { forgetMemorySnapshots } from "../memory-snapshots.ts";
 import { db } from "../database.ts";
 import { normalizeToolState, type StorageFolder, type ToolState } from "../tools/state.ts";
 import { normalizeLevels, type ToolLevels } from "../tools/levels.ts";
+import { addressesIn } from "./addresses.ts";
 import type { AgentToolRules } from "./policy.ts";
+import type { StoredMessage } from "../types.ts";
 import { nextOccurrence, normalizeRule, shortestGapMinutes, upcomingOccurrences, validTimeZone, type ScheduleRule } from "../schedules/rules.ts";
 
 /** Everything the person sets in the agent's own settings dialog, plus what the agent screen last used. */
@@ -72,13 +74,19 @@ export type AgentRunStatus = "queued" | "running" | "waiting" | "needs_input" | 
 export type AgentRunStep = { title: string; at: string };
 /** What a run waiting for the person asked, with the answers it suggested (shown as buttons). */
 export type AgentRunQuestion = { text: string; options?: string[] };
+/**
+ * What a scheduled run may use, as its task said when the run was queued. The run keeps this copy: changing or deleting
+ * the task must not hand a waiting run, or a later reply in its thread, more than the person gave that task.
+ * addresses: the web addresses in the task's own text, without the notes its runs leave.
+ */
+export type AgentRunLimits = Pick<AgentSchedule, "modelId" | "reasoningPresetId" | "tools" | "toolLevels" | "storageFolder"> & { addresses?: string[] };
 export type AgentRun = { id: string; userId: string; conversationId?: string; kind: "task" | "heartbeat" | "schedule"; scheduleId?: string; title: string; instructions: string; report: "always" | "if_needed"; status: AgentRunStatus; result?: string; error?: string; createdAt: string; startedAt?: string; finishedAt?: string;
   /** The model that did the work, and the tokens its requests used (input includes cache reads), once the run ends. */
   modelName?: string; inputTokens?: number; outputTokens?: number;
   /** One line on where the task stands, from set_progress. */
   summary?: string; steps?: AgentRunStep[]; question?: AgentRunQuestion;
   /** When the person marked the finished task as done (reviewed); a reply reopens it. */
-  acknowledgedAt?: string; updatedAt?: string };
+  acknowledgedAt?: string; updatedAt?: string; limits?: AgentRunLimits };
 
 const now = () => new Date().toISOString();
 const optional = <T>(value: T | null | undefined) => value ?? undefined;
@@ -96,7 +104,7 @@ export function normalizeAgentSettings(value: unknown): AgentSettings {
   }
   return {
     enabled: raw.enabled !== false,
-    modelId: text(raw.modelId, 500), aliasBaseModelId: text(raw.aliasBaseModelId, 500), reasoningPresetId: text(raw.reasoningPresetId, 500),
+    modelId: text(raw.modelId, 500) || undefined, aliasBaseModelId: text(raw.aliasBaseModelId, 500) || undefined, reasoningPresetId: text(raw.reasoningPresetId, 500) || undefined,
     subagentModelId: text(raw.subagentModelId, 500) || undefined,
     heartbeatMinutes: bounded(raw.heartbeatMinutes, 1, 10080, DEFAULT_AGENT_SETTINGS.heartbeatMinutes),
     instructions: text(raw.instructions, 20_000) ?? "",
@@ -131,6 +139,15 @@ export function createAgentProfile(userId: string, conversationId: string, setti
   return readAgentProfile(userId)!;
 }
 
+/** The agent gets another main chat (its own was deleted, or a restored backup did not have it). */
+export function setAgentMainConversation(userId: string, conversationId: string) {
+  db.transaction(() => {
+    db.prepare("DELETE FROM agent_conversations WHERE user_id = ? AND kind = 'main'").run(userId);
+    db.prepare("UPDATE agent_profiles SET conversation_id = ?, updated_at = ? WHERE user_id = ?").run(conversationId, now(), userId);
+    registerAgentConversation(userId, conversationId, "main");
+  })();
+}
+
 export function saveAgentSettings(userId: string, settings: AgentSettings) {
   db.prepare("UPDATE agent_profiles SET settings = ?, updated_at = ? WHERE user_id = ?").run(JSON.stringify(normalizeAgentSettings(settings)), now(), userId);
 }
@@ -146,6 +163,31 @@ export function registerAgentConversation(userId: string, conversationId: string
 export function agentConversation(conversationId: string): { userId: string; kind: "main" | "sub"; runId?: string } | undefined {
   const row = db.prepare("SELECT user_id, kind, run_id FROM agent_conversations WHERE conversation_id = ?").get(conversationId) as { user_id: string; kind: "main" | "sub"; run_id: string | null } | undefined;
   return row ? { userId: row.user_id, kind: row.kind, runId: optional(row.run_id) } : undefined;
+}
+
+// ---------------------------------------------------------------- messages waiting for the main chat
+/**
+ * What arrives for the agent's chat (the person's messages, results, reminders) is stored before anyone is told it was
+ * accepted, and stays here until it is in the chat: a restart in between loses nothing.
+ */
+export type InboxEntry = { seq: number; message: StoredMessage };
+
+export function addToInbox(userId: string, message: StoredMessage) {
+  db.prepare("INSERT INTO agent_inbox(user_id, message, created_at) VALUES (?, ?, ?)").run(userId, JSON.stringify(message), now());
+}
+
+export function readInbox(userId: string): InboxEntry[] {
+  const rows = db.prepare("SELECT seq, message FROM agent_inbox WHERE user_id = ? ORDER BY seq").all(userId) as Array<{ seq: number; message: string }>;
+  return rows.map(row => ({ seq: row.seq, message: JSON.parse(row.message) as StoredMessage }));
+}
+
+/** Called inside the transaction that writes these messages into the chat. */
+export function clearInbox(userId: string, upTo: number) {
+  db.prepare("DELETE FROM agent_inbox WHERE user_id = ? AND seq <= ?").run(userId, upTo);
+}
+
+export function inboxAccounts(): string[] {
+  return (db.prepare("SELECT DISTINCT user_id AS userId FROM agent_inbox").all() as Array<{ userId: string }>).map(row => row.userId);
 }
 
 // ---------------------------------------------------------------- workboard items
@@ -343,6 +385,12 @@ export function updateAgentSchedule(userId: string, id: string, input: AgentSche
 
 export function removeAgentSchedule(userId: string, id: string) {
   return db.transaction(() => {
+    const task = getAgentSchedule(userId, id);
+    if (!task) return false;
+    // Runs made before runs kept their own limits take them now: a later reply in their thread still needs them.
+    db.prepare("UPDATE agent_runs SET limits = ? WHERE schedule_id = ? AND user_id = ? AND limits IS NULL").run(JSON.stringify(scheduleLimits(task)), id, userId);
+    db.prepare("UPDATE agent_runs SET status = 'cancelled', error = ?, finished_at = ?, acknowledged_at = ?, updated_at = ? WHERE schedule_id = ? AND user_id = ? AND status = 'queued'")
+      .run("The task was deleted.", now(), now(), now(), id, userId);
     db.prepare("DELETE FROM schedule_runs WHERE schedule_id = ? AND user_id = ?").run(id, userId);
     return db.prepare("DELETE FROM agent_schedules WHERE id = ? AND user_id = ?").run(id, userId).changes > 0;
   })();
@@ -351,6 +399,24 @@ export function removeAgentSchedule(userId: string, id: string) {
 /** Schedules due now, across every account. */
 export function dueAgentSchedules(at = new Date()): Array<AgentSchedule & { userId: string }> {
   return (db.prepare("SELECT * FROM agent_schedules WHERE enabled = 1 AND next_run_at IS NOT NULL AND next_run_at <= ? ORDER BY next_run_at LIMIT 200").all(at.toISOString()) as Array<ScheduleRow & { user_id: string }>).map(row => ({ ...schedule(row), userId: row.user_id }));
+}
+
+/** What a scheduled task's runs may use, copied onto each run when it is queued. */
+export function scheduleLimits(task: AgentSchedule): AgentRunLimits {
+  const { modelId, reasoningPresetId, tools, toolLevels, storageFolder } = task;
+  return { modelId, reasoningPresetId, tools, toolLevels, storageFolder, addresses: addressesIn([task.instructions, task.runCondition, task.stopCondition].filter(Boolean).join("\n")) };
+}
+
+/** Lets a repeating task's due slot pass without a run (its previous run is not done), not counting it as one of its runs. */
+export function skipAgentSlot(id: string, at: number, due?: string): boolean {
+  const row = db.prepare("SELECT * FROM agent_schedules WHERE id = ? AND enabled = 1 AND next_run_at = ?").get(id, due ?? null) as ScheduleRow | undefined;
+  const rule = row && ruleOf(row);
+  if (!row || !rule || row.kind === "once") return false;
+  const next = nextOccurrence(rule, at, validTimeZone(row.time_zone), rule.type === "interval" ? Date.parse(row.next_run_at!) : undefined);
+  const ended: ScheduleEndReason | undefined = next === undefined ? "done" : row.ends_at && next > Date.parse(row.ends_at) ? "ends_at" : undefined;
+  if (ended) endAgentSchedule((row as ScheduleRow & { user_id: string }).user_id, id, ended);
+  else db.prepare("UPDATE agent_schedules SET next_run_at = ?, defer_count = 0, updated_at = ? WHERE id = ?").run(new Date(next!).toISOString(), now(), id);
+  return true;
 }
 
 /**
@@ -390,10 +456,23 @@ export function recordScheduleOutcome(id: string, outcome: { status: ScheduleRun
 
 // ---------------------------------------------------------------- subagent runs
 type RunRow = { id: string; user_id: string; conversation_id: string | null; kind: AgentRun["kind"]; schedule_id: string | null; title: string; instructions: string; report: AgentRun["report"]; status: AgentRunStatus; result: string | null; error: string | null; created_at: string; started_at: string | null; finished_at: string | null; model_name?: string | null; input_tokens?: number | null; output_tokens?: number | null;
-  summary?: string | null; steps?: string | null; question?: string | null; acknowledged_at?: string | null; updated_at?: string | null };
+  summary?: string | null; steps?: string | null; question?: string | null; acknowledged_at?: string | null; updated_at?: string | null; limits?: string | null };
 const parsed = <T>(value: string | null | undefined): T | undefined => { if (!value) return undefined; try { return JSON.parse(value) as T; } catch { return undefined; } };
 const run = (row: RunRow): AgentRun => ({ id: row.id, userId: row.user_id, conversationId: optional(row.conversation_id), kind: row.kind, scheduleId: optional(row.schedule_id), title: row.title, instructions: row.instructions, report: row.report, status: row.status, result: optional(row.result), error: optional(row.error), createdAt: row.created_at, startedAt: optional(row.started_at), finishedAt: optional(row.finished_at), modelName: optional(row.model_name ?? null), inputTokens: optional(row.input_tokens ?? null), outputTokens: optional(row.output_tokens ?? null),
-  summary: optional(row.summary ?? null), steps: parsed<AgentRunStep[]>(row.steps), question: parsed<AgentRunQuestion>(row.question), acknowledgedAt: optional(row.acknowledged_at ?? null), updatedAt: optional(row.updated_at ?? null) ?? row.finished_at ?? row.started_at ?? row.created_at });
+  summary: optional(row.summary ?? null), steps: parsed<AgentRunStep[]>(row.steps), question: parsed<AgentRunQuestion>(row.question), acknowledgedAt: optional(row.acknowledged_at ?? null), updatedAt: optional(row.updated_at ?? null) ?? row.finished_at ?? row.started_at ?? row.created_at, limits: parsedLimits(row.limits) });
+function parsedLimits(value: string | null | undefined): AgentRunLimits | undefined {
+  const saved = parsed<AgentRunLimits>(value);
+  if (!saved) return undefined;
+  return { ...saved, ...(saved.toolLevels ? { toolLevels: normalizeLevels(saved.toolLevels) } : {}), ...(saved.storageFolder ? { storageFolder: cleanFolder(saved.storageFolder) } : {}) };
+}
+
+/** What a run may use; undefined when that is not known any more (an old run whose task is gone), which is not "everything". */
+export function limitsOfRun(run: AgentRun): AgentRunLimits | undefined {
+  if (run.kind !== "schedule") return {};
+  if (run.limits) return run.limits;
+  const task = run.scheduleId ? getAgentSchedule(run.userId, run.scheduleId) : undefined;
+  return task && scheduleLimits(task);
+}
 
 /** Runs an account started within the last hour, and runs not yet finished: limits against a model that keeps spawning work. */
 export function agentRunLoad(userId: string, at = Date.now()) {
@@ -403,11 +482,11 @@ export function agentRunLoad(userId: string, at = Date.now()) {
 }
 export const AGENT_RUN_LIMITS = { perHour: 60, open: 20 };
 
-export function createAgentRun(userId: string, input: { kind: AgentRun["kind"]; title: string; instructions: string; report?: AgentRun["report"]; scheduleId?: string }): AgentRun {
+export function createAgentRun(userId: string, input: { kind: AgentRun["kind"]; title: string; instructions: string; report?: AgentRun["report"]; scheduleId?: string; limits?: AgentRunLimits }): AgentRun {
   const id = randomUUID();
   const stamp = now();
-  db.prepare("INSERT INTO agent_runs(id, user_id, kind, schedule_id, title, instructions, report, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)")
-    .run(id, userId, input.kind, input.scheduleId ?? null, input.title.trim().slice(0, 200) || "Task", input.instructions.slice(0, 40_000), input.report ?? "if_needed", stamp, stamp);
+  db.prepare("INSERT INTO agent_runs(id, user_id, kind, schedule_id, title, instructions, report, status, created_at, updated_at, limits) VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)")
+    .run(id, userId, input.kind, input.scheduleId ?? null, input.title.trim().slice(0, 200) || "Task", input.instructions.slice(0, 40_000), input.report ?? "if_needed", stamp, stamp, input.limits ? JSON.stringify(input.limits) : null);
   return getAgentRun(userId, id)!;
 }
 
@@ -452,8 +531,21 @@ export function listAgentBoardRuns(userId: string, limit = 80): AgentRun[] {
     ORDER BY COALESCE(updated_at, created_at) DESC LIMIT ?`).all(userId, Math.min(200, limit)) as RunRow[]).map(run);
 }
 
-export function queuedAgentRuns(): AgentRun[] {
-  return (db.prepare("SELECT * FROM agent_runs WHERE status = 'queued' ORDER BY created_at LIMIT 500").all() as RunRow[]).map(run);
+/** The oldest queued runs of each account, accounts taking turns: one account's backlog does not hide another's run. */
+export function queuedAgentRuns(perAccount = AGENT_RUN_LIMITS.open): AgentRun[] {
+  return (db.prepare(`SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY created_at, id) AS turn FROM agent_runs WHERE status = 'queued')
+    WHERE turn <= ? ORDER BY turn, created_at LIMIT 2000`).all(perAccount) as RunRow[]).map(run);
+}
+
+/** Whether a run of the same series (the periodic check, or one scheduled task) is still queued, working or waiting for approval. */
+export function seriesRunOpen(userId: string, series: { kind: "heartbeat" } | { kind: "schedule"; scheduleId: string }) {
+  const statement = db.prepare(`SELECT 1 FROM agent_runs WHERE user_id = ? AND status IN ('queued', 'running', 'waiting') AND kind = ? ${series.kind === "schedule" ? "AND schedule_id = ?" : ""} LIMIT 1`);
+  return Boolean(series.kind === "schedule" ? statement.get(userId, series.kind, series.scheduleId) : statement.get(userId, series.kind));
+}
+
+/** Runs that have waited for an approval since before `before`. */
+export function runsWaitingSince(before: string): AgentRun[] {
+  return (db.prepare("SELECT * FROM agent_runs WHERE status = 'waiting' AND COALESCE(updated_at, created_at) <= ?").all(before) as RunRow[]).map(run);
 }
 
 /**
@@ -464,8 +556,13 @@ export function claimAgentRun(id: string, startedAt = now()) {
   return db.prepare("UPDATE agent_runs SET status = 'running', started_at = ?, updated_at = ? WHERE id = ? AND status = 'queued'").run(startedAt, startedAt, id).changes === 1;
 }
 
-export function runningAgentRunCount(userId: string) {
-  return (db.prepare("SELECT COUNT(*) AS n FROM agent_runs WHERE user_id = ? AND status = 'running'").get(userId) as { n: number }).n;
+/** Takes a run that is not working for continuing it with the person's reply. Of two replies at once, one gets it. */
+export function claimRunForReply(id: string) {
+  return db.prepare("UPDATE agent_runs SET status = 'running', updated_at = ? WHERE id = ? AND status IN ('needs_input', 'completed', 'failed', 'cancelled')").run(now(), id).changes === 1;
+}
+
+export function runningAgentRunIds(): string[] {
+  return (db.prepare("SELECT id FROM agent_runs WHERE status = 'running'").all() as Array<{ id: string }>).map(row => row.id);
 }
 
 type Nullable<T> = { [K in keyof T]?: T[K] | null };
@@ -489,8 +586,39 @@ export function addAgentRunStep(id: string, title: string, summary?: string) {
 }
 
 /** Runs left running when the server stopped cannot resume; they are marked failed at start. */
-export function failInterruptedAgentRuns(message: string) {
-  return db.prepare("UPDATE agent_runs SET status = 'failed', error = ?, finished_at = ? WHERE status IN ('running', 'waiting')").run(message, now()).changes;
+export function failInterruptedAgentRuns(message: string): AgentRun[] {
+  return db.transaction(() => {
+    const cut = (db.prepare("SELECT * FROM agent_runs WHERE status IN ('running', 'waiting')").all() as RunRow[]).map(run);
+    db.prepare("UPDATE agent_runs SET status = 'failed', error = ?, finished_at = ?, updated_at = ? WHERE status IN ('running', 'waiting')").run(message, now(), now());
+    return cut;
+  })();
+}
+
+/** How long the transcript of a finished run is kept, and how many per account; the run's own record (its result) stays. */
+export const TRANSCRIPT_RETENTION = { days: 90, unseenDays: 180, perAccount: 2000 };
+
+/**
+ * Chats of finished runs that may be cleared: older than the retention, or beyond the newest ones of the account (those
+ * at least a day old). A chat several runs shared counts by its latest run; one with an open run stays, and a task the
+ * person has not looked at yet stays longer.
+ */
+export function clearableTranscripts(limit = 50, at = Date.now()): Array<{ userId: string; conversationId: string }> {
+  const ago = (days: number) => new Date(at - days * 86_400_000).toISOString();
+  return db.prepare(`SELECT userId, conversationId FROM (
+      SELECT *, ROW_NUMBER() OVER (PARTITION BY userId ORDER BY last DESC) AS place FROM (
+        SELECT r.user_id AS userId, r.conversation_id AS conversationId, MAX(COALESCE(r.finished_at, r.updated_at, r.created_at)) AS last,
+          MAX(r.status NOT IN ('completed', 'failed', 'cancelled')) AS open, MAX(r.acknowledged_at IS NULL) AS unseen
+        FROM agent_runs r JOIN agent_conversations c ON c.conversation_id = r.conversation_id AND c.kind = 'sub' GROUP BY r.user_id, r.conversation_id))
+    WHERE open = 0 AND ((last < ? AND unseen = 0) OR last < ? OR (place > ? AND last < ?)) LIMIT ?`)
+    .all(ago(TRANSCRIPT_RETENTION.days), ago(TRANSCRIPT_RETENTION.unseenDays), TRANSCRIPT_RETENTION.perAccount, ago(1), limit) as Array<{ userId: string; conversationId: string }>;
+}
+
+/** After a transcript was deleted: its runs no longer point at it. */
+export function forgetTranscript(conversationId: string) {
+  db.transaction(() => {
+    db.prepare("UPDATE agent_runs SET conversation_id = NULL WHERE conversation_id = ?").run(conversationId);
+    db.prepare("DELETE FROM agent_conversations WHERE conversation_id = ? AND kind = 'sub'").run(conversationId);
+  })();
 }
 
 /** Tasks whose last run was cut off by the restart no longer say "running"; one whose run is still queued will run. */

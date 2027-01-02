@@ -44,11 +44,9 @@ export function agentClock(date: Date, timeZone: string | undefined) {
   try { return format(timeZone || "UTC"); } catch { return format("UTC"); }
 }
 
-/** The time line the system puts in front of a main-chat message, for the model only. */
-export function agentClockLine(kind: "sent" | "returned", date: Date, settings: { timeZone?: string; language?: "ko" | "en" }) {
-  const time = agentClock(date, settings.timeZone);
-  if (settings.language === "en") return kind === "sent" ? `Current time: ${time}` : `Subagent finished and returned at: ${time}`;
-  return kind === "sent" ? `현재 시각: ${time}` : `서브에이전트 종료 및 반환 시각: ${time}`;
+/** The time line the system puts in front of the person's message in the main chat, for the model only. */
+export function agentClockLine(date: Date, settings: { timeZone?: string; language?: "ko" | "en" }) {
+  return `${settings.language === "en" ? "Current time" : "현재 시각"}: ${agentClock(date, settings.timeZone)}`;
 }
 
 /** Where the main agent's instructions go in the subagent task template. */

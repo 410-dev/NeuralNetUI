@@ -168,15 +168,31 @@ function windowMatcher(rule: Extract<ScheduleRule, { type: "interval" }>): Match
   };
 }
 
-/** The first whole minute strictly after `after` that the matcher accepts, within about two years. */
-function nextMatch(matcher: Matcher, after: number, timeZone: string, inclusive = false): number | undefined {
+/** Whether the clock showed this same local time once before: the hour that comes twice when daylight saving ends. */
+function repeatedTime(at: number, parts: Parts, timeZone: string) {
+  return [30, 60, 120].some(shift => {
+    const earlier = localParts(at - shift * MINUTE, timeZone);
+    return earlier.day === parts.day && earlier.hour === parts.hour && earlier.minute === parts.minute;
+  });
+}
+
+/**
+ * The first whole minute strictly after `after` that the matcher accepts, within about two years. `inclusive` takes
+ * `after` itself too; `once` leaves out the second pass of a repeated hour.
+ */
+function nextMatch(matcher: Matcher, after: number, timeZone: string, { inclusive = false, once = false } = {}): number | undefined {
   let at = Math.floor(after / MINUTE) * MINUTE + (inclusive && after % MINUTE === 0 ? 0 : MINUTE);
   const limit = after + 2 * 366 * 24 * 60 * MINUTE;
   for (let guard = 0; guard < 200_000 && at <= limit; guard++) {
     const parts = localParts(at, timeZone);
-    if (!matcher.day(parts)) { at += Math.max(1, 24 * 60 - (parts.hour * 60 + parts.minute)) * MINUTE; continue; }
+    if (!matcher.day(parts)) {
+      // A day can be an hour shorter than the clock suggests, so the jump stops an hour early and the rest is looked at again.
+      const left = 24 * 60 - (parts.hour * 60 + parts.minute);
+      at += (left > 60 ? left - 60 : left) * MINUTE;
+      continue;
+    }
     if (!matcher.hour(parts)) { at += Math.max(1, 60 - parts.minute) * MINUTE; continue; }
-    if (!matcher.minute(parts)) { at += MINUTE; continue; }
+    if (!matcher.minute(parts) || (once && repeatedTime(at, parts, timeZone))) { at += MINUTE; continue; }
     return at;
   }
   return undefined;
@@ -188,13 +204,17 @@ function nextMatch(matcher: Matcher, after: number, timeZone: string, inclusive 
  */
 export function nextOccurrence(rule: ScheduleRule, after: number, timeZone: string, previous?: number): number | undefined {
   const zone = validTimeZone(timeZone);
-  if (rule.type === "cron") return nextMatch(cronMatcher(parseCron(rule.expr)), after, zone);
-  if (rule.type === "calendar") return nextMatch(calendarMatcher(rule), after, zone);
+  if (rule.type === "cron") {
+    const fields = parseCron(rule.expr);
+    // Work for every hour of the day goes on through a repeated hour; work for certain hours runs once.
+    return nextMatch(cronMatcher(fields), after, zone, { once: fields.hours.size < 24 });
+  }
+  if (rule.type === "calendar") return nextMatch(calendarMatcher(rule), after, zone, { once: true });
   const step = rule.minutes * MINUTE;
   let candidate = previous !== undefined && Number.isFinite(previous) ? previous : after;
   if (candidate <= after) candidate += Math.ceil((after - candidate + 1) / step) * step;
   if (!rule.window && !rule.days?.length) return candidate;
-  return nextMatch(windowMatcher(rule), candidate, zone, true);
+  return nextMatch(windowMatcher(rule), candidate, zone, { inclusive: true });
 }
 
 /** The next `count` runs from `after`, for previews and for checking how close together they come. */

@@ -16,6 +16,8 @@ const LINK_PATH = "/api/computers/link", DESKTOP_PATH = /^\/api\/computers\/(pc-
 const PING_MS = 25_000;
 /** How much may wait in a viewer's socket before the computer's screen is held back. */
 const VIEWER_BUFFER = 4 * 1024 * 1024;
+/** How much may wait in a computer's socket before it counts as not reading at all. */
+const LINK_BUFFER = 64 * 1024 * 1024;
 
 declare global { var neuralComputerUpgrade: ((request: IncomingMessage, socket: Duplex, head: Buffer) => boolean) | undefined; var neuralUpgradePatched: boolean | undefined; }
 
@@ -33,7 +35,11 @@ function keepAlive(socket: WebSocket, onBeat?: () => void) {
 }
 
 function acceptComputer(socket: WebSocket, id: string) {
-  const link = new ComputerLink(frame => { if (socket.readyState === socket.OPEN) socket.send(frame); }, info => saveComputerInfo(id, info));
+  const link = new ComputerLink(frame => {
+    if (socket.readyState !== socket.OPEN) return;
+    if (socket.bufferedAmount > LINK_BUFFER) { socket.terminate(); return; }
+    socket.send(frame);
+  }, info => saveComputerInfo(id, info));
   const entry = { link, close: (reason: string) => { link.close(reason); socket.close(4000, reason.slice(0, 100)); } };
   // The newest connection counts: after a network change the old one can take a while to notice it is dead.
   computerLinks().get(id)?.close("Replaced by a newer connection.");
@@ -114,7 +120,7 @@ function createHandler() {
 
 /**
  * Takes our WebSocket paths before Next.js sees them. Next.js creates the HTTP server itself, whichever way it is
- * started (server.js in Docker, start-server.mjs, the Windows service, next dev), so the "upgrade" event is picked up
+ * started (server.js in Docker, start-server.mjs, next dev), so the "upgrade" event is picked up
  * where every server passes: http.Server's emit. Ordinary requests pass lib/server-gate.ts there. Other upgrades (hot reload in development) go on as before.
  */
 export function installComputerHub() {

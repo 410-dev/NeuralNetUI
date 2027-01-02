@@ -26,7 +26,8 @@ async function tick() {
     }
   }
   watchScheduledRuns();
-  await pumpRuns().catch(error => console.error("Agent runs failed to start", error));
+  // Not awaited: a model server that does not answer must not hold up the next minute's chat tasks.
+  void pumpRuns().catch(error => console.error("Agent runs failed to start", error));
 }
 
 /** Starts the clock once per server process. */

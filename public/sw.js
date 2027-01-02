@@ -14,29 +14,39 @@ self.addEventListener("fetch", event => {
   })));
 });
 
-// Agent notifications. Every device receives them; a "close" message, sent once the person looks at the agent on
-// any device, replaces the notification under the same tag and closes it so it disappears everywhere.
+// Agent notifications. Every device receives them, each message under its own tag so that none hides an earlier one. A
+// "close" message, sent once the person looks at the agent on any device, closes all of them everywhere.
+const AGENT_TAG = "neuralnetui-agent";
+
 self.addEventListener("push", event => {
   let data = {};
   try { data = event.data ? event.data.json() : {}; } catch { data = { body: event.data ? event.data.text() : "" }; }
-  const tag = data.tag || "neuralnetui-agent";
+  const group = data.tag || AGENT_TAG, agent = group === AGENT_TAG, urgent = data.urgent === true;
   event.waitUntil((async () => {
     if (data.close) {
       // Browsers expect a visible notification for each push, so a silent replacement is shown and closed at once.
-      await self.registration.showNotification(data.title || "Neural Chat", { tag, silent: true, renotify: false });
-      for (const notification of await self.registration.getNotifications({ tag })) notification.close();
+      await self.registration.showNotification(data.title || "Neural Chat", { tag: group, silent: true, renotify: false });
+      for (const notification of await self.registration.getNotifications()) if (notification.tag === group || notification.tag.startsWith(`${group}:`)) notification.close();
       return;
     }
-    await self.registration.showNotification(data.title || "Neural Chat", { body: data.body || "", tag, renotify: true, icon: "/pwa/icon-192.png", badge: "/pwa/icon-192.png", data: { url: data.url || "/?agent=1" } });
+    await self.registration.showNotification(data.title || "Neural Chat", {
+      body: data.body || "", tag: agent ? `${group}:${Date.now()}-${Math.random().toString(36).slice(2, 8)}` : group, renotify: true,
+      // The agent says which of its messages may interrupt; the others arrive without a sound, as in the mobile app.
+      silent: agent && !urgent, requireInteraction: urgent,
+      icon: "/pwa/icon-192.png", badge: "/pwa/icon-192.png", data: { url: data.url || "/?agent=1" },
+    });
   })());
 });
+
+/** Windows that show the app itself: files and the computer's screen open in tabs of their own, which cannot navigate. */
+const showsApp = client => { const url = new URL(client.url); return url.origin === self.location.origin && (url.pathname === "/" || url.pathname.startsWith("/chat/")); };
 
 self.addEventListener("notificationclick", event => {
   event.notification.close();
   const url = new URL(event.notification.data?.url || "/?agent=1", self.location.origin).href;
   event.waitUntil((async () => {
     const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
-    const existing = windows.find(client => new URL(client.url).origin === self.location.origin);
+    const existing = windows.find(showsApp);
     if (existing) { await existing.focus(); existing.postMessage(/[?&]agent=1\b/.test(url) ? { type: "open-agent" } : { type: "open-url", url }); return; }
     await self.clients.openWindow(url);
   })());

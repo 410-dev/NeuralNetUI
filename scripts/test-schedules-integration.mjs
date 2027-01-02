@@ -53,7 +53,7 @@ try {
   for (let i = 0; i < 150; i++) { try { if ((await fetch(root + '/api/auth/status')).ok) break; } catch {} await delay(100); }
   const setup = await api('/api/auth/setup', 'POST', { username: 'sched', displayName: 'Schedule QA', password: 'ScheduleLocal-20261228' }); assert.equal(setup.status, 201); cookie = setup.headers.get('set-cookie').split(';')[0];
   let config = await json('/api/config');
-  const model = { id: 'base', sourceModel: 'base', name: 'Base model', isAlias: false, visible: true, connectionId: 'test', reasoningSupported: false, reasoningEfforts: [], reasoningPresets: [], contextWindowTokens: 32000 };
+  const model = { id: 'base', sourceModel: 'base', name: 'Base model', isAlias: false, visible: true, agentEnabled: true, connectionId: 'test', reasoningSupported: false, reasoningEfforts: [], reasoningPresets: [], contextWindowTokens: 32000 };
   config.connections = [{ id: 'test', name: 'Mock', driver: 'openai', baseUrl: `http://127.0.0.1:${mock.address().port}/v1`, apiKey: '', models: [model] }];
   config.models = [model]; config.preferences.language = 'ko'; config.preferences.defaultModelId = 'base';
   config.harnessSettings = { ...config.harnessSettings, titleEnabled: false };

@@ -30,6 +30,18 @@ NNUI_ORIGIN="__NNUI_ORIGIN__"
 KEY="" PORT=8765 BIND=127.0.0.1 TUNNEL="" GUI=0 BROWSER=1 SERVICE=1 FULL=0 CODE="" NAME="" HOW=""
 # The Full Computer version this NeuralNetUI was made with.
 FC_REPO=https://github.com/410-dev/FullComputer FC_REF=b6ac62fa93d11de880c2385557277634e6862a4f
+# Programs of others that this installs: fixed versions, checked against these SHA-256 sums (the Dockerfile has the same).
+OBSCURA_VERSION=v0.3.0 CLOUDFLARED_VERSION=2026.12.2
+sum_of() {
+  case "$1" in
+    obscura-x86_64-linux) echo 193a552e1a50cdc440bd126d6c1aaa71126b11cb4395bd3b579daa81b320f2a0 ;;
+    obscura-aarch64-linux) echo 7822fc44dbc4767d84eafbf1055cafa6f5d69c5a218177c978581211339ad122 ;;
+    obscura-x86_64-macos) echo 79c75c159ea1dbcd426916810562ef71350ee19c631b2f5de7d2fc135cdbf227 ;;
+    obscura-aarch64-macos) echo b1c2d6c0015020f18c755df8d26cd2cf6f1daa58b3d64a1a0913057122c585f5 ;;
+    cloudflared-amd64) echo 758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2 ;;
+    cloudflared-arm64) echo 4dcab96c353485a9b7f3919c2762f2875560553469460c821a696b6f16e2d947 ;;
+  esac
+}
 ARGS=("$@")
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -54,6 +66,11 @@ done
 
 say() { printf '\033[1m==>\033[0m %s\n' "$*"; }
 fail() { printf 'Error: %s\n' "$*" >&2; exit 1; }
+# check FILE NAME: macOS has shasum, Linux sha256sum.
+check() {
+  local sum; if command -v sha256sum >/dev/null; then sum="$(sha256sum < "$1")"; else sum="$(shasum -a 256 < "$1")"; fi
+  [ -n "$(sum_of "$2")" ] && [ "${sum%% *}" = "$(sum_of "$2")" ] || { rm -f "$1"; fail "The download of $2 is not the file that was expected, so it was not installed."; }
+}
 
 # Piped into bash there is nothing to restart with sudo, so the script is fetched again and run from a file.
 if [ "$(uname -s)" = Linux ] && [ "$(id -u)" != 0 ]; then
@@ -145,8 +162,9 @@ if [ "$BROWSER" = 1 ]; then
   say "Installing the Obscura browser (stealth build with rendering)"
   target=$([ "$OS" = Darwin ] && echo macos || echo linux)
   tmp="$(mktemp -d)"
-  curl -fsSL "https://github.com/h4ckf0r0day/obscura/releases/latest/download/obscura-$ARCH-$target-stealth.tar.gz" -o "$tmp/obscura.tgz" || fail "Could not download Obscura."
-  tar -xzf "$tmp/obscura.tgz" -C "$PREFIX/bin"; chmod 755 "$PREFIX/bin/obscura" "$PREFIX/bin/obscura-worker" 2>/dev/null || true
+  curl -fsSL "https://github.com/h4ckf0r0day/obscura/releases/download/$OBSCURA_VERSION/obscura-$ARCH-$target-stealth.tar.gz" -o "$tmp/obscura.tgz" || fail "Could not download Obscura."
+  check "$tmp/obscura.tgz" "obscura-$ARCH-$target"
+  tar -xzf "$tmp/obscura.tgz" -C "$PREFIX/bin" --no-same-owner; chmod 755 "$PREFIX/bin/obscura" "$PREFIX/bin/obscura-worker" 2>/dev/null || true
   rm -rf "$tmp"
   [ "$OS" = Darwin ] && xattr -dr com.apple.quarantine "$PREFIX/bin" 2>/dev/null || true
 fi
@@ -163,7 +181,12 @@ if [ -n "$TUNNEL" ]; then
   say "Installing Cloudflare Tunnel"
   if ! command -v cloudflared >/dev/null; then
     if [ "$OS" = Darwin ]; then command -v brew >/dev/null && brew install cloudflared || fail "Install cloudflared (brew install cloudflared)."
-    else curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$CF_ARCH" -o /usr/local/bin/cloudflared && chmod 755 /usr/local/bin/cloudflared; fi
+    else
+      tmp="$(mktemp -d)"
+      curl -fsSL "https://github.com/cloudflare/cloudflared/releases/download/$CLOUDFLARED_VERSION/cloudflared-linux-$CF_ARCH" -o "$tmp/cloudflared" || fail "Could not download cloudflared."
+      check "$tmp/cloudflared" "cloudflared-$CF_ARCH"
+      install -m 755 "$tmp/cloudflared" /usr/local/bin/cloudflared; rm -rf "$tmp"
+    fi
   fi
 fi
 

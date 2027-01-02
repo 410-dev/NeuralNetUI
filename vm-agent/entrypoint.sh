@@ -22,8 +22,11 @@ fi
 # Accept the bare token or the whole "cloudflared service install <token>" text.
 token="$(printf '%s' "${CLOUDFLARE_TUNNEL_TOKEN:-}" | grep -oE 'eyJ[A-Za-z0-9_=-]{20,}' | head -n1 || true)"
 if [ -n "$token" ]; then
-  cloudflared tunnel --no-autoupdate run --token "$token" >/var/log/cloudflared.log 2>&1 &
+  # Through its environment: every account here can read the arguments of a running program.
+  TUNNEL_TOKEN="$token" cloudflared tunnel --no-autoupdate run >/var/log/cloudflared.log 2>&1 &
   echo "Cloudflare Tunnel started (log: /var/log/cloudflared.log)"
 fi
+# The server starts the model's commands; the token is none of their business.
+unset CLOUDFLARE_TUNNEL_TOKEN token
 
 exec python3 /opt/neuralnetui-vm/neuralnetui_vm.py --config /etc/neuralnetui-vm/config.json
