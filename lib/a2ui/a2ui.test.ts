@@ -21,6 +21,13 @@ test("a complete A2UI v1.0 surface validates", () => {
   assert.deepEqual(outcome.touched, ["s1"]);
 });
 
+test("numbers asked for with an impossible count of decimals are still written", () => {
+  const scope = { model: {}, scope: "", locale: "en-US" };
+  assert.equal(callFunction("formatNumber", { value: 1.5, decimals: 101 }, scope), "1.50000000000000000000");
+  assert.equal(callFunction("formatNumber", { value: 1.5, decimals: -3 }, scope), "2");
+  assert.equal(callFunction("formatNumber", { value: 1.5, decimals: "many" }, scope), "1.5");
+});
+
 test("validation explains unknown components, missing roots, dangling ids and v0.9 bindings", () => {
   const outcome = validateMessages(create([
     { id: "top", component: "Column", children: ["x", "ghost"] },
@@ -53,11 +60,4 @@ test("expressions, bindings and checks evaluate", () => {
   const failed = runChecks([{ condition: { "@call": "email", args: { value: { "@path": "/email" } } }, message: "Bad email" }], scope);
   assert.deepEqual(failed, { valid: false, message: "Bad email" });
   assert.equal(runChecks([{ condition: { "@call": "and", args: { values: [{ "@call": "required", args: { value: { "@path": "/user/name" } } }, true] } } }], scope).valid, true);
-});
-
-test("numbers asked for with an impossible count of decimals are still written", () => {
-  const scope = { model: {}, scope: "", locale: "en-US" };
-  assert.equal(callFunction("formatNumber", { value: 1.5, decimals: 101 }, scope), "1.50000000000000000000");
-  assert.equal(callFunction("formatNumber", { value: 1.5, decimals: -3 }, scope), "2");
-  assert.equal(callFunction("formatNumber", { value: 1.5, decimals: "many" }, scope), "1.5");
 });
