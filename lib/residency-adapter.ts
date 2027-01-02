@@ -2,6 +2,7 @@ import { lmStudioEndpoint, modelsEndpoint } from "./connection-drivers.ts";
 import { inferenceEndpoint } from "./inference-control.ts";
 import { engineEndpoint, engineLoadBody, engineResidents, isEngineDriver } from "./engine-control.ts";
 import { progressFetch, SERVER_RESPONSE_TIMEOUT_MS, withSlowProgress } from "./chat-progress.ts";
+import { ModelServerError } from "./model-errors.ts";
 import type { ChatWaitPhase, ConnectionConfig } from "./types.ts";
 import { ModelBusyError, ModelManagementUnavailableError, type ResidencyAdapter, type ResidentModel } from "./model-residency.ts";
 
@@ -31,6 +32,12 @@ export function legacyResidents(payload: unknown): ResidentModel[] {
   return [...ids].map(id => ({ id, identifiers: [id, ...(text(status.gguf_variant) ? [`${id}:${status.gguf_variant}`] : [])], instanceIds: [id], busy: status.busy === true || status.status === "generating" }));
 }
 
+function refusal(what: string, status: number, body: string) {
+  const message = `${what} failed (${status}): ${body.slice(0, 4000)}`;
+  console.warn(message);
+  return new ModelServerError(message, status, body);
+}
+
 function legacyLoadBody(source: string) {
   const separator = source.lastIndexOf(":"); const pathSeparator = Math.max(source.lastIndexOf("/"), source.lastIndexOf("\\"));
   return separator <= pathSeparator || separator === 1 ? { model_path: source } : { model_path: source.slice(0, separator), gguf_variant: source.slice(separator + 1) };
@@ -47,7 +54,7 @@ export function createResidencyAdapter(connection: ConnectionConfig, headers: Re
   async function json(response: Response) {
     const result = await withSlowProgress(() => response.json(), () => onPhase("waiting-server"), SERVER_RESPONSE_TIMEOUT_MS); onPhase(phase); return result;
   }
-  async function ensureOk(response: Response) { if (!response.ok) throw new Error(`Model management failed (${response.status}): ${await response.text()}`); }
+  async function ensureOk(response: Response) { if (!response.ok) throw refusal("Model management", response.status, await response.text()); }
   const adapter: ResidencyAdapter = {
     async list(signal) {
       if (mode !== "legacy") {
@@ -114,7 +121,7 @@ function createEngineAdapter(connection: ConnectionConfig, headers: Record<strin
       phase = "preparing-response";
       const response = await call(engineEndpoint(connection.baseUrl, "models"), signal);
       const body = await settle(response);
-      if (!response.ok) throw new Error(`Model management failed (${response.status}): ${body}`);
+      if (!response.ok) throw refusal("Model management", response.status, body);
       return engineResidents(JSON.parse(body));
     },
     async unload(model, signal) {
@@ -123,14 +130,14 @@ function createEngineAdapter(connection: ConnectionConfig, headers: Record<strin
         const response = await call(engineEndpoint(connection.baseUrl, "unload"), signal, { model: id });
         const body = await settle(response);
         if (response.status === 409) throw new ModelBusyError("The inference engine reports that the model is busy.");
-        if (!response.ok) throw new Error(`Model unload failed (${response.status}): ${body}`);
+        if (!response.ok) throw refusal("Model unload", response.status, body);
       }
     },
     async load(model, signal) {
       phase = "loading-model";
       const response = await call(engineEndpoint(connection.baseUrl, "load"), signal, engineLoadBody(driver, model));
       const body = await settle(response);
-      if (!response.ok && response.status !== 409) throw new Error(`Model load failed (${response.status}): ${body}`);
+      if (!response.ok && response.status !== 409) throw refusal("Model load", response.status, body);
     },
   };
 }

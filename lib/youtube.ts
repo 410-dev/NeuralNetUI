@@ -1,10 +1,10 @@
-import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { dataDir } from "./database.ts";
-import { describeTarget, fileExists, readExecutableTarget, runExecutable, targetMatchesHost, toolsDir } from "./managed-binaries.ts";
+import { describeTarget, fileExists, readExecutableTarget, runExecutable, startTool, targetMatchesHost, toolsDir } from "./managed-binaries.ts";
 import { remainingStorageBytes, saveHostFile } from "./uploads.ts";
+import { newWorkFolder } from "./work-files.ts";
 import type { FolderTarget } from "./drive-tree.ts";
 import {
   chooseTrack, estimatedSize, formatSelector, infoHeader, languagesSummary, page, parseSubtitles, pickFormat, SubtitleError, transcriptText, videoUrl, type VideoInfo,
@@ -123,12 +123,6 @@ export async function deleteYoutubeCookies() { await fs.unlink(sharedCookiesPath
 // ---------------------------------------------------------------------------------------------------------------
 // Running yt-dlp
 
-async function workDir() {
-  const dir = path.join(dataDir, "tmp", `yt-${randomUUID()}`);
-  await fs.mkdir(dir, { recursive: true, mode: 0o700 });
-  return dir;
-}
-
 async function baseArgs(userId: string, work: string) {
   const args = ["--no-playlist", "--no-warnings", "--ignore-config", "--no-cache-dir", "--socket-timeout", "20", "--retries", "2",
     // YouTube's player needs a JavaScript runtime for the full format list; Node is always here.
@@ -158,7 +152,7 @@ async function videoInfo(userId: string, canonical: string, work: string, signal
 
 export async function youtubeSubtitles(input: { userId: string; url: string; language?: string; timestamps?: boolean; offset?: number; settings: YoutubeSettings; signal: AbortSignal }) {
   const { url: canonical } = videoUrl(input.url);
-  const work = await workDir();
+  const work = await newWorkFolder("yt");
   try {
     const info = await videoInfo(input.userId, canonical, work, input.signal);
     const track = chooseTrack(info, (input.language || "").trim(), input.settings.preferredLanguages);
@@ -179,7 +173,7 @@ export async function youtubeSubtitles(input: { userId: string; url: string; lan
 
 export async function youtubeLanguages(input: { userId: string; url: string; signal: AbortSignal }) {
   const { url: canonical } = videoUrl(input.url);
-  const work = await workDir();
+  const work = await newWorkFolder("yt");
   try {
     const info = await videoInfo(input.userId, canonical, work, input.signal);
     const summary = languagesSummary(info);
@@ -212,7 +206,7 @@ export async function downloadYoutubeVideo(input: { userId: string; url: string;
   const remaining = remainingStorageBytes(input.userId);
   const limit = Math.min(remaining, input.settings.maxDownloadMb * 1024 * 1024);
   if (remaining <= 0) throw new SubtitleError("Private storage is full, so the video cannot be saved.");
-  const work = await workDir();
+  const work = await newWorkFolder("yt");
   const output = path.join(work, "out");
   try {
     await fs.mkdir(output, { recursive: true });
@@ -225,40 +219,30 @@ export async function downloadYoutubeVideo(input: { userId: string; url: string;
     const info = JSON.parse(probe.stdout) as VideoInfo;
     const expected = estimatedSize(info);
     if (expected && expected > limit) throw new SubtitleError(`The video is about ${human(expected)}, more than the ${human(limit)} that can be saved${limit === remaining ? " (space left in private storage)" : ""}. Ask for a lower max_height.`);
-    const file = await new Promise<string>((resolve, reject) => {
-      const child = spawn(ytDlpPath, [...args, "-f", selector, "--newline", "--no-part", "--max-filesize", String(limit), "-o", path.join(output, "%(title).150B [%(id)s].%(ext)s"),
-        "--print", "after_move:filepath", canonical], { cwd: work, stdio: ["ignore", "pipe", "pipe"] });
-      let stdout = "", stderr = "", failure: Error | undefined, shownAt = 0;
-      const stop = (error: Error) => { if (!failure) { failure = error; child.kill("SIGKILL"); } };
-      const abort = () => stop(input.signal.reason instanceof Error ? input.signal.reason : new Error("The download was stopped."));
-      input.signal.addEventListener("abort", abort, { once: true });
-      // yt-dlp's own limit applies per format; the folder is also watched so merged or unannounced sizes stay bounded.
-      const watcher = setInterval(() => { void folderSize(output).then(size => { if (size > limit) stop(new SubtitleError(`The download passed the ${human(limit)} that can be saved, so it was stopped and nothing was kept.`)); }); }, 2000);
-      child.stdout.on("data", (chunk: Buffer) => {
-        stdout += chunk.toString("utf8");
-        const lines = stdout.split(/\r?\n/);
-        for (const line of lines.slice(-4)) {
-          const match = /\[download\]\s+([\d.]+)% of\s+~?\s*([\d.]+)([KMG]i?B)/.exec(line);
-          if (match && Date.now() - shownAt > 1000) {
-            shownAt = Date.now();
-            const unit = { KiB: 1024, MiB: 1024 ** 2, GiB: 1024 ** 3, KB: 1000, MB: 1000 ** 2, GB: 1000 ** 3 }[match[3]] || 1;
-            const total = Number(match[2]) * unit;
-            input.onProgress?.(`Downloading ${match[1]}% of ${human(total)}`, Number(match[1]), 100);
-          } else if (/^\[(Merger|ExtractAudio|VideoConvertor|FixupM3u8)\]/.test(line) && Date.now() - shownAt > 1000) { shownAt = Date.now(); input.onProgress?.("Merging video and audio"); }
-        }
-        if (stdout.length > 1_000_000) stdout = stdout.slice(-200_000);
-      });
-      child.stderr.on("data", (chunk: Buffer) => { if (stderr.length < 20_000) stderr += chunk.toString("utf8"); });
-      child.on("error", error => stop(error));
-      child.on("close", code => {
-        clearInterval(watcher); input.signal.removeEventListener("abort", abort);
-        if (failure) return reject(failure);
-        if (code !== 0) return reject(ytDlpError(stderr, "The download failed"));
-        const printed = stdout.split(/\r?\n/).map(line => line.trim()).filter(line => line && path.isAbsolute(line) && line.startsWith(output)).at(-1);
-        if (!printed) return reject(new SubtitleError("The download did not produce a file (it may have been larger than the limit)."));
-        resolve(printed);
-      });
+    // yt-dlp is quiet as soon as something is printed; progress and merging are shown to the person, so it is told to talk.
+    const tool = startTool(ytDlpPath, [...args, "-f", selector, "--newline", "--no-quiet", "--progress", "--no-part", "--max-filesize", String(limit), "-o", path.join(output, "%(title).150B [%(id)s].%(ext)s"),
+      "--print", "after_move:filepath", canonical], { cwd: work, signal: input.signal });
+    tool.child.stdin.end();
+    // yt-dlp's own limit applies per format; the folder is also watched so merged or unannounced sizes stay bounded.
+    const watcher = setInterval(() => { void folderSize(output).then(size => { if (size > limit) tool.stop(new SubtitleError(`The download passed the ${human(limit)} that can be saved, so it was stopped and nothing was kept.`)); }); }, 2000);
+    let printed: string | undefined, partial = "", stderr = "", shownAt = 0;
+    const show = (message: string, progress?: number) => { if (Date.now() - shownAt > 1000) { shownAt = Date.now(); input.onProgress?.(message, progress, progress === undefined ? undefined : 100); } };
+    const read = (line: string) => {
+      const match = /\[download\]\s+([\d.]+)% of\s+~?\s*([\d.]+)([KMG]i?B)/.exec(line);
+      if (match) show(`Downloading ${match[1]}% of ${human(Number(match[2]) * ({ KiB: 1024, MiB: 1024 ** 2, GiB: 1024 ** 3, KB: 1000, MB: 1000 ** 2, GB: 1000 ** 3 }[match[3]] || 1))}`, Number(match[1]));
+      else if (/^\[(Merger|ExtractAudio|VideoConvertor|FixupM3u8)\]/.test(line)) show("Merging video and audio");
+      else if (line.trim().startsWith(output)) printed = line.trim();
+    };
+    tool.child.stdout.setEncoding("utf8").on("data", (text: string) => {
+      const lines = (partial + text).split(/\r?\n/); partial = lines.pop()!.slice(-10_000);
+      lines.forEach(read);
     });
+    tool.child.stderr.setEncoding("utf8").on("data", (text: string) => { if (stderr.length < 20_000) stderr += text; });
+    const code = await tool.done.finally(() => clearInterval(watcher));
+    read(partial);
+    if (code !== 0) throw ytDlpError(stderr, "The download failed");
+    if (!printed) throw new SubtitleError("The download did not produce a file (it may have been larger than the limit).");
+    const file = printed;
     const size = (await fs.stat(file)).size;
     if (size > remainingStorageBytes(input.userId)) throw new SubtitleError(`The video is ${human(size)}, more than the space left in private storage, so it was not saved.`);
     input.onProgress?.("Saving to private storage");

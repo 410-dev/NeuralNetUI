@@ -1,9 +1,9 @@
-import { spawn } from "node:child_process";
 import path from "node:path";
 import { existsSync, promises as fs } from "node:fs";
 import os from "node:os";
 import { classifyDocument, cleanupTemporaryDocuments, decodeTextDocument, pdfModelContent, sniffDocument, sniffRasterMimeType, type ModelContentPart } from "./document-processing.ts";
 import { decodeEntities, readHtml } from "./html-text.ts";
+import { runExecutable } from "./managed-binaries.ts";
 import { OutboundError, outboundFetch } from "./net/outbound.ts";
 import { pageVisitHeaders } from "./page-visit-request.ts";
 import type { ToolSettings } from "./types.ts";
@@ -130,28 +130,13 @@ export async function internetSearch(query: string, maxResults = 5, signal?: Abo
   const interpreter = process.env.NEURAL_CHAT_PYTHON || (existsSync(virtualEnvPython) ? virtualEnvPython : "python3");
   const script = path.join(process.cwd(), "scripts", "ddgs-search.py");
   const payload = JSON.stringify({ query: normalized, max_results: Math.max(1, Math.min(10, maxResults)) });
-  return new Promise((resolve, reject) => {
-    const child = spawn(interpreter, [script], { stdio: ["pipe", "pipe", "pipe"] });
-    const stdout: Buffer[] = []; const stderr: Buffer[] = [];
-    let settled = false;
-    const finish = (error?: unknown, value?: unknown) => { if (settled) return; settled = true; clearTimeout(timer); signal?.removeEventListener("abort", abort); error ? reject(error) : resolve(value); };
-    const abort = () => { child.kill(); finish(signal?.reason || new DOMException("The operation was aborted.", "AbortError")); };
-    const timer = setTimeout(() => { child.kill(); finish(new Error("Internet search timed out.")); }, 25_000);
-    child.stdout.on("data", (chunk: Buffer) => stdout.push(chunk)); child.stderr.on("data", (chunk: Buffer) => stderr.push(chunk));
-    child.stdin.on("error", (error) => { if (!settled) finish(new Error(`Unable to send the DDGS request: ${error.message}`)); });
-    child.on("error", (error) => finish(new Error(`Unable to start DDGS. Install Python dependencies from requirements.txt. ${error.message}`)));
-    child.on("close", (code) => {
-      if (settled) return;
-      let result: { error?: string; query?: string; results?: unknown[] } = {};
-      try { result = JSON.parse(Buffer.concat(stdout).toString("utf8")); }
-      catch { return finish(new Error(Buffer.concat(stderr).toString("utf8") || "DDGS returned an invalid response.")); }
-      if (code !== 0 || result.error) return finish(new Error(result.error || Buffer.concat(stderr).toString("utf8") || "DDGS search failed."));
-      finish(undefined, { query: result.query || normalized, results: result.results || [] });
-    });
-    signal?.addEventListener("abort", abort, { once: true });
-    if (signal?.aborted) abort();
-    child.stdin.end(payload);
+  const answer = await runExecutable(interpreter, [script], { timeoutMs: 25_000, signal, input: payload }).catch(error => {
+    throw (error as NodeJS.ErrnoException).code === "ENOENT" ? new Error(`Unable to start DDGS. Install Python dependencies from requirements.txt. ${error.message}`) : error;
   });
+  let result: { error?: string; query?: string; results?: unknown[] };
+  try { result = JSON.parse(answer.stdout); } catch { throw new Error(answer.stderr || "DDGS returned an invalid response."); }
+  if (answer.code !== 0 || result.error) throw new Error(result.error || answer.stderr || "DDGS search failed.");
+  return { query: result.query || normalized, results: result.results || [] };
 }
 
 function responseFilename(response: Response, url: URL) {

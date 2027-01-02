@@ -382,7 +382,9 @@ function snapshot(job: ChatJob): ChatJobSnapshot {
 
 /** Whether a tool of this reply has run. From then on the reply is never written again from the start: its effects are real. */
 const toolsRan = (job: ChatJob) => (job.message.toolEvents || []).some(event => event.completedAt);
-const finishedCalls = (job: ChatJob) => (job.message.toolEvents || []).filter(event => event.completedAt).map(event => ({ name: event.name, arguments: event.arguments, result: event.result }));
+/** The model's own arguments: what the server added for a card starts with an underscore. */
+const ownArguments = (value: unknown) => value && typeof value === "object" && !Array.isArray(value) ? Object.fromEntries(Object.entries(value).filter(([key]) => !key.startsWith("_"))) : value;
+const finishedCalls = (job: ChatJob) => (job.message.toolEvents || []).filter(event => event.completedAt).map(event => ({ name: event.name, arguments: ownArguments(event.arguments), result: event.result }));
 
 /**
  * Looks for a loop in the reasoning, the answer, the tool calls made so far and the arguments of calls still
@@ -1223,7 +1225,7 @@ async function run(job: ChatJob) {
       for (const { call, args, cutOff } of calls) {
         // A reply stopped mid-way (the person, or the agent's loop detection) runs none of its remaining calls.
         if (job.controller.signal.aborted) throw Object.assign(new Error("The reply was stopped."), { name: "AbortError" });
-        const loop = job.agent && detectToolCallRepetition(finishedCalls(job), job.repetitionRules, { name: call.function.name, arguments: args });
+        const loop = job.agent && detectToolCallRepetition(finishedCalls(job), job.repetitionRules, { name: call.function.name, arguments: ownArguments(args) });
         addToolEvent(job, call); let execution: ToolExecution;
         const refused = cutOff
           ? { executed: false, error: `The arguments were not valid JSON${result.finishReason === "length" ? " because your output reached its length limit in the middle of the call" : ""}, so the tool was not run. Call it again with complete arguments${result.finishReason === "length" ? ", shorter or split over several calls" : ""}.` }
