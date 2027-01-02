@@ -510,7 +510,7 @@ export default function Home() {
         const routeId = decodeURIComponent(window.location.pathname).match(/^\/chat\/([a-zA-Z0-9_-]+)\/?$/)?.[1];
         if (routeId) await loadConversation(routeId, false, true);
         else if (new URLSearchParams(window.location.search).get("agent") === "1") openAgent(true);
-        else { const folder = driveFolder(), personalization = personalizationAddress(); newChat(true); if (folder !== undefined) showDrive(folder, "replace"); else if (personalization) showPersonalization("replace"); }
+        else { const folder = driveFolder(), personalization = personalizationAddress(); newChat(true, false, true); if (folder !== undefined) showDrive(folder, "replace"); else if (personalization) showPersonalization("replace"); }
       }).catch(caught => { if (caught instanceof ClientResponseError && caught.status === 401) void sessionEnded(); else setError(c.loadWorkspaceFailed); });
   }, [auth?.authenticated]);
 
@@ -1152,11 +1152,13 @@ export default function Home() {
     window.history[method]({}, "", `/chat/${encodeURIComponent(id)}`);
   }
 
-  function newChat(replaceUrl = false, temporary = false) {
+  /** `start`: the page has just loaded, and what was typed until then stays. */
+  function newChat(replaceUrl = false, temporary = false, start = false) {
     leaveCover();
     setAgentOpen(false); setAgentDialog(null);
     setMainVisit(value => value + 1);
-    setDraft(""); setDraftAttachments([]); setHeldSend(null);
+    if (!start) { setDraft(""); setDraftAttachments([]); }
+    setHeldSend(null);
     // What was queued in the chat that is left lands in the emptied composer.
     chat.close();
     pendingConversationIdRef.current = uid("conversation");
