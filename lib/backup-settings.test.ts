@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { copyFileSync } from "node:fs";
+import { copyFileSync, readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -21,11 +21,11 @@ await writeConfig({ ...await readConfig(), connections: [{ id: "one", name: "One
 savePlan({ ...listPlans()[0], servedModelIds: ["locked", "open"] }, listPlans()[0].id);
 await writeConfigForUser({ models: [custom("alices", undefined, { systemPrompt: "MINE" })] }, alice, "personal");
 const image = async (actor: typeof root, scope: "personal" | "global") => {
-  const made = await createBackupImage(actor, scope, "test", undefined, { username: actor.username, password: PASSWORD }), kept = path.join(dataDir, `${scope}.nnbak`);
+  const made = await createBackupImage(actor, "test", { scope, credentials: { username: actor.username, password: PASSWORD }, request: new Request("http://localhost/api/backup") }), kept = path.join(dataDir, `${scope}.nnbak`);
   copyFileSync(made.path, kept); await made.cleanup();
   return kept;
 };
-const restore = (actor: typeof root, file: string, scope: "personal" | "global", mode: "merge" | "replace") => restoreBackupImage(actor, file, scope, mode, undefined, { username: actor.username, password: PASSWORD });
+const restore = (actor: typeof root, file: string, scope: "personal" | "global", mode: "merge" | "replace") => restoreBackupImage(actor, { scope, mode, credentials: { username: actor.username, password: PASSWORD }, request: new Request("http://localhost/api/backup", { method: "POST", body: readFileSync(file) }) }, work => work());
 const byId = async (id: string) => (await readConfig()).models.find(item => item.id === id);
 
 test("a personal image brings back deleted custom models and nothing of the workspace", { skip: !["linux", "darwin"].includes(os.platform()) }, async () => {

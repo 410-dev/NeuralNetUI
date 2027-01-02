@@ -2,7 +2,7 @@ import { createHash, randomBytes, randomUUID, scrypt as scryptCallback, timingSa
 import { promisify } from "node:util";
 import { hasPassword } from "./account-state";
 import { db } from "./database";
-import { chatsCount } from "./storage-usage";
+import { chatsCount, usedStorageBytes } from "./storage-usage";
 import { discardChatJobs } from "./chat-disposal";
 import { deleteUploadFiles } from "./uploads";
 import type { AccountInfo, UserRole, UserSummary } from "./types";
@@ -267,8 +267,9 @@ export function updateManagedUser(actor: AuthUser, userId: string, input: { disp
   db.transaction(() => {
     // Serialize the usage check with upload quota reservations so an upload
     // cannot commit between this check and a quota reduction.
-    const used = (db.prepare("SELECT COALESCE(SUM(size), 0) AS bytes FROM uploads WHERE user_id = ? AND deleted_at IS NULL").get(userId) as { bytes: number }).bytes;
-    if (quota < used) throw new AuthError("현재 사용 중인 용량보다 할당량을 작게 설정할 수 없습니다.", 409);
+    const used = usedStorageBytes(userId);
+    // An account whose chats have outgrown its quota can still be edited; only a smaller quota is refused.
+    if (quota < used && quota < target.storage_quota_bytes) throw new AuthError("현재 사용 중인 용량보다 할당량을 작게 설정할 수 없습니다.", 409);
     let assignedQuota=quota,assignedTrash=trashQuota;
     if(input.planId!==undefined&&planId){const plan=db.prepare("SELECT storage_quota_bytes AS bytes,trash_quota_bytes AS trash FROM plans WHERE id=?").get(planId) as {bytes:number;trash:number};if(plan.bytes<used)throw new AuthError("플랜 저장소 용량이 현재 사용량보다 작습니다.",409);assignedQuota=plan.bytes;assignedTrash=plan.trash;}
     const result = db.prepare("UPDATE users SET display_name = ?, role = ?, storage_quota_bytes = ?, trash_quota_bytes = ?, storage_quota_uses_default=?, trash_quota_uses_default=?, audit_enabled = ?, plan_id=?, updated_at = ? WHERE id = ?")
@@ -316,7 +317,7 @@ export async function deleteManagedUser(actor: AuthUser, userId: string) {
   discardChatJobs(userId);
   // Loaded here because the tools themselves need this module.
   const { releaseAccountFiles } = await import("./account-disposal");
-  const cleanup = await Promise.allSettled([...uploadIds.map((id) => deleteUploadFiles(id)), releaseAccountFiles(userId, conversationIds)]);
+  const cleanup = await Promise.allSettled([deleteUploadFiles(uploadIds), releaseAccountFiles(userId, conversationIds)]);
   for (const result of cleanup) if (result.status === "rejected") console.error("Unable to remove a deleted account's files", result.reason);
 }
 

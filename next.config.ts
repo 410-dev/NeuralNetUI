@@ -13,7 +13,7 @@ const nextConfig: NextConfig = {
   allowedDevOrigins: ["127.0.0.1"],
   serverExternalPackages: ["better-sqlite3", "undici"],
   outputFileTracingIncludes: {
-    "/api/backup": ["./node_modules/7zip-bin/index.js", "./node_modules/7zip-bin/package.json", `./node_modules/7zip-bin/${sevenZipBinary}`],
+    "/api/backup": ["./scripts/read-backup.mjs", "./node_modules/7zip-bin/index.js", "./node_modules/7zip-bin/package.json", `./node_modules/7zip-bin/${sevenZipBinary}`],
     "/api/vm/install": ["./vm-agent/install.sh"],
     "/api/vm/server.py": ["./vm-agent/neuralnetui_vm.py"],
   },
@@ -28,6 +28,11 @@ const nextConfig: NextConfig = {
         { key: "X-Content-Type-Options", value: "nosniff" },
         { key: "X-Frame-Options", value: "SAMEORIGIN" },
         { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
+      ],
+    }, {
+      // Stored files bring a stricter policy of their own (lib/served-files.ts), which one from here would replace.
+      source: "/((?!api/uploads/|api/users/).*)",
+      headers: [
         // Scripts and media stay open here: artifacts, Pyodide and images the person chose to load need them.
         { key: "Content-Security-Policy", value: "frame-ancestors 'self'; base-uri 'self'; object-src 'none'; form-action 'self'" },
       ],

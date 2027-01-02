@@ -90,7 +90,6 @@ export function chatFolder(conversationId: string): FolderScope | undefined {
 }
 export function setChatFolder(userId: string, conversationId: string, scope: FolderScope | undefined) {
   if (!db.prepare("SELECT 1 FROM conversations WHERE id = ? AND user_id = ?").get(conversationId, userId)) throw new DriveError("not_found", "Conversation not found.", 404);
-  db.prepare("DELETE FROM conversation_folders WHERE conversation_id NOT IN (SELECT id FROM conversations)").run();
   if (!scope) { db.prepare("DELETE FROM conversation_folders WHERE conversation_id = ?").run(conversationId); return; }
   db.prepare("INSERT INTO conversation_folders(conversation_id, folder_id, access) VALUES (?, ?, ?) ON CONFLICT(conversation_id) DO UPDATE SET folder_id = excluded.folder_id, access = excluded.access").run(conversationId, scope.id, scope.access);
 }
@@ -169,6 +168,9 @@ export function moveItems(userId: string, input: { fileIds?: string[]; folderIds
   })();
 }
 
+/** Rows of chats that are gone; part of the hourly maintenance. */
+export const removeOrphanedChatFolders = () => db.prepare("DELETE FROM conversation_folders WHERE conversation_id NOT IN (SELECT id FROM conversations)").run().changes;
+
 // ---- backup images
 
 type Rows = Array<Record<string, unknown>>;
@@ -208,9 +210,10 @@ export function restoreDriveRows(userId: string, rows: { drive_folders: Rows; dr
     open.delete(id); placed.set(id, result); return result;
   };
   for (const id of incoming.keys()) place(id);
-  for (const id of ownUploads) db.prepare("DELETE FROM drive_files WHERE upload_id = ?").run(id);
-  for (const row of rows.drive_files) { const folder = placed.get(String(row.folder_id)); if (folder && ownUploads.has(row.upload_id)) db.prepare("INSERT OR REPLACE INTO drive_files(upload_id, folder_id) VALUES (?, ?)").run(row.upload_id, folder); }
-  for (const id of ownConversations) db.prepare("DELETE FROM conversation_folders WHERE conversation_id = ?").run(id);
+  const unplace = db.prepare("DELETE FROM drive_files WHERE upload_id = ?"), insert = db.prepare("INSERT OR REPLACE INTO drive_files(upload_id, folder_id) VALUES (?, ?)"), release = db.prepare("DELETE FROM conversation_folders WHERE conversation_id = ?");
+  for (const id of ownUploads) unplace.run(id);
+  for (const row of rows.drive_files) { const folder = placed.get(String(row.folder_id)); if (folder && ownUploads.has(row.upload_id)) insert.run(row.upload_id, folder); }
+  for (const id of ownConversations) release.run(id);
   // A chat whose folder is gone keeps pointing at nothing, which means no access.
   for (const row of rows.conversation_folders) if (ownConversations.has(row.conversation_id)) setChatFolder(userId, String(row.conversation_id), normalizeStorageFolder({ id: placed.get(String(row.folder_id)) ?? row.folder_id, access: row.access }));
 }

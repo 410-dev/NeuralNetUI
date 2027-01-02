@@ -9,6 +9,20 @@ import sys
 from pathlib import Path
 
 
+MAX_MEMORY = 1024 ** 3
+MAX_EDGE = 1_600
+
+
+def limit_memory() -> None:
+    """A hostile PDF may ask for any amount of memory; only this helper should run out of it."""
+    try:
+        import resource
+
+        resource.setrlimit(resource.RLIMIT_AS, (MAX_MEMORY, MAX_MEMORY))
+    except (ImportError, ValueError, OSError):
+        pass  # macOS refuses this limit; the time limit still applies.
+
+
 def fail(message: str) -> None:
     print(message, file=sys.stderr)
     raise SystemExit(1)
@@ -26,6 +40,7 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    limit_memory()
     source = Path(args.pdf)
     if not source.is_file():
         fail("PDF file was not found.")
@@ -80,8 +95,8 @@ def main() -> None:
             for index in range(render_count):
                 page = document[index]
                 width, height = page.get_size()
-                scale = min(1.35, 1_600 / max(width, height, 1))
-                bitmap = page.render(scale=max(scale, 0.1))
+                scale = min(1.35, MAX_EDGE / max(width, height, 1))
+                bitmap = page.render(scale=scale)
                 image = bitmap.to_pil().convert("RGB")
                 target = render_dir / f"page-{index + 1}.jpg"
                 image.save(target, format="JPEG", quality=78, optimize=True)
@@ -95,7 +110,7 @@ def main() -> None:
         except Exception as error:
             fail(f"Unable to render scanned PDF: {error}")
 
-    print(json.dumps({
+    result = json.dumps({
         "pageLimit": args.max_pages,
         "characterLimit": args.max_chars,
         "pageCount": page_count,
@@ -104,7 +119,9 @@ def main() -> None:
         "truncated": page_count > processed_pages or text_truncated,
         "encrypted": False,
         "renderedPages": rendered_pages,
-    }, ensure_ascii=False))
+    }, ensure_ascii=False)
+    # Not print(): a damaged character in a PDF's text must not stop the answer.
+    sys.stdout.buffer.write(result.encode("utf-8", "replace"))
 
 
 if __name__ == "__main__":

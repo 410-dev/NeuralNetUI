@@ -1,14 +1,14 @@
 import { authErrorResponse, requireUser } from "@/lib/auth";
-import { moveUploadsToTrash, purgeDeletedUploads, storagePage, type StorageSort } from "@/lib/uploads";
+import { moveUploadsToTrash, storagePage, type StorageSort } from "@/lib/uploads";
 import { readConfig } from "@/lib/config";
-import { deleteReferencedConversationsAndUpload } from "@/lib/conversations";
+import { deleteReferencedConversationsAndUpload, purgeTrash } from "@/lib/conversations";
 import { disposeConversationTools } from "@/lib/tools";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 export async function GET(request: Request) {
-  try { const user = requireUser(request);const query=new URL(request.url).searchParams;const config=await readConfig();await purgeDeletedUploads(user.id,config.userStorageSettings.trashRetentionDays);const result=await storagePage(user.id,{page:Number(query.get("page")||1),pageSize:Number(query.get("pageSize")||24),sort:String(query.get("sort")||"created_desc") as StorageSort,query:String(query.get("q")||""),state:"active",attachableOnly:query.get("attachable")==="1"});const{trashQuotaBytes:_trashQuotaBytes,trashUsedBytes:_trashUsedBytes,...visible}=result;return Response.json(visible); }
+  try { const user = requireUser(request);const query=new URL(request.url).searchParams;const config=await readConfig();await purgeTrash(user.id,config.userStorageSettings.trashRetentionDays);const result=await storagePage(user.id,{page:Number(query.get("page")||1),pageSize:Number(query.get("pageSize")||24),sort:String(query.get("sort")||"created_desc") as StorageSort,query:String(query.get("q")||""),state:"active",attachableOnly:query.get("attachable")==="1"});const{trashQuotaBytes:_trashQuotaBytes,trashUsedBytes:_trashUsedBytes,...visible}=result;return Response.json(visible); }
   catch (error) { return authErrorResponse(error); }
 }
 
@@ -23,7 +23,10 @@ export async function DELETE(request: Request) {
       await deleteReferencedConversationsAndUpload(ids[0],conversationIds,user.id);
       await disposeConversationTools(user.id,conversationIds);
     }else await moveUploadsToTrash(ids, user.id);
-    const config=await readConfig();await purgeDeletedUploads(user.id,config.userStorageSettings.trashRetentionDays);
+    const config=await readConfig();await purgeTrash(user.id,config.userStorageSettings.trashRetentionDays);
     const result=await storagePage(user.id,{page:Number(body.page||1),pageSize:Number(body.pageSize||24),sort:String(body.sort||"created_desc") as StorageSort,query:String(body.query||""),state:"active"});const{trashQuotaBytes:_trashQuotaBytes,trashUsedBytes:_trashUsedBytes,...visible}=result;return Response.json(visible);
-  } catch (error) { return Response.json({ error: error instanceof Error ? error.message : "Storage operation failed." }, { status: 400 }); }
+  } catch (error) {
+    if (error && typeof error === "object" && "status" in error) return authErrorResponse(error);
+    return Response.json({ error: error instanceof Error ? error.message : "Storage operation failed." }, { status: 400 });
+  }
 }

@@ -1,4 +1,6 @@
 import type Database from "better-sqlite3";
+import { chatRevision } from "./053-chat-revision.ts";
+import { uploadPurpose } from "./054-upload-purpose.ts";
 import { customModels } from "./055-custom-models.ts";
 import { contextWindows } from "./056-context-windows.ts";
 
@@ -10,7 +12,7 @@ import { contextWindows } from "./056-context-windows.ts";
  */
 export type Migration = { version: number; name: string; up: (connection: Database.Database) => void };
 
-const MIGRATIONS: Migration[] = [customModels, contextWindows];
+const MIGRATIONS: Migration[] = [chatRevision, uploadPurpose, customModels, contextWindows];
 
 export function runMigrations(connection: Database.Database, migrations: Migration[] = MIGRATIONS) {
   const applied = connection.prepare("SELECT 1 FROM schema_migrations WHERE version = ?");

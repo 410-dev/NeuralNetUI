@@ -12,6 +12,8 @@ export async function register() {
   ensureAgentScheduler();
   const { ensureScheduleClock } = await import("./lib/schedules/clock");
   ensureScheduleClock();
+  const { ensureRetentionMaintenanceScheduled } = await import("./lib/retention-maintenance");
+  ensureRetentionMaintenanceScheduled();
   const { ensureSsoChecks } = await import("./lib/sso");
   ensureSsoChecks();
 }

@@ -1,17 +1,19 @@
 import { constants, promises as fs, renameSync, rmSync } from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import sharp from "sharp";
+import { openImage } from "./images.ts";
 import { assertUploadSignature, decodeTextDocument, extractPdf, isSupportedUploadMimeType, pdfModelContent, sniffRasterMimeType, type ModelContentPart, type PdfExtraction } from "./document-processing.ts";
 import type { ArtifactKind, ModelConfig, StorageFile, StoredAttachment, ToolSettings } from "./types.ts";
 import { completeStorageMigration, dataDir, db, storageMigrationCompleted } from "./database.ts";
 import { resolvedVisionSettings } from "./vision-settings.ts";
 import { isEditableStorageFile } from "./storage-file-view.ts";
 import { isTextAttachmentType, textAttachmentMimeType } from "./text-attachments.ts";
-import { countedChatBytes, usedStorageBytes } from "./storage-usage.ts";
+import { assertRoom, countedChatBytes, countedDeletedChatBytes, trashQuotaBytes } from "./storage-usage.ts";
 import { fileInside, placeFile, type FolderTarget } from "./drive-tree.ts";
 
-const uploadsDir = path.join(dataDir, "uploads");
+export { remainingStorageBytes } from "./storage-usage.ts";
+
+export const uploadsDir = path.join(dataDir, "uploads");
 const legacyMigrationName = "legacy-uploads-v1";
 let legacyMigration: Promise<void> | undefined;
 const modelImageJobs = new Map<string, Promise<string>>();
@@ -39,10 +41,7 @@ const pathsFor = (id: string) => {
   return {
     original: path.join(uploadsDir, `${id}.original`),
     thumbnail: path.join(uploadsDir, `${id}.thumbnail`),
-    legacyModelImage: path.join(uploadsDir, `${id}.model.jpg`),
-    previousModelImage: path.join(uploadsDir, `${id}.model-v2.jpg`),
     extraction: path.join(uploadsDir, `${id}.pdf.json`),
-    metadata: path.join(uploadsDir, `${id}.json`),
   };
 };
 
@@ -109,12 +108,8 @@ export async function ensureLegacyUploadsMigrated() {
 
 function insertWithinQuota(row: { id:string; name:string; mimeType:string; size:number; width?:number; height?:number; userId:string; retained:boolean; reservationId?:string; folder?:FolderTarget }) {
   db.transaction(() => {
-    const quota = db.prepare("SELECT storage_quota_bytes AS quota FROM users WHERE id = ?").get(row.userId) as { quota: number } | undefined;
-    if (!quota) throw new Error("Storage owner not found.");
-    if(row.reservationId){const reservation=db.prepare("SELECT size,completed_upload_id AS completedUploadId FROM storage_upload_sessions WHERE id=? AND user_id=?").get(row.reservationId,row.userId) as {size:number;completedUploadId:string|null}|undefined;if(!reservation||reservation.size!==row.size)throw new Error("Upload reservation not found.");if(reservation.completedUploadId)throw new Error("Upload is already complete.");}
-    const used = usedStorageBytes(row.userId);
-    const pending=(db.prepare("SELECT COALESCE(SUM(size),0) AS bytes FROM storage_upload_sessions WHERE user_id=? AND completed_upload_id IS NULL AND (? IS NULL OR id<>?)").get(row.userId,row.reservationId??null,row.reservationId??null) as {bytes:number}).bytes;
-    if (used + pending + row.size > quota.quota) throw new Error(`Storage quota exceeded (${used + pending + row.size} / ${quota.quota} bytes).`);
+    if(row.reservationId){const reservation=db.prepare("SELECT size,completed_upload_id AS completedUploadId FROM storage_upload_sessions WHERE id=? AND user_id=? AND purpose='file'").get(row.reservationId,row.userId) as {size:number;completedUploadId:string|null}|undefined;if(!reservation||reservation.size!==row.size)throw new Error("Upload reservation not found.");if(reservation.completedUploadId)throw new Error("Upload is already complete.");}
+    assertRoom(row.userId,row.size,{exceptSession:row.reservationId});
     db.prepare(`INSERT INTO uploads(id, name, mime_type, size, width, height, created_at, user_id, retained) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(row.id, row.name, row.mimeType, row.size, row.width ?? null, row.height ?? null, new Date().toISOString(), row.userId, Number(row.retained));
     if(row.folder)placeFile(row.userId,row.id,row.folder);
@@ -122,24 +117,8 @@ function insertWithinQuota(row: { id:string; name:string; mimeType:string; size:
   })();
 }
 
-function assertQuotaPreflight(userId:string,size:number,reservationId?:string){
-  const quota=db.prepare("SELECT storage_quota_bytes AS quota FROM users WHERE id = ?").get(userId) as {quota:number}|undefined;
-  if(!quota)throw new Error("Storage owner not found.");
-  const used=usedStorageBytes(userId);
-  const pending=(db.prepare("SELECT COALESCE(SUM(size),0) AS bytes FROM storage_upload_sessions WHERE user_id=? AND completed_upload_id IS NULL AND (? IS NULL OR id<>?)").get(userId,reservationId??null,reservationId??null) as {bytes:number}).bytes;
-  if(used+pending+size>quota.quota)throw new Error(`Storage quota exceeded (${used+pending+size} / ${quota.quota} bytes).`);
-}
-
-/** Bytes the account can still add to private storage, counting uploads that are still in progress. */
-export function remainingStorageBytes(userId:string){
-  const quota=db.prepare("SELECT storage_quota_bytes AS quota FROM users WHERE id = ?").get(userId) as {quota:number}|undefined;
-  if(!quota)return 0;
-  const used=usedStorageBytes(userId);
-  const pending=(db.prepare("SELECT COALESCE(SUM(size),0) AS bytes FROM storage_upload_sessions WHERE user_id=? AND completed_upload_id IS NULL").get(userId) as {bytes:number}).bytes;
-  return Math.max(0,quota.quota-used-pending);
-}
-
-function storedFileMimeType(header:Buffer,name:string){
+/** What a file is, from its first bytes; only what they do not tell comes from its name. */
+export function storedFileMimeType(header:Buffer,name:string){
   const raster=sniffRasterMimeType(header);if(raster)return raster;
   if(header.subarray(0,5).toString("ascii")==="%PDF-")return "application/pdf";
   return FILE_MIME_TYPES[path.extname(name).toLowerCase()]||"application/octet-stream";
@@ -170,10 +149,10 @@ function availableArtifactName(requested:string,names:Set<string>){
   throw new Error("A unique artifact filename could not be allocated.");
 }
 
-async function createStoredThumbnail(source:string,destination:string){
+async function createStoredThumbnail(source:string,destination:string,mimeType:string){
   const temporary=`${destination}.${randomUUID()}.tmp`;
   try{
-    const image=sharp(source,{limitInputPixels:200_000_000});const metadata=await image.metadata();
+    const{image,metadata}=await openImage(source,mimeType,{limitInputPixels:200_000_000});
     await image.rotate().resize({width:512,height:512,fit:"inside",withoutEnlargement:true}).jpeg({quality:78,mozjpeg:true}).toFile(temporary);
     await fs.rename(temporary,destination);
     return{width:metadata.width,height:metadata.height};
@@ -186,7 +165,7 @@ export async function saveHostFile(sourcePath:string,userId:string,nameInput?:st
   const source=path.resolve(sourcePath);const sourceStats=await fs.stat(source);
   if(!sourceStats.isFile())throw new Error("Only regular files can be stored.");
   if(!Number.isSafeInteger(sourceStats.size)||sourceStats.size<0)throw new Error("The file size is not supported.");
-  assertQuotaPreflight(userId,sourceStats.size);
+  assertRoom(userId,sourceStats.size);
   const id=randomUUID();const paths=pathsFor(id);const temporary=`${paths.original}.${randomUUID()}.tmp`;
   await fs.mkdir(uploadsDir,{recursive:true});
   try{
@@ -194,7 +173,7 @@ export async function saveHostFile(sourcePath:string,userId:string,nameInput?:st
     await fs.chmod(temporary,0o600).catch(()=>undefined);
     const copied=await fs.stat(temporary);if(!copied.isFile()||copied.size!==sourceStats.size)throw new Error("The source file changed while it was being copied.");
     const handle=await fs.open(temporary,"r");const header=Buffer.alloc(Math.min(32,copied.size));try{if(header.length)await handle.read(header,0,header.length,0);}finally{await handle.close();}
-    const name=nameInput===undefined?path.basename(source).slice(0,240)||"file":safeStoredName(nameInput);let mimeType=storedFileMimeType(header,name);const dimensions=mimeType.startsWith("image/")?await createStoredThumbnail(temporary,paths.thumbnail):undefined;
+    const name=nameInput===undefined?path.basename(source).slice(0,240)||"file":safeStoredName(nameInput);let mimeType=storedFileMimeType(header,name);const dimensions=mimeType.startsWith("image/")?await createStoredThumbnail(temporary,paths.thumbnail,mimeType):undefined;
     if(mimeType.startsWith("image/")&&!dimensions)mimeType="application/octet-stream";
     const metadata:StoredAttachment={id,name,mimeType,size:copied.size,width:dimensions?.width,height:dimensions?.height,url:`/api/uploads/${id}`,...(mimeType.startsWith("image/")?{thumbnailUrl:`/api/uploads/${id}?variant=thumbnail`}:{})};
     await fs.rename(temporary,paths.original);insertWithinQuota({...metadata,userId,retained:true,folder});
@@ -203,21 +182,29 @@ export async function saveHostFile(sourcePath:string,userId:string,nameInput?:st
   }catch(error){await Promise.all([temporary,paths.original,paths.thumbnail].map(target=>fs.unlink(target).catch(()=>undefined)));throw error;}
 }
 
+/** The staging folder stays in the data folder when the uploads move to another disk, and a rename cannot cross disks. */
+async function moveIntoUploads(source:string,target:string){
+  try{await fs.rename(source,target);return;}catch(error){if((error as NodeJS.ErrnoException).code!=="EXDEV")throw error;}
+  const temporary=`${target}.${randomUUID()}.tmp`;
+  try{await fs.copyFile(source,temporary,constants.COPYFILE_EXCL);await fs.rename(temporary,target);}finally{await fs.unlink(temporary).catch(()=>undefined);}
+  await fs.unlink(source).catch(()=>undefined);
+}
+
 /** Move an already assembled upload into retained owner-only storage without buffering it in memory. */
 export async function saveStagedUpload(sourcePath:string,nameInput:string,userId:string,reservationId:string,folder?:FolderTarget){
   await ensureLegacyUploadsMigrated();
   const source=path.resolve(sourcePath);const sourceStats=await fs.stat(source);
   if(!sourceStats.isFile())throw new Error("Only regular files can be stored.");
   if(!Number.isSafeInteger(sourceStats.size)||sourceStats.size<0)throw new Error("The file size is not supported.");
-  assertQuotaPreflight(userId,sourceStats.size,reservationId);
+  assertRoom(userId,sourceStats.size,{exceptSession:reservationId});
   const name=safeStoredName(nameInput);const id=randomUUID();const paths=pathsFor(id);const handle=await fs.open(source,"r");const header=Buffer.alloc(Math.min(32,sourceStats.size));
   try{if(header.length)await handle.read(header,0,header.length,0);}finally{await handle.close();}
-  let mimeType=storedFileMimeType(header,name);const dimensions=mimeType.startsWith("image/")?await createStoredThumbnail(source,paths.thumbnail):undefined;
+  let mimeType=storedFileMimeType(header,name);const dimensions=mimeType.startsWith("image/")?await createStoredThumbnail(source,paths.thumbnail,mimeType):undefined;
   if(mimeType.startsWith("image/")&&!dimensions)mimeType="application/octet-stream";
   const metadata:StoredAttachment={id,name,mimeType,size:sourceStats.size,width:dimensions?.width,height:dimensions?.height,url:`/api/uploads/${id}`,...(mimeType.startsWith("image/")?{thumbnailUrl:`/api/uploads/${id}?variant=thumbnail`}:{})};
   await fs.mkdir(uploadsDir,{recursive:true});
   try{
-    await fs.rename(source,paths.original);await fs.chmod(paths.original,0o600).catch(()=>undefined);
+    await moveIntoUploads(source,paths.original);await fs.chmod(paths.original,0o600).catch(()=>undefined);
     insertWithinQuota({...metadata,userId,retained:true,reservationId,folder});return metadata;
   }catch(error){await Promise.all([paths.original,paths.thumbnail].map(target=>fs.unlink(target).catch(()=>undefined)));throw error;}
 }
@@ -225,7 +212,7 @@ export async function saveStagedUpload(sourcePath:string,nameInput:string,userId
 export async function saveTextFile(nameInput:string,kind:"markdown"|"text",content:string,userId:string,folder?:FolderTarget){
   const extension=kind==="markdown"?".md":"";let name=safeStoredName(nameInput);if(extension&&!name.toLowerCase().endsWith(extension))name=`${name.replace(/\.(?:md|txt)$/i,"")}${extension}`;
   const mimeType=kind==="markdown"?"text/markdown":FILE_MIME_TYPES[path.extname(name).toLowerCase()]||"text/plain";
-  const data=Buffer.from(content,"utf8");assertQuotaPreflight(userId,data.length);const id=randomUUID();const paths=pathsFor(id);const temporary=`${paths.original}.${randomUUID()}.tmp`;
+  const data=Buffer.from(content,"utf8");assertRoom(userId,data.length);const id=randomUUID();const paths=pathsFor(id);const temporary=`${paths.original}.${randomUUID()}.tmp`;
   const metadata:StoredAttachment={id,name,mimeType,size:data.length,url:`/api/uploads/${id}`};await fs.mkdir(uploadsDir,{recursive:true});
   try{await fs.writeFile(temporary,data,{mode:0o600,flag:"wx"});await fs.rename(temporary,paths.original);insertWithinQuota({...metadata,userId,retained:true,folder});return metadata;}
   catch(error){await Promise.all([temporary,paths.original].map(target=>fs.unlink(target).catch(()=>undefined)));throw error;}
@@ -245,48 +232,38 @@ export async function saveArtifactFile(title:string,kind:ArtifactKind,content:st
   const data=Buffer.from(content,"utf8"),mimeType=FILE_MIME_TYPES[ARTIFACT_EXTENSIONS[kind]];
   const temporary=path.join(uploadsDir,`.artifact-${randomUUID()}.tmp`);
   await fs.mkdir(uploadsDir,{recursive:true});await fs.writeFile(temporary,data,{mode:0o600,flag:"wx"});
-  let targetOriginal="",backup="",replacementInstalled=false;
+  let created="";
   try{
-    const saved=db.transaction(()=>{
+    return db.transaction(()=>{
       const conversation=db.prepare("SELECT 1 FROM conversations WHERE id=? AND user_id=? AND deleted_at IS NULL").get(conversationId,userId);
       if(!conversation)throw new Error("Artifact conversation not found.");
-      const account=db.prepare("SELECT storage_quota_bytes AS quota FROM users WHERE id=?").get(userId) as {quota:number}|undefined;
-      if(!account)throw new Error("Storage owner not found.");
-      const used=usedStorageBytes(userId);
-      const pending=(db.prepare("SELECT COALESCE(SUM(size),0) AS bytes FROM storage_upload_sessions WHERE user_id=? AND completed_upload_id IS NULL").get(userId) as {bytes:number}).bytes;
       const linked=db.prepare(`SELECT u.id,u.name,u.mime_type,u.size,u.width,u.height FROM artifact_storage_links l JOIN uploads u ON u.id=l.upload_id WHERE l.user_id=? AND l.conversation_id=? AND l.artifact_key=? AND u.user_id=? AND u.deleted_at IS NULL`).get(userId,conversationId,artifactKey,userId) as UploadRow|undefined;
       // With a folder, only a copy inside that folder is rewritten; otherwise a new one is made there.
       const stamp=new Date().toISOString();
       if(linked&&(!folder?.within||fileInside(userId,linked.id,folder.within))){
-        if(used-linked.size+pending+data.length>account.quota)throw new Error("Storage quota exceeded by the updated artifact.");
-        const paths=pathsFor(linked.id);targetOriginal=paths.original;backup=`${paths.original}.${randomUUID()}.bak`;
-        renameSync(paths.original,backup);renameSync(temporary,paths.original);replacementInstalled=true;
+        assertRoom(userId,data.length,{replacing:linked.size});
         db.prepare("UPDATE uploads SET mime_type=?,size=? WHERE id=? AND user_id=? AND deleted_at IS NULL").run(mimeType,data.length,linked.id,userId);
         db.prepare("UPDATE artifact_storage_links SET updated_at=? WHERE user_id=? AND conversation_id=? AND artifact_key=?").run(stamp,userId,conversationId,artifactKey);
         const attachment=toAttachment({...linked,mime_type:mimeType,size:data.length});
+        // Last, when nothing can fail any more: a rename replaces the old content in one step.
+        renameSync(temporary,pathsFor(linked.id).original);
         return{attachment,requestedName,fileName:attachment.name,action:"updated" as const,nameChanged:attachment.name!==requestedName};
       }
-      if(used+pending+data.length>account.quota)throw new Error("Storage quota exceeded by the artifact.");
+      assertRoom(userId,data.length);
       const activeNames=new Set((db.prepare("SELECT name FROM uploads WHERE user_id=? AND deleted_at IS NULL").all(userId) as Array<{name:string}>).map(row=>row.name.toLowerCase()));
       for(const row of db.prepare(`SELECT l.artifact_key AS name FROM artifact_storage_links l JOIN uploads u ON u.id=l.upload_id WHERE l.user_id=? AND u.deleted_at IS NULL`).all(userId) as Array<{name:string}>)activeNames.add(row.name.toLowerCase());
       const name=availableArtifactName(requestedName,activeNames),id=randomUUID(),paths=pathsFor(id);
-      targetOriginal=paths.original;renameSync(temporary,paths.original);replacementInstalled=true;
+      renameSync(temporary,paths.original);created=paths.original;
       db.prepare("INSERT INTO uploads(id,name,mime_type,size,width,height,created_at,user_id,retained) VALUES(?,?,?,?,NULL,NULL,?,?,1)").run(id,name,mimeType,data.length,stamp,userId);
       db.prepare(`INSERT INTO artifact_storage_links(user_id,conversation_id,artifact_key,upload_id,created_at,updated_at) VALUES(?,?,?,?,?,?) ON CONFLICT(user_id,conversation_id,artifact_key) DO UPDATE SET upload_id=excluded.upload_id,updated_at=excluded.updated_at`).run(userId,conversationId,artifactKey,id,stamp,stamp);
       if(folder)placeFile(userId,id,folder);
       const attachment:StoredAttachment={id,name,mimeType,size:data.length,url:`/api/uploads/${id}`};
       return{attachment,requestedName,fileName:name,action:"created" as const,nameChanged:name!==requestedName};
     })();
-    if(backup)rmSync(backup,{force:true});
-    return saved;
   }catch(error){
-    if(replacementInstalled&&targetOriginal)try{rmSync(targetOriginal,{force:true});}catch{/* best-effort rollback */}
-    if(backup&&targetOriginal)try{renameSync(backup,targetOriginal);}catch{/* preserve the original error */}
+    if(created)try{rmSync(created,{force:true});}catch{/* best-effort rollback */}
     throw error;
-  }finally{
-    try{rmSync(temporary,{force:true});}catch{/* best-effort cleanup */}
-    if(backup)try{rmSync(backup,{force:true});}catch{/* best-effort cleanup */}
-  }
+  }finally{try{rmSync(temporary,{force:true});}catch{/* best-effort cleanup */}}
 }
 
 /** Text attachments may be as large as the larger of the text download and PDF limits; the model sees a character-capped excerpt. */
@@ -326,7 +303,7 @@ export async function saveUpload(file: File, thumbnail: File | undefined, userId
       await fs.writeFile(extractionTemp, JSON.stringify(extraction), { encoding: "utf8", mode: 0o600 });
     } else if (thumbnail) {
       const thumbnailData = Buffer.from(await thumbnail.arrayBuffer()); assertUploadSignature(thumbnailData, thumbnail.type);
-      await sharp(thumbnailData,{limitInputPixels:40_000_000}).rotate().resize({width:512,height:512,fit:"inside",withoutEnlargement:true}).jpeg({quality:78,mozjpeg:true}).toFile(thumbnailTemp);
+      await (await openImage(thumbnailData,thumbnail.type.toLowerCase(),{limitInputPixels:40_000_000})).image.rotate().resize({width:512,height:512,fit:"inside",withoutEnlargement:true}).jpeg({quality:78,mozjpeg:true}).toFile(thumbnailTemp);
       await fs.chmod(thumbnailTemp,0o600).catch(()=>undefined);
     }
     await fs.rename(originalTemp, paths.original);
@@ -349,7 +326,7 @@ export async function saveGeneratedImage(buffer: Buffer, userId: string, name = 
   try {
     await fs.writeFile(temporary, buffer, { mode: 0o600 });
     await fs.rename(temporary, paths.original);
-    const measured = await createStoredThumbnail(paths.original,paths.thumbnail);
+    const measured = await createStoredThumbnail(paths.original,paths.thumbnail,mimeType);
     const metadata: StoredAttachment = { id, name: name.slice(0, 240), mimeType, size: buffer.length, width: measured?.width ?? dimensions?.width, height: measured?.height ?? dimensions?.height, url: `/api/uploads/${id}`, thumbnailUrl: `/api/uploads/${id}?variant=thumbnail` };
     insertWithinQuota({ ...metadata, userId, retained: true, folder });
     return { metadata, path: paths.original };
@@ -386,7 +363,7 @@ export async function storagePage(userId:string,input:{page?:number;pageSize?:nu
   const order:{[key in StorageSort]:string}={created_desc:"u.created_at DESC,u.id",created_asc:"u.created_at ASC,u.id",name_asc:"LOWER(u.name) ASC,u.id",name_desc:"LOWER(u.name) DESC,u.id",size_asc:"u.size ASC,u.id",size_desc:"u.size DESC,u.id"};
   const rows=db.prepare(`SELECT u.id,u.name,u.mime_type,u.size,u.width,u.height,u.created_at,u.deleted_at,u.retained,(SELECT COUNT(DISTINCT m.conversation_id) FROM message_attachments ma JOIN messages m ON m.id=ma.message_id JOIN conversations c ON c.id=m.conversation_id WHERE ma.upload_id=u.id AND c.deleted_at IS NULL) AS reference_count FROM uploads u WHERE u.user_id=? ${stateSql} ${attachableSql} ${searchSql} ORDER BY ${order[sort]} LIMIT ? OFFSET ?`).all(userId,...filterArgs,pageSize,(page-1)*pageSize) as UploadRow[];
   const files:StorageFile[]=rows.map(row=>({...toAttachment(row),createdAt:row.created_at!,referenceCount:row.reference_count||0,retained:row.retained===1,...(row.deleted_at?{deletedAt:row.deleted_at}:{})}));
-  const chatUsedBytes=countedChatBytes(userId);return{quotaBytes:account.quotaBytes,usedBytes:account.usedBytes+chatUsedBytes,chatUsedBytes,trashQuotaBytes:account.trashQuotaBytes,trashUsedBytes:account.trashUsedBytes,total,page,pageSize,pageCount,sort,query,state,files};
+  const chatUsedBytes=countedChatBytes(userId);return{quotaBytes:account.quotaBytes,usedBytes:account.usedBytes+chatUsedBytes,chatUsedBytes,trashQuotaBytes:account.trashQuotaBytes,trashUsedBytes:account.trashUsedBytes+countedDeletedChatBytes(userId),total,page,pageSize,pageCount,sort,query,state,files};
 }
 
 export async function readUpload(id: string, userId: string) {
@@ -412,37 +389,19 @@ export async function renameStoredFile(id:string,userId:string,nameInput:string)
 async function replaceStoredTextFileUnlocked(id:string,userId:string,content:string){
   const {metadata,paths}=await readUpload(id,userId);
   if(!isEditableStorageFile(metadata.name,metadata.mimeType))throw new Error("This file type cannot be edited as text.");
-  const data=Buffer.from(content,"utf8"),temporary=`${paths.original}.${randomUUID()}.tmp`,backup=`${paths.original}.${randomUUID()}.bak`;
-  await fs.writeFile(temporary,data,{mode:0o600,flag:"wx"});
-  let originalMoved=false,replacementInstalled=false;
+  const data=Buffer.from(content,"utf8"),temporary=`${paths.original}.${randomUUID()}.tmp`;
   try{
+    await fs.writeFile(temporary,data,{mode:0o600,flag:"wx"});
     db.transaction(()=>{
       const row=db.prepare("SELECT size FROM uploads WHERE id=? AND user_id=? AND deleted_at IS NULL").get(id,userId) as {size:number}|undefined;
       if(!row)throw Object.assign(new Error("Attachment not found."),{code:"ENOENT"});
-      const account=db.prepare("SELECT storage_quota_bytes AS quota FROM users WHERE id=?").get(userId) as {quota:number}|undefined;
-      if(!account)throw new Error("Storage owner not found.");
-      const used=usedStorageBytes(userId);
-      if(used-row.size+data.length>account.quota)throw new Error("Storage quota exceeded by the edited file.");
+      assertRoom(userId,data.length,{replacing:row.size});
+      db.prepare("UPDATE uploads SET size=? WHERE id=?").run(data.length,id);
+      // Last: a rename replaces the old content in one step, and a stop before it leaves the old file as it was.
+      renameSync(temporary,paths.original);
     })();
-    await fs.rename(paths.original,backup);originalMoved=true;
-    await fs.rename(temporary,paths.original);replacementInstalled=true;
-    db.transaction(()=>{
-      const row=db.prepare("SELECT size FROM uploads WHERE id=? AND user_id=? AND deleted_at IS NULL").get(id,userId) as {size:number}|undefined;
-      if(!row)throw Object.assign(new Error("Attachment not found."),{code:"ENOENT"});
-      const account=db.prepare("SELECT storage_quota_bytes AS quota FROM users WHERE id=?").get(userId) as {quota:number}|undefined;
-      if(!account)throw new Error("Storage owner not found.");
-      const used=usedStorageBytes(userId);
-      if(used-row.size+data.length>account.quota)throw new Error("Storage quota exceeded by the edited file.");
-      const result=db.prepare("UPDATE uploads SET size=? WHERE id=? AND user_id=? AND deleted_at IS NULL").run(data.length,id,userId);
-      if(!result.changes)throw Object.assign(new Error("Attachment not found."),{code:"ENOENT"});
-    })();
-    await fs.unlink(backup);
     return{...metadata,size:data.length};
-  }catch(error){
-    if(replacementInstalled)await fs.unlink(paths.original).catch(()=>undefined);
-    if(originalMoved)await fs.rename(backup,paths.original).catch(()=>undefined);
-    throw error;
-  }finally{await fs.unlink(temporary).catch(()=>undefined);await fs.unlink(backup).catch(()=>undefined);}
+  }finally{await fs.unlink(temporary).catch(()=>undefined);}
 }
 
 /** Replace an owner-scoped editable text file while serializing writes to the same stored object. */
@@ -479,7 +438,8 @@ export async function readUploadModelContent(id: string, userId: string, setting
         try { await fs.access(destination); return destination; } catch { /* Build the immutable derivative once. */ }
         const temporary = `${destination}.${randomUUID()}.tmp`;
         try {
-          await sharp(paths.original, { limitInputPixels: 200_000_000, sequentialRead: true, pages: 1 }).rotate()
+          const { image } = await openImage(paths.original, metadata.mimeType, { limitInputPixels: 200_000_000, sequentialRead: true, pages: 1 });
+          await image.rotate()
             .resize({ width: vision.maxEdgePixels, height: vision.maxEdgePixels, fit: "inside", withoutEnlargement: true })
             .flatten({ background: "#ffffff" }).jpeg({ quality: 82, mozjpeg: true }).toFile(temporary);
           await fs.chmod(temporary, 0o600).catch(() => undefined); await fs.rename(temporary, destination); return destination;
@@ -494,7 +454,8 @@ export async function readUploadModelContent(id: string, userId: string, setting
     let cached: PdfExtraction | undefined;
     try {
       const candidate = JSON.parse(await fs.readFile(/* turbopackIgnore: true */ paths.extraction, "utf8")) as PdfExtraction;
-      if (candidate.pageLimit === settings.pdfPageLimit && candidate.characterLimit === settings.pdfTextCharacterLimit) cached = candidate;
+      // Page images are drawn anew for every use. A path that comes from a stored file is never read.
+      if (candidate.pageLimit === settings.pdfPageLimit && candidate.characterLimit === settings.pdfTextCharacterLimit && typeof candidate.text === "string") cached = { ...candidate, renderedPages: [] };
     } catch { /* Rebuild missing or stale extraction cache. */ }
     if (!cached) {
       cached = await extractPdf(paths.original, settings, signal);
@@ -539,20 +500,44 @@ export function trashFiles(unique: string[], userId: string) {
   })();
 }
 
-export async function restoreUpload(id:string,userId:string){await ensureLegacyUploadsMigrated();assertId(id);db.transaction(()=>{const row=db.prepare("SELECT size FROM uploads WHERE id=? AND user_id=? AND deleted_at IS NOT NULL").get(id,userId) as {size:number}|undefined;if(!row)throw Object.assign(new Error("Deleted file not found."),{code:"ENOENT"});const account=db.prepare("SELECT storage_quota_bytes AS quota FROM users WHERE id=?").get(userId) as {quota:number};const used=usedStorageBytes(userId);if(used+row.size>account.quota)throw new Error("Storage quota exceeded; increase the active quota before restoring this file.");db.prepare("UPDATE uploads SET deleted_at=NULL WHERE id=? AND user_id=? AND deleted_at IS NOT NULL").run(id,userId);})();}
+export async function restoreUpload(id:string,userId:string){
+  await ensureLegacyUploadsMigrated();assertId(id);
+  db.transaction(()=>{
+    const row=db.prepare("SELECT size FROM uploads WHERE id=? AND user_id=? AND deleted_at IS NOT NULL").get(id,userId) as {size:number}|undefined;
+    if(!row)throw Object.assign(new Error("Deleted file not found."),{code:"ENOENT"});
+    assertRoom(userId,row.size);
+    db.prepare("UPDATE uploads SET deleted_at=NULL WHERE id=?").run(id);
+  })();
+}
 
 export async function permanentlyDeleteUpload(id:string,userId:string){await ensureLegacyUploadsMigrated();assertId(id);const row=db.prepare("SELECT 1 FROM uploads WHERE id=? AND user_id=? AND deleted_at IS NOT NULL").get(id,userId);if(!row)throw Object.assign(new Error("Deleted file not found."),{code:"ENOENT"});const references=(db.prepare("SELECT COUNT(*) AS count FROM message_attachments WHERE upload_id=?").get(id) as {count:number}).count;if(references)throw new Error("Delete or permanently remove the referenced conversation first.");db.prepare("DELETE FROM uploads WHERE id=? AND user_id=? AND deleted_at IS NOT NULL").run(id,userId);await deleteUploadFiles(id);}
 
-export async function purgeDeletedUploads(userId:string,retentionDays:number){
-  await ensureLegacyUploadsMigrated();const cutoff=new Date(Date.now()-Math.max(1,Math.min(60,Math.floor(retentionDays)))*86400_000).toISOString();
-  const selected=db.transaction(()=>{const account=db.prepare("SELECT trash_quota_bytes AS quota FROM users WHERE id=?").get(userId) as {quota:number}|undefined;if(!account)return[] as string[];const rows=db.prepare("SELECT id,size,deleted_at,EXISTS(SELECT 1 FROM message_attachments WHERE upload_id=uploads.id) AS referenced FROM uploads WHERE user_id=? AND deleted_at IS NOT NULL ORDER BY deleted_at,id").all(userId) as Array<{id:string;size:number;deleted_at:string;referenced:number}>;let used=rows.reduce((sum,row)=>sum+row.size,0);const ids:string[]=[];for(const row of rows)if(!row.referenced&&(row.deleted_at<=cutoff||used>account.quota)){ids.push(row.id);used-=row.size;}for(const id of ids)db.prepare("DELETE FROM uploads WHERE id=? AND user_id=? AND deleted_at IS NOT NULL").run(id,userId);return ids;})();
-  await Promise.all(selected.map(id=>deleteUploadFiles(id)));return selected.length;
+/** Files that were in the trash too long, or the oldest of them while it is too full. `otherBytes`: deleted chats that count as well. */
+export async function purgeDeletedUploads(userId:string,retentionDays:number,otherBytes=countedDeletedChatBytes(userId)){
+  await ensureLegacyUploadsMigrated();
+  const cutoff=new Date(Date.now()-Math.max(1,Math.min(60,Math.floor(retentionDays)))*86400_000).toISOString();
+  const selected=db.transaction(()=>{
+    if(!db.prepare("SELECT 1 FROM users WHERE id=?").get(userId))return[] as string[];
+    const rows=db.prepare("SELECT id,size,deleted_at,EXISTS(SELECT 1 FROM message_attachments WHERE upload_id=uploads.id) AS referenced FROM uploads WHERE user_id=? AND deleted_at IS NOT NULL ORDER BY deleted_at,id").all(userId) as Array<{id:string;size:number;deleted_at:string;referenced:number}>;
+    const quota=trashQuotaBytes(userId),ids:string[]=[];
+    let used=rows.reduce((sum,row)=>sum+row.size,otherBytes);
+    for(const row of rows)if(!row.referenced&&(row.deleted_at<=cutoff||used>quota)){ids.push(row.id);used-=row.size;}
+    for(const id of ids)db.prepare("DELETE FROM uploads WHERE id=? AND user_id=? AND deleted_at IS NOT NULL").run(id,userId);
+    return ids;
+  })();
+  await deleteUploadFiles(selected);return selected.length;
 }
 
-export async function deleteUploadFiles(id: string) {
-  const paths = pathsFor(id);
-  const configuredDerivatives = await fs.readdir(uploadsDir).then(files => files.filter(file => file.startsWith(`${id}.model-v3-`) && file.endsWith(".jpg")).map(file => path.join(uploadsDir, file)), () => [] as string[]);
-  await Promise.all([...Object.values(paths), ...configuredDerivatives].map((target) => fs.unlink(target).catch((error: NodeJS.ErrnoException) => {
+/**
+ * Removes everything stored under these ids: the files themselves and what was derived from them (`derivedOnly`: just
+ * that). Reads the folder once.
+ */
+export async function deleteUploadFiles(ids: string | readonly string[], { derivedOnly = false }: { derivedOnly?: boolean } = {}) {
+  const wanted = new Set(typeof ids === "string" ? [ids] : ids);
+  wanted.forEach(assertId);
+  if (!wanted.size) return;
+  const files = (await fs.readdir(uploadsDir).catch(() => [] as string[])).filter(file => file.includes(".") && wanted.has(file.slice(0, file.indexOf("."))) && !(derivedOnly && /^[^.]+\.(original|thumbnail)$/.test(file)));
+  for (let start = 0; start < files.length; start += 32) await Promise.all(files.slice(start, start + 32).map(file => fs.unlink(path.join(uploadsDir, file)).catch((error: NodeJS.ErrnoException) => {
     if (error.code !== "ENOENT") throw error;
   })));
 }
@@ -568,6 +553,6 @@ export async function cleanupOrphanedUploads(settings: ToolSettings) {
     for (const row of rows) db.prepare("DELETE FROM uploads WHERE id = ?").run(row.id);
     return rows.map((row) => row.id);
   })();
-  await Promise.all(ids.map((id) => deleteUploadFiles(id)));
+  await deleteUploadFiles(ids);
   return ids.length;
 }

@@ -531,11 +531,11 @@ export interface Conversation {
   branches: ChatBranch[];
   createdAt: string;
   updatedAt: string;
-  /**
-   * The latest scheduled run that wrote into this chat, as the browser last saw it (not stored). A save that carries an
-   * older number gets back the scheduled messages it has not seen instead of dropping them; scheduledMerged says so.
-   */
+  /** Raised by every write on the server. A page sends back the one it loaded; an older one is refused (409, "stale"). */
+  revision?: number;
+  /** The latest scheduled run that wrote into this chat, as the browser last saw it (not stored). */
   scheduledSeq?: number;
+  /** Not sent any more: a save that has not seen a scheduled run is refused as stale. */
   scheduledMerged?: boolean;
 }
 
@@ -548,6 +548,8 @@ export interface ConversationSummary {
   deletedAt?: string;
   /** Set while the chat is pinned to the top of the history list. */
   pinnedAt?: string;
+  /** In the list of chats that use a file: this one is the agent's and cannot be deleted. */
+  agent?: true;
 }
 
 export type PublicConnectionConfig = Omit<ConnectionConfig, "apiKey"> & { apiKey: string; hasApiKey: boolean };

@@ -1,8 +1,9 @@
 import { createReadStream, promises as fs } from "node:fs";
 import { Readable } from "node:stream";
 import { NextResponse } from "next/server";
-import { searchConversations, deleteAllConversations, deleteConversations, deleteConversationsMatching, discardTemporaryConversations, listConversations, listConversationsPage, purgeExpiredConversations, readConversation, writeConversation } from "@/lib/conversations";
+import { searchConversations, deleteAllConversations, deleteConversations, deleteConversationsMatching, listConversations, listConversationsPage, purgeTrash, readConversation } from "@/lib/conversations";
 import { createZipArchive, type ZipEntry } from "@/lib/zip-archive";
+import { conversationError, saveFromPage } from "@/lib/conversation-route";
 import { authErrorResponse, requireUser } from "@/lib/auth";
 import { readConfig } from "@/lib/config";
 import { policiesFor } from "@/lib/policies";
@@ -17,26 +18,24 @@ export const dynamic = "force-dynamic";
  * single-chat export drops it.
  */
 async function conversationArchive(userId: string, includeReasoning: boolean) {
-  const summaries = await listConversations(userId);
-  const entries: ZipEntry[] = [];
-  const index: Array<{ id: string; title: string; file: string; updatedAt: string }> = [];
-  for (const summary of summaries) {
-    const conversation = await readConversation(summary.id, userId);
-    if (!conversation) continue;
-    const exported = includeReasoning ? conversation : { ...conversation, branches: conversation.branches.map((branch) => ({ ...branch, messages: branch.messages.map(({ reasoning: _reasoning, ...message }) => message) })) };
-    const file = `chats/${conversation.title.replace(/[^a-z0-9가-힣_-]+/gi, "-").slice(0, 80) || "chat"}-${conversation.id}.json`;
-    entries.push({ name: file, data: Buffer.from(JSON.stringify(exported, null, 2), "utf8") });
-    index.push({ id: conversation.id, title: conversation.title, file, updatedAt: conversation.updatedAt });
-  }
-  if (!entries.length) return null;
-  entries.unshift({ name: "chats.json", data: Buffer.from(JSON.stringify({ exportedAt: new Date().toISOString(), includeReasoning, chats: index }, null, 2), "utf8") });
-  return createZipArchive(entries);
+  const chats = (await listConversations(userId)).map(({ id, title, updatedAt }) => ({ id, title, file: `chats/${title.replace(/[^a-z0-9가-힣_-]+/gi, "-").slice(0, 80) || "chat"}-${id}.json`, updatedAt }));
+  if (!chats.length) return null;
+  const json = (name: string, value: unknown): ZipEntry => ({ name, data: Buffer.from(JSON.stringify(value, null, 2), "utf8") });
+  return createZipArchive((async function* () {
+    yield json("chats.json", { exportedAt: new Date().toISOString(), includeReasoning, chats });
+    // One chat in memory at a time; others are answered while it is compressed and written.
+    for (const { id, file } of chats) {
+      const conversation = await readConversation(id, userId);
+      if (!conversation) continue;
+      yield json(file, includeReasoning ? conversation : { ...conversation, branches: conversation.branches.map((branch) => ({ ...branch, messages: branch.messages.map(({ reasoning: _reasoning, ...message }) => message) })) });
+    }
+  })());
 }
 
 export async function GET(request: Request) {
   try {
     const user = requireUser(request);
-    const config=await readConfig();await purgeExpiredConversations(user.id,config.userStorageSettings.trashRetentionDays);
+    const config=await readConfig();await purgeTrash(user.id,config.userStorageSettings.trashRetentionDays);
     const params = new URL(request.url).searchParams;
     if (params.get("download") === "archive") {
       if (!policiesFor(config, user.role).allowChatExport) return NextResponse.json({ error: "관리자가 채팅 내보내기를 허용하지 않았습니다." }, { status: 403 });
@@ -51,20 +50,19 @@ export async function GET(request: Request) {
         "Cache-Control": "no-store",
       } });
     }
-    if(params.get("manage")==="1")return NextResponse.json(await listConversationsPage(user.id,{page:Number(params.get("page")||1),pageSize:Number(params.get("pageSize")||20),query:String(params.get("q")||""),state:"active",inactiveHours:Number(params.get("inactiveHours")||0)}));
+    if(params.get("manage")==="1")return NextResponse.json(await listConversationsPage(user.id,{page:Number(params.get("page")||1),pageSize:Number(params.get("pageSize")||20),query:String(params.get("q")||""),state:"active",inactiveHours:Number(params.get("inactiveHours")||0)},request.signal));
     const query = params.get("q");
-    if (query !== null) return NextResponse.json({ results: await searchConversations(user.id, query) });
-    // The client names the temporary chat it still has open; every other one is abandoned.
-    const keep = params.get("keepTemporary");
-    await discardTemporaryConversations(user.id, keep && /^[a-zA-Z0-9_-]+$/.test(keep) ? keep : undefined);
+    if (query !== null) return NextResponse.json({ results: await searchConversations(user.id, query, request.signal) });
     return NextResponse.json({ conversations: await listConversations(user.id) });
   }
   catch (error) { return authErrorResponse(error); }
 }
 
 export async function POST(request: Request) {
-  try { const user = requireUser(request); return NextResponse.json(await writeConversation(await request.json(), user.id), { status: 201 }); }
-  catch (error) { return NextResponse.json({ error: error instanceof Error ? error.message : "대화를 저장하지 못했습니다." }, { status: 400 }); }
+  try {
+    const user = requireUser(request), input = await request.json();
+    return NextResponse.json(await saveFromPage(input, user.id), { status: 201 });
+  } catch (error) { return conversationError(error, "대화를 저장하지 못했습니다."); }
 }
 
 export async function DELETE(request: Request) {
@@ -77,5 +75,5 @@ export async function DELETE(request: Request) {
     await disposeConversationTools(user.id,ids);
     return NextResponse.json({deleted});
   }
-  catch (error) { return NextResponse.json({ error: error instanceof Error ? error.message : "대화를 삭제하지 못했습니다." }, { status: 500 }); }
+  catch (error) { return conversationError(error, "대화를 삭제하지 못했습니다.", 500); }
 }

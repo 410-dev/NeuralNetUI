@@ -1,7 +1,7 @@
 import { existsSync, promises as fs, readFileSync, statfsSync, statSync, accessSync, constants, realpathSync, rmSync } from "node:fs";
 import path from "node:path";
 import { dataDir, db, fixedDatabasePath } from "./database.ts";
-import { databaseIn, readLocations, uploadsIn, writeLocations, type StoragePart } from "./storage-locations.ts";
+import { beginCopy, databaseIn, isOwnCopy, readLocations, uploadsIn, writeLocations, type StoragePart } from "./storage-locations.ts";
 import { chatsCount } from "./storage-usage.ts";
 
 /** The disks under NeuralNetUI: how full they are, with what, and how much of them has been promised to accounts. */
@@ -61,11 +61,12 @@ function mountedFolders() {
 const sum = (sql: string) => (db.prepare(sql).get() as { bytes: number | null }).bytes || 0;
 
 export function reservation(free: number): Reservation {
-  const chats = chatsCount() ? "COALESCE((SELECT SUM(s.bytes) FROM conversations c JOIN conversation_sizes s ON s.conversation_id = c.id WHERE c.user_id = u.id AND c.deleted_at IS NULL), 0)" : "0";
+  const counted = chatsCount();
+  const chats = (deleted: "IS NULL" | "IS NOT NULL") => counted ? `COALESCE((SELECT SUM(s.bytes) FROM conversations c JOIN conversation_sizes s ON s.conversation_id = c.id WHERE c.user_id = u.id AND c.deleted_at ${deleted}), 0)` : "0";
   const row = db.prepare(`SELECT COUNT(*) AS accounts, SUM(quota + trash) AS promised, SUM(used + trashed) AS used, SUM(MAX(0, quota - used) + MAX(0, trash - trashed)) AS outstanding FROM (
     SELECT u.storage_quota_bytes AS quota, u.trash_quota_bytes AS trash,
-      COALESCE((SELECT SUM(size) FROM uploads WHERE user_id = u.id AND deleted_at IS NULL), 0) + ${chats} AS used,
-      COALESCE((SELECT SUM(size) FROM uploads WHERE user_id = u.id AND deleted_at IS NOT NULL), 0) AS trashed FROM users u)`).get() as { accounts: number; promised: number | null; used: number | null; outstanding: number | null };
+      COALESCE((SELECT SUM(size) FROM uploads WHERE user_id = u.id AND deleted_at IS NULL), 0) + ${chats("IS NULL")} AS used,
+      COALESCE((SELECT SUM(size) FROM uploads WHERE user_id = u.id AND deleted_at IS NOT NULL), 0) + ${chats("IS NOT NULL")} AS trashed FROM users u)`).get() as { accounts: number; promised: number | null; used: number | null; outstanding: number | null };
   return { accounts: row.accounts, promised: row.promised || 0, used: row.used || 0, outstanding: row.outstanding || 0, free, over: (row.outstanding || 0) > free };
 }
 
@@ -137,7 +138,8 @@ export async function planMove(part: unknown, value: unknown) {
   if (!home && !(locations.disks || []).includes(folder)) throw new StorageError("먼저 디스크를 추가해 주세요.");
   const target = part === "database" ? databaseIn(folder) : uploadsIn(folder), current = part === "database" ? databasePath() : uploadsPath();
   if (path.resolve(target) === path.resolve(current)) throw new StorageError("이미 그 디스크에 있습니다.", 409);
-  if (!home && existsSync(target)) throw new StorageError(`${target} 이(가) 이미 있습니다. 다른 설치의 데이터일 수 있어 덮어쓰지 않습니다.`, 409);
+  // A copy this installation began and a restart cut off goes on where it stopped; the files already there are skipped.
+  if (!home && existsSync(target) && !(part === "uploads" && isOwnCopy(target, dataDir))) throw new StorageError(`${target} 이(가) 이미 있습니다. 다른 설치의 데이터일 수 있어 덮어쓰지 않습니다.`, 409);
   measured = undefined;
   const sizes = await measure(), needed = part === "database" ? sizes.database : sizes.uploads, free = statfsSync(folder);
   if (deviceOf(folder) !== deviceOf(path.dirname(current)) && free.bavail * free.bsize < needed * 1.1 + 50 * 1024 ** 2) throw new StorageError("그 디스크에 남은 공간이 부족합니다.", 409);
@@ -146,7 +148,7 @@ export async function planMove(part: unknown, value: unknown) {
   const copy: { to: string; done: number; total: number; error?: string } = { to: folder, done: 0, total: sizes.uploads };
   globalThis.neuralUploadsCopy = copy;
   void (async () => {
-    try { await copyTreeLive(current, target, bytes => { copy.done += bytes; }); commit(); globalThis.neuralUploadsCopy = undefined; }
+    try { await beginCopy(target, dataDir); await copyTreeLive(current, target, bytes => { copy.done += bytes; }); commit(); globalThis.neuralUploadsCopy = undefined; }
     catch (error) { copy.error = error instanceof Error ? error.message : String(error); await fs.rm(target, { recursive: true, force: true }).catch(() => undefined); }
   })();
 }
@@ -158,6 +160,8 @@ async function copyTreeLive(source: string, target: string, onFile: (bytes: numb
     if (entry.isDirectory()) { await copyTreeLive(from, to, onFile); continue; }
     if (!entry.isFile() || /\.(tmp|bak)$/.test(entry.name)) continue;
     const info = await fs.stat(from).catch(() => undefined); if (!info) continue;
+    const known = await fs.stat(to).catch(() => undefined);
+    if (known?.size === info.size && Math.abs(known.mtimeMs - info.mtimeMs) <= 1500) { onFile(info.size); continue; }
     await fs.copyFile(from, to); await fs.utimes(to, info.atime, info.mtime); onFile(info.size);
   }
 }
