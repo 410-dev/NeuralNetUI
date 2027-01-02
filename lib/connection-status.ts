@@ -59,7 +59,10 @@ export function connectionProbe(key: string, probe: Probe, maxAgeMs = 5_000, fet
 }
 
 export type ConnectionState = ProbeResult | "disabled";
-type StatusTarget = Pick<ConnectionConfig, "id" | "driver" | "baseUrl" | "backupUrls" | "apiKey" | "clearApiKey" | "disabled">;
+type StatusTarget = Pick<ConnectionConfig, "id" | "driver" | "baseUrl" | "backupUrls" | "apiKey" | "clearApiKey" | "disabled"> & {
+  /** The key for one address, where the connection's own must not go everywhere (an unsaved draft, see draft-keys.ts). */
+  keyFor?: (baseUrl: string) => string;
+};
 
 /**
  * Disabled servers are reported without a probe; every other server is checked through the shared cache. A server
@@ -68,9 +71,12 @@ type StatusTarget = Pick<ConnectionConfig, "id" | "driver" | "baseUrl" | "backup
 export async function connectionStates(connections: StatusTarget[], envKey = "", fetcher: typeof fetch = fetch, retryDelaysMs: readonly number[] = TRANSPORT_RETRY_DELAYS_MS): Promise<Record<string, ConnectionState>> {
   const entries = await Promise.all(connections.map(async (connection): Promise<[string, ConnectionState]> => {
     if (connection.disabled) return [connection.id, "disabled"];
-    const headers = connectionHeaders(connection, connection.driver === "openai" ? envKey : envApiKey(connection.driver));
+    const shared = connectionHeaders(connection, connection.driver === "openai" ? envKey : envApiKey(connection.driver));
     const urls = [connection.baseUrl, ...(connection.backupUrls || []).map(url => url.trim()).filter(Boolean)];
-    const checks = [...new Set(urls)].map(baseUrl => connectionProbe(`${connection.id}\0${connection.driver}\0${baseUrl}\0${headers.Authorization || headers["x-api-key"] || ""}`, { driver: connection.driver, baseUrl, headers }, 5_000, fetcher, retryDelaysMs));
+    const checks = [...new Set(urls)].map(baseUrl => {
+      const headers = connection.keyFor ? connectionHeaders({ ...connection, apiKey: connection.keyFor(baseUrl) }, "") : shared;
+      return connectionProbe(`${connection.id}\0${connection.driver}\0${baseUrl}\0${headers.Authorization || headers["x-api-key"] || ""}`, { driver: connection.driver, baseUrl, headers }, 5_000, fetcher, retryDelaysMs);
+    });
     if (checks.length === 1) return [connection.id, await checks[0]];
     // A backup that answers should not wait for a primary still working through its retry schedule.
     const state = await new Promise<ProbeResult>(resolve => {

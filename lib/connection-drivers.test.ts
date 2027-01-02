@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { chatEndpoint, chatHeaders, imageEditEndpoint, imageGenerationEndpoint, modelsEndpoint, resolveConnectionModels } from "./connection-drivers.ts";
 import type { ConnectionConfig, ModelConfig } from "./types.ts";
+import { aliasBaseModel } from "./alias-base-model.ts";
 
 const model = (id: string, connectionId: string, name = id): ModelConfig => ({ id, name, sourceModel: id, description: "", isAlias: false, visible: true, reasoningSupported: false, reasoningPresets: [], connectionId });
 
@@ -61,4 +62,19 @@ test("the same model on two connections is listed for each, the later one under 
     ["qwen", "qwen", "connection-aaaaaaaa-1"], ["gemma", "gemma", "connection-aaaaaaaa-1"],
     [scopedModelId("qwen", "connection-bbbbbbbb-2"), "qwen", "connection-bbbbbbbb-2"], ["inkling", "inkling", "connection-bbbbbbbb-2"],
   ]);
+});
+
+test("an alias stands on the server whose copy of a model it names", () => {
+  const served = (connectionId: string, efforts: string[]) => ({ id: "qwen", sourceModel: "qwen", name: "Qwen", isAlias: false, connectionId, reasoningSupported: true, reasoningEfforts: efforts, reasoningPresets: [] });
+  const connections = [["connection-aaaa", ["low"]], ["connection-bbbb", ["high"]]].map(([id, efforts]) => ({ id, name: id, driver: "openai", baseUrl: `http://${id}/v1`, apiKey: "", models: [served(id as string, efforts as string[])] })) as unknown as ConnectionConfig[];
+  const alias = (sourceModel: string, connectionId?: string) => ({ ...served("", []), id: "mine", name: "Mine", isAlias: true, sourceModel, connectionId }) as unknown as ModelConfig;
+  const resolved = (model: ModelConfig, order: string[] = []) => resolveConnectionModels(connections, [model], order);
+  // By the id of the second copy, whether or not the connection is known yet; the plain name still means the first.
+  for (const [model, connectionId, efforts] of [[alias("qwen@@bbbb"), "connection-bbbb", ["high"]], [alias("qwen@@bbbb", "connection-aaaa"), "connection-bbbb", ["high"]], [alias("qwen"), "connection-aaaa", ["low"]]] as const) {
+    const made = resolved(model).find(item => item.id === "mine")!;
+    assert.deepEqual([made.connectionId, made.reasoningEfforts], [connectionId, efforts]);
+  }
+  // Also when the second server's copy stands first in the list.
+  const reordered = resolved(alias("qwen"), ["qwen@@bbbb", "qwen"]);
+  assert.equal(reordered[0].id, "qwen@@bbbb"); assert.equal(aliasBaseModel(alias("qwen"), reordered)!.id, "qwen"); assert.equal(aliasBaseModel(alias("qwen@@bbbb"), reordered)!.id, "qwen@@bbbb");
 });

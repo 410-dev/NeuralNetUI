@@ -17,12 +17,17 @@ test("every kind of server gets its own key from the environment, never another'
   globalThis.fetch = async (_url, init) => { const headers = new Headers(init?.headers); seen.push(headers.get("authorization") || headers.get("x-api-key") || ""); return Response.json({ data: [{ id: "auto" }], models: [] }); };
   try {
     for (const driver of Object.keys(variables)) {
-      const baseUrl = `http://${driver}.invalid/v1`; seen.length = 0;
+      const baseUrl = DRIVER_DEFAULT_URLS[driver as keyof typeof DRIVER_DEFAULT_URLS]; seen.length = 0;
       const answer = await (await detect.POST(request("/", { method: "POST", cookie, body: { id: driver, driver, baseUrl } }))).json();
       await status.POST(request("/", { method: "POST", cookie, body: { connections: [{ id: driver, driver, baseUrl }] } }));
       assert.ok(seen.length >= 2 && seen.every(key => key.endsWith(`key-of-${driver}`)), `${driver}: ${seen}`);
       assert.equal(answer.models[0].routerModel, driver === "lmf" ? true : undefined);
     }
+    // An address that is only being typed may be somebody else's server: it gets no key, and the page can say why.
+    seen.length = 0;
+    const draft = { id: "new", driver: "openai", baseUrl: "http://half-typed.invalid/v1" };
+    await detect.POST(request("/", { method: "POST", cookie, body: draft })); await status.POST(request("/", { method: "POST", cookie, body: { connections: [{ ...draft, backupUrls: ["http://other.invalid/v1"] }] } }));
+    assert.ok(seen.length >= 3); assert.deepEqual([...new Set(seen)], [""]);
     seen.length = 0;
     for (const body of [{ driver: "nonsense", baseUrl: "http://x.invalid" }, { baseUrl: "http://x.invalid" }]) assert.equal((await detect.POST(request("/", { method: "POST", cookie, body }))).status, 400);
     assert.equal((await status.POST(request("/", { method: "POST", cookie, body: { connections: [{ id: "x", driver: "nonsense", baseUrl: "http://x.invalid" }] } }))).status, 400);

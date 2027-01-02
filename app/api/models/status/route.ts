@@ -2,6 +2,7 @@ import { AuthError, authErrorResponse, requireAdmin, requireUser } from "@/lib/a
 import { canUseModel, readConfig } from "@/lib/config";
 import { connectionForModel, isConnectionDriver } from "@/lib/connection-drivers";
 import { connectionStates } from "@/lib/connection-status";
+import { draftKeys } from "@/lib/draft-keys";
 import type { ConnectionDriver } from "@/lib/types";
 
 export const runtime = "nodejs";
@@ -20,7 +21,7 @@ export async function GET(request: Request) {
   } catch (error) { return authErrorResponse(error); }
 }
 
-/** Administrators check the connection settings draft, including unsaved addresses; saved keys fill in blank ones. */
+/** Administrators check the connection settings draft, including unsaved addresses; saved keys go to saved servers only. */
 export async function POST(request: Request) {
   try {
     requireAdmin(request);
@@ -35,7 +36,8 @@ export async function POST(request: Request) {
       const clearApiKey = draft.clearApiKey === true;
       if (!isConnectionDriver(draft.driver)) throw new AuthError("알 수 없는 연결 종류입니다.", 400);
       const backupUrls = (Array.isArray(draft.backupUrls) ? draft.backupUrls : []).slice(0, 16).map(url => String(url || "").trim()).filter(url => { try { new URL(url); return true; } catch { return false; } });
-      return [{ id, driver: draft.driver, baseUrl, backupUrls, apiKey: clearApiKey ? "" : String(draft.apiKey || saved?.apiKey || ""), clearApiKey, disabled: draft.disabled === true, invalid: false }];
+      const keyFor = draftKeys({ driver: draft.driver, apiKey: String(draft.apiKey || ""), clearApiKey }, saved);
+      return [{ id, driver: draft.driver, baseUrl, backupUrls, apiKey: "", keyFor: (url: string) => keyFor(url).key, clearApiKey, disabled: draft.disabled === true, invalid: false }];
     });
     const statuses = await connectionStates(drafts.filter(item => !item.invalid), process.env.OPENAI_API_KEY || "");
     for (const item of drafts) if (item.invalid) statuses[item.id] = "offline";

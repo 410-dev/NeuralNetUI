@@ -17,7 +17,7 @@ export const viewport: Viewport = { width: "device-width", initialScale: 1, inte
 
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
   return (
-    <html lang="ko">
+    <html lang="en">
       <body>{children}<PwaSetup /></body>
     </html>
   );

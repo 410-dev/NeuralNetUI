@@ -107,7 +107,8 @@ type ThreadValue = {
   latestNotice: Map<string, string>;
   busy: boolean;
   openTask(runId: string): void;
-  choose(cardId: string, label: string): void;
+  /** False when the answer did not get through, so that the card can be pressed again. */
+  choose(cardId: string, label: string): Promise<boolean>;
   changed(): void;
 };
 const ThreadContext = createContext<ThreadValue | null>(null);

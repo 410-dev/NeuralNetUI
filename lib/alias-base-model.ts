@@ -5,7 +5,8 @@ import type { ModelConfig } from "./types.ts";
 export function aliasBaseModel(alias: ModelConfig | undefined, models: ModelConfig[], baseModelId?: string): ModelConfig | undefined {
   if (!alias?.isAlias) return undefined;
   const chosen = baseModelId ? models.find(model => !model.isAlias && model.id === baseModelId) : undefined;
-  return chosen || models.find(model => !model.isAlias && (model.id === alias.sourceModel || model.sourceModel === alias.sourceModel));
+  // The id first: two servers may offer the same model, and the other's name can stand earlier in the list.
+  return chosen || models.find(model => !model.isAlias && model.id === alias.sourceModel) || models.find(model => !model.isAlias && model.sourceModel === alias.sourceModel);
 }
 
 /**

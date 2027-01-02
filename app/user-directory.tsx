@@ -11,21 +11,26 @@ import { useModalFocus } from "@/lib/use-modal-focus";
 export type PickedUser = Pick<UserSummary, "id" | "username" | "displayName">;
 type Sort = "name" | "username" | "created" | "plan" | "role";
 
+export type UserTotals = { storageUsedBytes: number; storageQuotaBytes: number; trashUsedBytes: number; trashQuotaBytes: number };
+type DirectoryMeta = { currentUserId?: string; currentUserRole?: string; currentUserCanAudit?: boolean; totals?: UserTotals };
+
 // One search, sort and page state shared by every administrator surface that lists accounts.
 export function useUserDirectory({ withPlanFilter = false }: { withPlanFilter?: boolean } = {}) {
   const [query, setQuery] = useState(""), [search, setSearch] = useState(""), [sort, setSort] = useState<Sort>("name"), [dir, setDir] = useState<"asc" | "desc">("asc"), [planId, setPlanId] = useState("");
   const [page, setPage] = useState(1), [pageCount, setPageCount] = useState(1), [total, setTotal] = useState(0), [users, setUsers] = useState<UserSummary[]>([]), [loading, setLoading] = useState(true), [error, setError] = useState(""), [version, setVersion] = useState(0);
+  /** What the list says besides its page: who is asking, and the sums over every account. */
+  const [meta, setMeta] = useState<DirectoryMeta>({});
   useEffect(() => { const timer = window.setTimeout(() => { setSearch(query.trim()); setPage(1); }, 220); return () => window.clearTimeout(timer); }, [query]);
   const params = (extra: Record<string, string> = {}) => new URLSearchParams({ q: search, sort, dir, ...(withPlanFilter && planId ? { planId } : {}), ...extra });
   useEffect(() => {
     const controller = new AbortController(); setLoading(true);
-    fetch(`/api/users?${params({ page: String(page) })}`, { cache: "no-store", signal: controller.signal }).then(response => readApiResponse<{ users: UserSummary[]; page: number; pageCount: number; total: number }>(response)).then(body => { setUsers(body.users); setPageCount(body.pageCount); setTotal(body.total); if (body.page !== page) setPage(body.page); setError(""); })
+    fetch(`/api/users?${params({ page: String(page) })}`, { cache: "no-store", signal: controller.signal }).then(response => readApiResponse<{ users: UserSummary[]; page: number; pageCount: number; total: number } & DirectoryMeta>(response)).then(body => { setMeta({ currentUserId: body.currentUserId, currentUserRole: body.currentUserRole, currentUserCanAudit: body.currentUserCanAudit, totals: body.totals }); setUsers(body.users); setPageCount(body.pageCount); setTotal(body.total); if (body.page !== page) setPage(body.page); setError(""); })
       .catch(reason => { if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : String(reason)); }).finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [search, sort, dir, planId, page, version]);
   async function everyMatch(): Promise<PickedUser[]> { return (await readApiResponse<{ users: PickedUser[] }>(await fetch(`/api/users?${params({ all: "1" })}`, { cache: "no-store" }))).users; }
-  return { query, setQuery, sort, setSort: (value: Sort) => { setSort(value); setPage(1); }, dir, setDir, planId, setPlanId: (value: string) => { setPlanId(value); setPage(1); }, page, setPage, pageCount, total, users, loading, error, reload: () => setVersion(value => value + 1), everyMatch };
+  return { query, setQuery, sort, setSort: (value: Sort) => { setSort(value); setPage(1); }, dir, setDir, planId, setPlanId: (value: string) => { setPlanId(value); setPage(1); }, page, setPage, pageCount, total, users, meta, loading, error, reload: () => setVersion(value => value + 1), everyMatch };
 }
 type Directory = ReturnType<typeof useUserDirectory>;
 
