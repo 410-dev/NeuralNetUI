@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
-import { anthropicChatFetch, toAnthropicMessages, toAnthropicRequest } from "./anthropic-bridge.ts";
+import { anthropicChatFetch, createChunkTranslator, toAnthropicMessages, toAnthropicRequest } from "./anthropic-bridge.ts";
 import { legacyAnthropicModel } from "./reasoning-capabilities.ts";
 import { providerRequestBody } from "./provider-requests.ts";
 import { connectionHeaders, modelsEndpoint } from "./connection-drivers.ts";
@@ -95,4 +95,12 @@ test("Gemini requests keep only the fields its OpenAI endpoint accepts", () => {
   assert.deepEqual(samplingRequestFields({ temperature: 0.7, topK: 40 }, "lmstudio"), { temperature: 0.7, top_k: 40 });
   assert.equal(modelsEndpoint("anthropic", "https://api.anthropic.com/v1"), "https://api.anthropic.com/v1/models?limit=1000");
   assert.equal(modelsEndpoint("google", "https://generativelanguage.googleapis.com/v1beta/openai/"), "https://generativelanguage.googleapis.com/v1beta/openai/models");
+});
+
+test("requests ask for prompt caching, and cached input is reported", () => {
+  assert.deepEqual(toAnthropicRequest({ model: "claude-sonnet-5", messages: [{ role: "user", content: "hi" }] }).cache_control, { type: "ephemeral" });
+  const translate = createChunkTranslator("m");
+  translate({ type: "message_start", message: { usage: { input_tokens: 10, cache_read_input_tokens: 900, cache_creation_input_tokens: 90 } } } as never);
+  const usage = translate({ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 5 } } as never).at(-1)!.usage;
+  assert.deepEqual(usage, { prompt_tokens: 1000, completion_tokens: 5, total_tokens: 1005, prompt_tokens_details: { cached_tokens: 900 } });
 });

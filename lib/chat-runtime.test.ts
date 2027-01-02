@@ -46,7 +46,7 @@ const first = model("m", { connectionId: "a", contextWindowTokens: 8192 }), seco
 const alias = model("al", { isAlias: true, contextWindowTokens: undefined });
 const config = await readConfig();
 await writeConfig({ ...config, connections: [{ id: "a", name: "A", driver: "openai", baseUrl: `${origin}/a/v1`, apiKey: "", modelWaitPolicy: "serial", models: [first] }, { id: "b", name: "B", driver: "openai", baseUrl: `${origin}/b/v1`, apiKey: "", models: [second] }],
-  models: [first, second, alias], harnessSettings: { ...config.harnessSettings, titleEnabled: false } } as never);
+  models: [first, second, alias], toolSettings: { ...config.toolSettings, maxToolRounds: 60 }, harnessSettings: { ...config.harnessSettings, titleEnabled: false } } as never);
 
 const stamp = new Date().toISOString();
 db.prepare("INSERT INTO plans(id, name, storage_quota_bytes, served_model_ids, agent_enabled, agent_min_interval_minutes, created_at, updated_at) VALUES ('p', 'p', 536870912, '[\"m\",\"m@@b\",\"al\"]', 1, 1, ?, ?)").run(stamp, stamp);
@@ -244,4 +244,14 @@ test("one compaction at a time, no reply meanwhile, and edits made during it sta
   assert.equal(state.summary?.text, "SUMMARY"); assert.deepEqual(state.overrides, { [messages[1].id]: { content: "edited" } });
   answer = () => ({ text: ["Later."] });
   await chat.startChatJob(other.input(), userId); assert.equal((await ended(other.id, userId)).status, "completed");
+});
+
+test("a reply that cannot begin gives the account's slot back", async () => {
+  const userId = user(), c = await newChat(userId);
+  answer = () => ({ text: ["Hello."] });
+  db.exec("CREATE TRIGGER no_switches BEFORE UPDATE ON conversations WHEN NEW.id = '" + c.id + "' BEGIN SELECT RAISE(ABORT, 'broken'); END");
+  await assert.rejects(chat.startChatJob(c.input({ systemPromptOverrides: { m: { p: "x" } } }), userId));
+  db.exec("DROP TRIGGER no_switches");
+  await chat.startChatJob(c.input(), userId);
+  assert.equal((await ended(c.id, userId)).status, "completed");
 });
