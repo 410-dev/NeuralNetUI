@@ -33,6 +33,12 @@ test("model settings export is two-space JSON and strips ownership metadata", ()
   assert.equal(parseModelSettings(text).models[0].imageInput, false);
 });
 
+test("every setting of a model survives the way through the file", () => {
+  const full: ModelConfig = { ...model, usageWeight: 1.5, routerModel: true, routeDisplayNames: { "a/b": "B" }, samplingParams: { temperature: .2, topK: 40 }, samplingDefaults: { temperature: 1 }, thinkingTags: [{ start: "<a>", end: "</a>" }], reasoningPresets: [{ id: "t", name: "T", kind: "custom", global: true, description: "D", systemPromptMode: "prepend", samplingParams: { temperature: 1.5 } }] };
+  const { ownerId: _owner, connectionId: _connection, ...portable } = full;
+  assert.deepEqual(parseModelSettings(serializeModelSettings([full], {})).models[0], portable);
+});
+
 test("model settings import rejects unknown fields and unsupported formats", () => {
   const valid = JSON.parse(serializeModelSettings([model], {}, new Date("2026-09-01T00:00:00.000Z")));
   assert.throws(() => parseModelSettings(JSON.stringify({ ...valid, unexpected: true })));

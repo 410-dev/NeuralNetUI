@@ -40,7 +40,12 @@ async function request(route, method = "GET", body, jar = cookie, headers = {}) 
 async function json(route, method = "GET", body, jar = cookie, headers = {}) { const response = await request(route, method, body, jar, headers), value = await response.json().catch(() => ({})); assert.ok(response.ok, `${method} ${route}: ${JSON.stringify(value)}`); return value; }
 const db = () => new Database(dbPath, { readonly: true, fileMustExist: true });
 const read = callback => { const connection = db(); try { return callback(connection); } finally { connection.close(); } };
-const config = () => read(connection => JSON.parse(connection.prepare("SELECT value FROM app_config WHERE id=1").get().value));
+// Custom models have a table of their own; the copy among the settings is as old as the last workspace save.
+const config = () => read(connection => {
+  const value = JSON.parse(connection.prepare("SELECT value FROM app_config WHERE id=1").get().value);
+  const custom = connection.prepare("SELECT value FROM custom_models ORDER BY position").all().map(row => JSON.parse(row.value));
+  return { ...value, models: [...value.models.filter(model => !model.isAlias), ...custom] };
+});
 const preferences = userId => read(connection => JSON.parse(connection.prepare("SELECT preferences FROM users WHERE id=?").get(userId).preferences));
 const password = "Beta18-Local-QA-2026";
 const credentials = username => ({ "X-Backup-Credentials": encodeURIComponent(JSON.stringify({ username, password })) });

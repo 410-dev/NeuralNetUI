@@ -39,6 +39,24 @@ test("a standard account restores its own aliases and nothing served", () => {
   assert.equal(replaced.models.some((model) => model.id === "stale"), false);
 });
 
+test("a template for everyone stays one, and only an administrator can bring one", () => {
+  const shared = (ownerId: string, global?: boolean) => served("base", { reasoningPresets: [{ id: "t", name: "T", kind: "custom", ownerId, global, description: "About" }] });
+  const image = modelSettingsImage([shared("admin", true)], { id: "admin", admin: true }, {}), into = (models: ModelConfig[]) => applyModelSettingsImage(models, image, { id: "admin", admin: true }, "merge")!.models[0].reasoningPresets[0];
+  assert.deepEqual([into([shared("admin", true)]).global, into([shared("admin", true)]).description], [true, "About"]);
+  assert.equal(into([shared("admin")]).global, undefined, "the stored template decides");
+  assert.equal(into([served("base", { reasoningPresets: [] })]).global, true);
+  const own = modelSettingsImage([alias("mine", "u", { reasoningPresets: [{ id: "t", name: "T", kind: "custom", ownerId: "u", global: true }] })], { id: "u", admin: false }, {});
+  assert.equal(applyModelSettingsImage([], own, { id: "u", admin: false }, "merge")!.models[0].reasoningPresets[0].global, undefined);
+});
+
+test("a standard account cannot bring values only an administrator sets", () => {
+  const locked = { samplingParams: { topK: 1 }, rememberReasoning: true, thinkingTags: [{ start: "<x>", end: "</x>" }], agentEnabled: true };
+  const image = modelSettingsImage([alias("mine", "u", locked)], { id: "u", admin: false }, {});
+  const restored = (admin: boolean, stored: ModelConfig[] = []) => applyModelSettingsImage(stored, image, { id: "u", admin }, "merge")!.models[0];
+  for (const key of Object.keys(locked) as Array<keyof typeof locked>) { assert.equal(restored(false)[key], undefined, key); assert.deepEqual(restored(true)[key], locked[key], key); }
+  assert.deepEqual(restored(false, [alias("mine", "u", { samplingParams: { topK: 7 } })]).samplingParams, { topK: 7 }, "what an administrator set stays");
+});
+
 test("an administrator also restores served-model settings that this workspace serves", () => {
   const source = [served("second"), served("first", { name: "First renamed", description: "Saved", visible: false, contextWindowTokens: 8192, visionImageMode: "max-resolution", visionMaxEdgePixels: 2048, reasoningPresets: [{ id: "high", name: "Deep", kind: "builtin", effort: "high", systemPrompt: "Think" }, { id: "mine", name: "Mine", kind: "custom", ownerId: "admin" }] }), served("gone")];
   const image = modelSettingsImage(source, { id: "admin", admin: true }, {});
