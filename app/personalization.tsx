@@ -80,6 +80,7 @@ function Memories({ ko, agentEnabled, scope }: { ko: boolean; agentEnabled: bool
 export function PersonalizationView({ ko, initial, agentEnabled, models, onSaved, onClose }: { ko: boolean; initial: PersonalizationSettings; agentEnabled: boolean; models: ModelConfig[]; onSaved: (settings: PersonalizationSettings) => void; onClose: () => void }) {
   const [settings, setSettings] = useState(initial), [status, setStatus] = useState<"" | "saving" | "saved" | "failed">(""), [problem, setProblem] = useState("");
   const pending = useRef<Partial<PersonalizationSettings>>({}), timer = useRef<number | undefined>(undefined), saved = useRef(onSaved); saved.current = onSaved;
+  const latest = useRef(settings); latest.current = settings;
   const running = useRef<Promise<void>>(Promise.resolve());
   const flush = useCallback((leaving = false) => {
     window.clearTimeout(timer.current);
@@ -97,7 +98,10 @@ export function PersonalizationView({ ko, initial, agentEnabled, models, onSaved
     setSettings(current => ({ ...current, ...patch })); pending.current = { ...pending.current, ...patch }; setStatus("saving");
     window.clearTimeout(timer.current); timer.current = window.setTimeout(() => flush(), soon ? 0 : 700);
   };
-  useEffect(() => { const leave = () => flush(true); window.addEventListener("pagehide", leave); return () => { window.removeEventListener("pagehide", leave); flush(true); }; }, [flush]);
+  useEffect(() => { const leave = () => flush(true); window.addEventListener("pagehide", leave); return () => { window.removeEventListener("pagehide", leave);
+    // Opened again before the save is answered, the view starts with what was typed.
+    if (Object.keys(pending.current).length) saved.current(latest.current);
+    flush(true); }; }, [flush]);
   const scope = (part: PersonalPart, label: string) => { const key = `${part}Scope` as const; return <ScopeControl ko={ko} label={label} value={settings[key]} onChange={value => change({ [key]: value }, true)} />; };
   const standard = defaultSummaryPrompt(ko ? "ko" : "en"), missingModel = settings.summaryModelId && !models.some(model => model.id === settings.summaryModelId);
   return <div className="personal-view">
