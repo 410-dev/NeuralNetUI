@@ -9,3 +9,6 @@ details.reply-note summary { display: flex; align-items: center; gap: 7px; curso
 details.reply-note summary::-webkit-details-marker { display: none; }
 details.reply-note summary svg { flex: none; }
 details.reply-note p { margin: 5px 0 0 20px; overflow-wrap: anywhere; }
+
+/* "Sign out everywhere" in the account editor: the icon and the text on one line, like the buttons around it. */
+.account-sessions .secondary-button { display: inline-flex; align-items: center; gap: 7px; }
