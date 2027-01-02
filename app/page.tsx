@@ -606,7 +606,8 @@ export default function Home() {
   // While the agent is open: follow its state, and tell the server this device is looking so it does not push here.
   useEffect(() => {
     if (!agentOpen) return;
-    const deviceId = (() => { try { const saved = localStorage.getItem("neural-device-id"); if (saved) return saved; const created = uid("device"); localStorage.setItem("neural-device-id", created); return created; } catch { return "browser"; } })();
+    // One id per window: closing one must not say that nobody looks while another is open.
+    const deviceId = uid("window");
     const report = (visible: boolean) => fetch("/api/agent/presence", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ deviceId, visible }), keepalive: true }).catch(() => undefined);
     // Under another view the agent is not being looked at, so its notifications still come.
     const visible = () => document.visibilityState === "visible" && !driveOver;

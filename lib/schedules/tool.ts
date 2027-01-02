@@ -105,7 +105,7 @@ function specs(ctx: ToolContext): ToolSpec[] {
         title: { type: "string", description: "A few words naming the task." },
         instructions: { type: "string", description: "What to do at each run, complete and self-contained (what to check, what to compare against, what to tell the person)." },
         mode: { type: "string", enum: ["prompt", "wake"], description: "prompt (default): the instructions are sent as a message. wake: a short wake-up for you to continue the conversation's work; the instructions say why." },
-        target: { type: "string", enum: ["this_chat", "new_chat", "agent"], description: "this_chat (default): runs in this chat. new_chat: every run starts a fresh chat (daily briefings). agent: hands it to the person's personal agent, whose results arrive in the agent chat." },
+        target: { type: "string", enum: ["this_chat", "new_chat", "agent"], description: "this_chat (default): runs in this chat. new_chat: every run starts a fresh chat (daily briefings). agent: hands it to the person's personal agent, which works on its own and writes to the agent chat when there is something to tell." },
         ...TIMING_PROPERTIES,
       } },
     });
@@ -173,7 +173,7 @@ export const scheduledTasksProvider: ToolProvider = {
         // An agent task has the agent's own access; a chat limited to a folder passes its limit on.
         ...(target === "agent" && ctx.storageFolder ? { storageFolder: ctx.storageFolder } : {}),
       }, minimum);
-      return { result: { scheduled: true, task: forModel(created), ...(target === "agent" ? { note: "The personal agent runs it at its times; its results arrive in the agent chat." } : {}) } };
+      return { result: { scheduled: true, task: forModel(created), ...(target === "agent" ? { note: "The personal agent runs it at its times. It writes to the agent chat only when it has something to tell the person (say so in the instructions) or when a run fails." } : {}) } };
     }
     if (name === "update_scheduled_task") {
       const task = ownTask(ctx, String(args.id || ""));

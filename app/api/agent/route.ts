@@ -1,6 +1,6 @@
 import { authErrorResponse, requireUser } from "@/lib/auth";
 import { agentAccess, agentRevision, ensureAgent, ensureAgentScheduler, updateAgentSettings } from "@/lib/agent/runtime";
-import { listAgentBoardRuns, listAgentItems, listAgentRuns, listAgentSchedules, normalizeAgentSettings, readAgentProfile } from "@/lib/agent/store";
+import { listAgentBoardRuns, listAgentItems, listAgentRuns, listAgentSchedules, normalizeAgentSettings, type AgentSettings } from "@/lib/agent/store";
 import { getChatJob } from "@/lib/chat-runtime";
 import { pushDeviceCount, vapidPublicKey } from "@/lib/agent/push";
 
@@ -14,7 +14,7 @@ export async function GET(request: Request) {
     const access = agentAccess(user.id);
     if (!access.enabled) return Response.json({ access });
     const language = new URL(request.url).searchParams.get("language") === "en" ? "en" : "ko";
-    const profile = readAgentProfile(user.id) ?? await ensureAgent(user.id, language);
+    const profile = await ensureAgent(user.id, language);
     const job = getChatJob(profile.conversationId, user.id);
     const schedules = listAgentSchedules(user.id, { target: "agent" });
     return Response.json({
@@ -38,13 +38,13 @@ export async function PATCH(request: Request) {
   try {
     const user = requireUser(request);
     if (!agentAccess(user.id).enabled) return Response.json({ error: "The agent is not available on this plan." }, { status: 403 });
-    const profile = readAgentProfile(user.id) ?? await ensureAgent(user.id);
+    const profile = await ensureAgent(user.id);
     const body = await request.json().catch(() => ({})) as Record<string, unknown>;
     const allowed = ["enabled", "modelId", "aliasBaseModelId", "reasoningPresetId", "subagentModelId", "heartbeatMinutes", "instructions", "mainPrompt", "subagentTemplate", "compactPercent", "toolTimeoutMinutes", "toolState", "toolRules", "timeZone", "locale", "language"];
-    const merged = normalizeAgentSettings({ ...profile.settings, ...Object.fromEntries(Object.entries(body).filter(([key]) => allowed.includes(key))) });
-    const saved = updateAgentSettings(user.id, merged);
-    // An emptied choice clears the saved one, which a merge would otherwise keep.
-    if ("subagentModelId" in body && !body.subagentModelId && saved.settings.subagentModelId) { const { saveAgentSettings } = await import("@/lib/agent/store"); saveAgentSettings(user.id, { ...saved.settings, subagentModelId: undefined }); return Response.json({ settings: { ...saved.settings, subagentModelId: undefined } }); }
+    // Only what the request names changes; an emptied field goes back to its default.
+    const named = allowed.filter((key): key is keyof AgentSettings => key in body);
+    const clean = normalizeAgentSettings({ ...profile.settings, ...Object.fromEntries(named.map(key => [key, body[key]])) });
+    const saved = updateAgentSettings(user.id, Object.fromEntries(named.map(key => [key, clean[key]])));
     return Response.json({ settings: saved.settings });
   } catch (error) { return authErrorResponse(error); }
 }

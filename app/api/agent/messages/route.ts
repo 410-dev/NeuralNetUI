@@ -22,8 +22,10 @@ export async function POST(request: Request) {
     }
     if (!content.trim() && !attachments.length) return Response.json({ error: "The message is empty." }, { status: 400 });
     const text = (value: unknown) => typeof value === "string" && value ? value : undefined;
+    // The base model and the reasoning preset belong to the model picked with them: with a model, what is missing is off.
+    const picked = text(body.modelId) ? { modelId: text(body.modelId), aliasBaseModelId: text(body.aliasBaseModelId) ?? "", reasoningPresetId: text(body.reasoningPresetId) ?? "" } : {};
     const result = await sendAgentMessage(user.id, { content, contextPrefix, attachments, settings: {
-      modelId: text(body.modelId), aliasBaseModelId: text(body.aliasBaseModelId), reasoningPresetId: text(body.reasoningPresetId),
+      ...picked,
       timeZone: text(body.clientContext?.timeZone), locale: text(body.clientContext?.locale), language: body.clientContext?.language === "en" ? "en" : body.clientContext?.language === "ko" ? "ko" : undefined,
     } });
     return Response.json(result, { status: 202 });

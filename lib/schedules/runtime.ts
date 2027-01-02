@@ -1,25 +1,19 @@
 import { randomUUID } from "node:crypto";
 import { db } from "../database";
-import { readConfig } from "../config";
 import { readUserPreferences } from "../auth";
 import { readConversation, renameConversation, writeConversation } from "../conversations";
-import { chatReplying, getChatJob, runtimeModel, startChatJob, stopChatJob } from "../chat-runtime";
-import { connectionForModel } from "../connection-drivers";
-import { planAgentAccess } from "../plans";
+import { chatReplying, getChatJob, startChatJob, stopChatJob } from "../chat-runtime";
 import { agentConversation, advanceAgentSchedule, deferAgentSchedule, endAgentSchedule, failInterruptedSchedules, getAgentSchedule, recordScheduleOutcome, type AgentSchedule } from "../agent/store";
 import { agentClock } from "../agent/defaults";
 import { requestToolState } from "../tools/state";
 import type { Conversation, StoredMessage, UserRole } from "../types";
 import { scheduleConditionLines, takeScheduleControl } from "./control";
-import { createScheduleRun, failInterruptedScheduleRuns, finishScheduleRun, getScheduleRun, recentScheduleRunCount } from "./store";
+import { createScheduleRun, failInterruptedScheduleRuns, finishScheduleRun, getScheduleRun } from "./store";
+import { APPROVAL_WAIT_LIMIT_MS, korean, MAX_RETRIES, prepareRun } from "./start";
 import { SCHEDULED_TASKS_PROVIDER_ID } from "./tool";
 
-/** Chat runs one account may start in an hour, across all its tasks. */
-export const SCHEDULE_RUNS_PER_HOUR = 60;
 /** A due run whose chat is busy waits a minute at a time, this many times, before it counts as failed. */
 const MAX_DEFERS = 30;
-/** A run still waiting for a tool approval after this long is stopped. */
-const APPROVAL_WAIT_LIMIT_MS = 6 * 3600_000;
 const nowIso = () => new Date().toISOString();
 const id = (prefix: string) => `${prefix}-${randomUUID()}`;
 
@@ -43,29 +37,9 @@ function userRole(userId: string): UserRole {
   return ((db.prepare("SELECT role FROM users WHERE id = ?").get(userId) as { role?: UserRole } | undefined)?.role) ?? "user";
 }
 
-const korean = (userId: string) => readUserPreferences(userId).language !== "en";
-
 async function push(userId: string, payload: { title: string; body: string; url: string; tag: string; urgent?: boolean }) {
   try { const { pushToUser } = await import("../agent/push"); await pushToUser(userId, payload); }
   catch (error) { console.warn("Scheduled task push failed", error instanceof Error ? error.message : error); }
-}
-
-/** The model a run uses: the task's own, else the chat's, else the account default, else the first one it may use. */
-async function modelFor(userId: string, preferred: Array<string | undefined>, pinned?: string) {
-  const config = await readConfig();
-  const prefs = readUserPreferences(userId) as { defaultModelId?: string; aliasBaseModelIds?: Record<string, string> };
-  // A pinned model is used or the run fails: it never falls back to another one.
-  const candidates = pinned ? [pinned] : [...preferred, prefs.defaultModelId, ...config.models.filter(model => model.visible !== false && !model.imageGeneration).map(model => model.id)];
-  for (const modelId of [...new Set(candidates.filter((value): value is string => Boolean(value)))]) {
-    try {
-      const aliasBaseModelId = prefs.aliasBaseModelIds?.[modelId];
-      const { selected, base } = runtimeModel(config, { modelId, aliasBaseModelId }, userId);
-      if (selected.imageGeneration || !connectionForModel(config.connections, base)) continue;
-      return { model: selected, aliasBaseModelId: selected.isAlias ? aliasBaseModelId : undefined };
-    } catch { /* not usable for this account: try the next */ }
-  }
-  if (pinned) { const name = config.models.find(model => model.id === pinned)?.name || pinned; throw new Error(korean(userId) ? `고정한 모델(${name})을 지금 쓸 수 없습니다. 모델이 연결되어 있는지 확인하거나 작업의 모델 고정을 바꿔 주세요.` : `The pinned model (${name}) is not available now. Check its connection or change the task's pinned model.`); }
-  throw new Error(korean(userId) ? "이 계정이 쓸 수 있는 모델이 없습니다." : "No model is available to this account.");
 }
 
 function plain(text: string) {
@@ -84,13 +58,18 @@ function runPrefix(task: AgentSchedule, runNumber: number, inNewChat: boolean) {
   return lines.filter(Boolean).join("\n");
 }
 
+/** Tells the person about a run that did not start, where its result would have been. */
+function tellPerson(task: AgentSchedule & { userId: string }, outcome: "failed" | "delayed", text: string) {
+  const ko = korean(task.userId), title = outcome === "failed" ? (ko ? "예약 작업 실패" : "Scheduled task failed") : (ko ? "예약 작업 지연" : "Scheduled task delayed");
+  void push(task.userId, { title: `${title} · ${task.title}`, body: text.slice(0, 300), url: task.conversationId ? `/chat/${task.conversationId}` : "/?schedules=1", tag: `schedule-${task.id}` });
+}
+
 /** Records a run that could not start and moves the task on (or ends it when the cause is permanent). */
-function failStart(task: AgentSchedule & { userId: string }, error: string, options: { advance: boolean; end?: "chat_deleted" | "failed" }) {
+function failStart(task: AgentSchedule & { userId: string }, error: string, end?: "chat_deleted") {
   createScheduleRun(task.userId, { scheduleId: task.id, conversationId: task.conversationId, status: "failed", error });
   recordScheduleOutcome(task.id, { status: "failed", error });
-  if (options.end) endAgentSchedule(task.userId, task.id, options.end);
-  else if (options.advance) advanceAgentSchedule(task.id);
-  if (task.notify !== false) void push(task.userId, { title: `${korean(task.userId) ? "예약 작업 실패" : "Scheduled task failed"} · ${task.title}`, body: error.slice(0, 300), url: task.conversationId ? `/chat/${task.conversationId}` : "/?schedules=1", tag: `schedule-${task.id}` });
+  if (end) endAgentSchedule(task.userId, task.id, end); else advanceAgentSchedule(task.id);
+  if (task.notify !== false) tellPerson(task, "failed", error);
 }
 
 /** After this long without its reply job a run is given up; a reply that was only cut off settles long before. */
@@ -108,21 +87,24 @@ export async function runChatSchedule(task: AgentSchedule & { userId: string }, 
   finally { if (reserved) state.starting.delete(reserved); }
 }
 
-type ChatScheduleStart = { started: boolean; conversationId?: string; reason?: string };
+/** `error` is what kept this very run from starting, in words for the person. */
+type ChatScheduleStart = { started: boolean; conversationId?: string; reason?: string; error?: string };
 
 async function startChatSchedule(task: AgentSchedule & { userId: string }, options: { manual?: boolean }, taken: boolean): Promise<ChatScheduleStart> {
   const { userId } = task;
   const ko = korean(userId);
-  if (!planAgentAccess(userId).enabled) { if (!options.manual) failStart(task, ko ? "현재 플랜에서는 예약 작업을 실행할 수 없습니다." : "The plan does not allow scheduled tasks.", { advance: true }); return { started: false, reason: "plan" }; }
-  if (recentScheduleRunCount(userId) >= SCHEDULE_RUNS_PER_HOUR) { failStart(task, ko ? `한 시간에 ${SCHEDULE_RUNS_PER_HOUR}번까지만 실행할 수 있습니다.` : `At most ${SCHEDULE_RUNS_PER_HOUR} runs an hour.`, { advance: !options.manual }); return { started: false, reason: "rate" }; }
   let conversation: Conversation | null = null;
   if (task.conversationId) {
     conversation = await readConversation(task.conversationId, userId);
-    if (!conversation || agentConversation(task.conversationId)) { failStart(task, ko ? "작업을 실행할 채팅이 삭제되어 작업을 끝냈습니다." : "The task's chat was deleted, so the task ended.", { advance: false, end: "chat_deleted" }); return { started: false, reason: "deleted" }; }
+    if (!conversation || agentConversation(task.conversationId)) {
+      const error = ko ? "작업을 실행할 채팅이 삭제되어 작업을 끝냈습니다." : "The task's chat was deleted, so the task ended.";
+      failStart(task, error, "chat_deleted");
+      return { started: false, reason: "deleted", error };
+    }
   }
-  let resolved: Awaited<ReturnType<typeof modelFor>>;
-  try { resolved = await modelFor(userId, [conversation?.modelId], task.modelId); }
-  catch (error) { failStart(task, error instanceof Error ? error.message : String(error), { advance: !options.manual }); return { started: false, reason: "model" }; }
+  const prepared = await prepareRun(task, { manual: options.manual, wishes: [{ modelId: conversation?.modelId }], tell: (outcome, text) => tellPerson(task, outcome, text) });
+  if (prepared.refused) return { started: false, ...prepared.refused };
+  const resolved = prepared.picked;
   if (task.conversationId) {
     // Read again after the wait above: what the person wrote meanwhile stays, and nothing waits between the busy check
     // and the slot being taken.
@@ -130,8 +112,8 @@ async function startChatSchedule(task: AgentSchedule & { userId: string }, optio
     if (!conversation) return { started: false, reason: "deleted" }; // just now: the next tick ends the task
     if (taken || chatReplying(task.conversationId)) {
       if (options.manual) return { started: false, reason: "busy" };
-      if ((task.deferCount ?? 0) < MAX_DEFERS) { deferAgentSchedule(task.id, 60_000); recordScheduleOutcome(task.id, { status: "deferred", error: null }); return { started: false, reason: "busy" }; }
-      failStart(task, ko ? "채팅이 30분 동안 계속 응답 중이어서 이번 실행을 건너뛰었습니다." : "The chat stayed busy for 30 minutes, so this run was skipped.", { advance: true });
+      if ((task.deferCount ?? 0) < MAX_DEFERS + (task.kind === "once" ? MAX_RETRIES : 0)) { deferAgentSchedule(task.id, 60_000); recordScheduleOutcome(task.id, { status: "deferred", error: null }); return { started: false, reason: "busy" }; }
+      failStart(task, ko ? "채팅이 30분 넘게 계속 응답 중이어서 이번 실행을 건너뛰었습니다." : "The chat stayed busy for more than 30 minutes, so this run was skipped.");
       return { started: false, reason: "busy" };
     }
   }
@@ -153,7 +135,7 @@ async function startChatSchedule(task: AgentSchedule & { userId: string }, optio
   branch.messages = [...branch.messages, message];
   branch.updatedAt = conversation.updatedAt = stamp;
   try { await writeConversation(conversation, userId); }
-  catch (error) { finishScheduleRun(run.id, { status: "failed", error: String(error) }); recordScheduleOutcome(task.id, { status: "failed", error: String(error) }); return { started: false, reason: "write" }; }
+  catch (error) { finishScheduleRun(run.id, { status: "failed", error: String(error) }); recordScheduleOutcome(task.id, { status: "failed", error: String(error) }); return { started: false, reason: "write", error: String(error) }; }
   db.prepare("UPDATE schedule_runs SET user_message_id = ?, assistant_message_id = ? WHERE id = ?").run(message.id, assistantMessageId, run.id);
   recordScheduleOutcome(task.id, { status: "running", error: null });
   // The tools of the chat the task was made in; else the account's default tool switches; else each tool's default.
@@ -177,8 +159,8 @@ async function startChatSchedule(task: AgentSchedule & { userId: string }, optio
     // The message stays so the person sees what was due; the reply that never started is recorded as the error.
     finishScheduleRun(run.id, { status: "failed", error: reason });
     recordScheduleOutcome(task.id, { status: "failed", error: reason });
-    if (task.notify !== false) void push(userId, { title: `${ko ? "예약 작업 실패" : "Scheduled task failed"} · ${task.title}`, body: reason.slice(0, 300), url: `/chat/${conversationId}`, tag: `schedule-${task.id}` });
-    return { started: false, conversationId, reason: "start" };
+    if (task.notify !== false) tellPerson({ ...task, conversationId }, "failed", reason);
+    return { started: false, conversationId, reason: "start", error: reason };
   }
   return { started: true, conversationId };
 }

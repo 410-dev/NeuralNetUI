@@ -1,7 +1,8 @@
 import type { ToolProvider, ToolProviderSource, ToolRequestContext, ToolSpec } from "../tools/types.ts";
 import type { ToolProviderManifest } from "../tools/catalog.ts";
-import { addAgentItem, addAgentSchedule, checkTaskFolder, getAgentSchedule, listAgentItems, listAgentRuns, listAgentSchedules, removeAgentItem, removeAgentSchedule, updateAgentItem, updateAgentSchedule, type AgentItemKind } from "./store.ts";
+import { addAgentItem, addAgentSchedule, checkTaskFolder, getAgentRun, getAgentSchedule, limitsOfRun, listAgentItems, listAgentRuns, listAgentSchedules, readAgentProfile, removeAgentItem, removeAgentSchedule, updateAgentItem, updateAgentSchedule, type AgentItemKind, type AgentRunLimits, type AgentSchedule } from "./store.ts";
 import { AGENT_PROVIDER_ID } from "./policy.ts";
+import { addressesIn, unknownAddress } from "./addresses.ts";
 
 /** What the agent tools need from the agent runtime, passed in so this module does not import it. */
 export type AgentToolHandlers = {
@@ -55,6 +56,37 @@ function specs(mode: "main" | "sub"): ToolSpec[] {
   return list;
 }
 
+type AgentSession = NonNullable<ToolRequestContext["agent"]>;
+/**
+ * A run nobody watches may have read text that tells it what to do, so it reaches no further than its own task: not
+ * another task (which may be allowed more than this run is), and not the words of one the person gave special access to.
+ * The main chat, where the person is, may change any of the agent's tasks.
+ */
+function taskToChange(agent: AgentSession, id: string, newInstructions: boolean): AgentSchedule {
+  const task = getAgentSchedule(agent.userId, id);
+  if (agent.autonomous && (!agent.runId || getAgentRun(agent.userId, agent.runId)?.scheduleId !== id)) throw new Error("An automatic run may only change the scheduled task that started it. Tell the person what should change instead.");
+  if (task?.target !== "agent") throw new Error("Schedule not found.");
+  if (agent.autonomous && newInstructions && (task.tools || task.toolLevels || task.storageFolder)) throw new Error("The person gave this task its own tools or permissions for the instructions it has, so only they can change those. Leave a note for the next run with scheduled_task_control instead.");
+  return task;
+}
+/** What an automatic run schedules may use what the run itself may, and no more. */
+function inheritedLimits(agent: AgentSession): Pick<AgentRunLimits, "tools" | "toolLevels" | "storageFolder"> {
+  if (!agent.autonomous) return {};
+  const run = agent.runId ? getAgentRun(agent.userId, agent.runId) : undefined, limits = run && limitsOfRun(run);
+  if (!limits) throw new Error("This run's own limits are not known, so it cannot schedule work.");
+  const { tools, toolLevels, storageFolder } = limits;
+  return { ...(tools ? { tools } : {}), ...(toolLevels ? { toolLevels } : {}), ...(storageFolder ? { storageFolder } : {}) };
+}
+
+/** Instructions written by an automatic run must not carry private text into a later run's web address (see addresses.ts). */
+function checkAddresses(agent: AgentSession, request: ToolRequestContext, instructions: string | undefined) {
+  if (!agent.autonomous || !instructions) return;
+  const run = agent.runId ? getAgentRun(agent.userId, agent.runId) : undefined;
+  const given = addressesIn([run?.instructions, readAgentProfile(agent.userId)?.settings.instructions].filter(Boolean).join("\n"));
+  const unknown = unknownAddress(addressesIn((instructions.match(/https?:\/\/\S+/g) ?? []).join("\n")), request.history(), given);
+  if (unknown) throw new Error(`The instructions name an address that neither the person nor a search gave (${unknown.slice(0, 200)}). Leave it out and describe what to look for.`);
+}
+
 const str = (value: unknown) => typeof value === "string" ? value : undefined;
 const timeArg = (value: unknown) => value === null ? null : str(value);
 
@@ -82,16 +114,16 @@ export function agentToolSource(handlers: AgentToolHandlers): ToolProviderSource
           if (name === "workboard_add") return { result: addAgentItem(userId, { kind: str(args.kind) as AgentItemKind, title: str(args.title), body: str(args.body), status: str(args.status), startsAt: str(args.starts_at), endsAt: str(args.ends_at) }) };
           if (name === "workboard_update") return { result: updateAgentItem(userId, String(args.id || ""), { title: str(args.title), body: str(args.body), status: str(args.status), startsAt: timeArg(args.starts_at), endsAt: timeArg(args.ends_at) }) };
           if (name === "workboard_remove") return { result: { removed: removeAgentItem(userId, String(args.id || "")) } };
-          if (name === "notify_wakeup") return { result: addAgentSchedule(userId, { ...(request.storageFolder ? { storageFolder: request.storageFolder } : {}), title: str(args.title), instructions: str(args.instructions), at: str(args.at), inMinutes: typeof args.in_minutes === "number" ? args.in_minutes : undefined, everyMinutes: typeof args.every_minutes === "number" ? args.every_minutes : undefined, timeZone: request.clientContext?.timeZone }, handlers.minIntervalMinutes(userId)) };
+          if (name === "notify_wakeup" || name === "update_wakeup") checkAddresses(agent, request, str(args.instructions));
+          if (name === "notify_wakeup") return { result: addAgentSchedule(userId, { ...inheritedLimits(agent), ...(request.storageFolder ? { storageFolder: request.storageFolder } : {}), title: str(args.title), instructions: str(args.instructions), at: str(args.at), inMinutes: typeof args.in_minutes === "number" ? args.in_minutes : undefined, everyMinutes: typeof args.every_minutes === "number" ? args.every_minutes : undefined, timeZone: request.clientContext?.timeZone }, handlers.minIntervalMinutes(userId)) };
           if (name === "update_wakeup") {
-            const id = String(args.id || "");
-            if (getAgentSchedule(userId, id)?.target !== "agent") throw new Error("Schedule not found.");
-            checkTaskFolder(request.storageFolder, getAgentSchedule(userId, id)!, request.conversationId);
+            const id = String(args.id || ""), task = taskToChange(agent, id, str(args.instructions) !== undefined);
+            checkTaskFolder(request.storageFolder, task, request.conversationId);
             const updated = updateAgentSchedule(userId, id, { title: str(args.title), instructions: str(args.instructions), at: str(args.at), everyMinutes: typeof args.every_minutes === "number" ? args.every_minutes : undefined, enabled: typeof args.enabled === "boolean" ? args.enabled : undefined }, handlers.minIntervalMinutes(userId));
             handlers.releaseSchedule?.(userId, id);
             return { result: updated };
           }
-          if (name === "cancel_wakeup") { const id = String(args.id || ""); if (getAgentSchedule(userId, id)?.target !== "agent") throw new Error("Schedule not found."); const removed = removeAgentSchedule(userId, id); handlers.releaseSchedule?.(userId, id); return { result: { removed } }; }
+          if (name === "cancel_wakeup") { const id = String(args.id || ""); taskToChange(agent, id, false); const removed = removeAgentSchedule(userId, id); handlers.releaseSchedule?.(userId, id); return { result: { removed } }; }
           if (name === "spawn_subagent") return { result: await handlers.spawnSubagent(userId, { title: String(args.title || ""), instructions: String(args.instructions || "") }) };
           if (name === "report_failure") {
             if (!agent.runId) return { result: { error: "Only a subagent can report a failed task." } };

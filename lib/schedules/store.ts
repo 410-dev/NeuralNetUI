@@ -29,9 +29,12 @@ export function listScheduleRuns(userId: string, scheduleId: string, limit = 30)
   return (db.prepare("SELECT * FROM schedule_runs WHERE user_id = ? AND schedule_id = ? ORDER BY seq DESC LIMIT ?").all(userId, scheduleId, Math.min(200, limit)) as Row[]).map(run);
 }
 
-/** Chat runs an account started within the last hour: a limit against tasks that fire too often together. */
+/**
+ * Chat runs an account started within the last hour: a limit against tasks that fire too often together. Only runs that
+ * put their message into a chat count; counting refused ones too kept a busy account blocked for good.
+ */
 export function recentScheduleRunCount(userId: string, at = Date.now()) {
-  return (db.prepare("SELECT COUNT(*) AS n FROM schedule_runs WHERE user_id = ? AND started_at >= ? AND status <> 'deferred'").get(userId, new Date(at - 3600_000).toISOString()) as { n: number }).n;
+  return (db.prepare("SELECT COUNT(*) AS n FROM schedule_runs WHERE user_id = ? AND started_at >= ? AND user_message_id IS NOT NULL").get(userId, new Date(at - 3600_000).toISOString()) as { n: number }).n;
 }
 
 /** The latest run sequence that wrote into a chat: a save from a browser that has not seen it must not drop its messages. */
