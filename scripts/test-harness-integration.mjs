@@ -1,66 +1,68 @@
-import assert from 'node:assert/strict';
-import http from 'node:http';
-import {spawn} from 'node:child_process';
-import {mkdtemp,writeFile} from 'node:fs/promises';
-import os from 'node:os';
-import path from 'node:path';
-import {once} from 'node:events';
-const delay=ms=>new Promise(r=>setTimeout(r,ms));
-const calls=[];
-const mock=http.createServer(async(req,res)=>{
- let raw='';for await(const chunk of req)raw+=chunk;
- const body=raw?JSON.parse(raw):{};
- res.setHeader('Content-Type','application/json');
- if(req.url!=='/v1/chat/completions'){res.statusCode=404;return res.end('{}');}
- calls.push(body);
- if(!body.stream)return res.end(JSON.stringify({choices:[{message:{content:body.messages[0].content==='TITLE'?'Generated title':'Earlier facts retained in summary.'},finish_reason:'stop'}]}));
- res.setHeader('Content-Type','text/event-stream');
- const streamed=String(body.messages?.[0]?.content||'').startsWith('Summarize the conversation')?'Earlier facts retained in summary.':'Answer';
- res.end(`data: ${JSON.stringify({choices:[{delta:{content:streamed},finish_reason:'stop'}],usage:{prompt_tokens:90,completion_tokens:10,total_tokens:100}})}\n\ndata: [DONE]\n\n`);
+// What the harness does around a chat: a long one is summarised once and the summary reused, or its oldest turns are
+// left out; titles are written by the base model, before or after the answer; the person's own title always wins.
+import assert from "node:assert/strict";
+import { connection, done, model, modelServer, startApp } from "./lib/app.mjs";
+
+const SUMMARY = "Earlier facts retained in summary.", TITLE = "Generated title";
+const server = await modelServer({
+  models: ["base", "large"],
+  answer: body => body.messages[0].content === "TITLE" ? TITLE : JSON.stringify(body.messages).includes("Summarize the conversation") ? SUMMARY : "Answer",
 });
-mock.listen(0,'127.0.0.1');await once(mock,'listening');
-const data=await mkdtemp(path.join(os.tmpdir(),'neural-harness-'));
-const port=Number(process.env.HARNESS_TEST_PORT || 32197);const root=`http://127.0.0.1:${port}`;
-const child=spawn(process.execPath,['node_modules/next/dist/bin/next','start','--hostname','127.0.0.1','--port',String(port)],{env:{...process.env,NEURAL_CHAT_DATA_DIR:data,NEURAL_CHAT_DB_PATH:path.join(data,'test.sqlite3')},stdio:['ignore','pipe','pipe']});
-let logs='';child.stdout.on('data',c=>logs+=c);child.stderr.on('data',c=>logs+=c);
-let cookie='';
-async function api(route,method='GET',body){return fetch(root+route,{method,headers:{'Content-Type':'application/json',cookie},...(body?{body:JSON.stringify(body)}:{}),signal:AbortSignal.timeout(20000)});}
-async function json(route,method,body){const r=await api(route,method,body);const v=await r.json();assert.ok(r.ok,JSON.stringify(v));return v;}
-const stamp=new Date().toISOString();
-const msg=(id,role,content)=>({id,role,content,createdAt:stamp});
-const make=(id,messages)=>({id,title:'Initial',modelId:'alias',activeBranchId:id,createdAt:stamp,updatedAt:stamp,branches:[{id,name:'Main',messages,createdAt:stamp,updatedAt:stamp}]});
-async function runChat(c,messages){await json('/api/conversations','POST',c);await json('/api/chat','POST',{conversationId:c.id,branchId:c.activeBranchId,assistantMessageId:c.id+'-response',modelId:'alias',messages});const r=await api('/api/chat/'+c.id);const stream=await r.text();const snapshots=stream.split('\n').filter(l=>l.startsWith('data: {')).map(l=>JSON.parse(l.slice(6)));assert.equal(snapshots.at(-1).status,'completed',stream);return json('/api/conversations/'+c.id);}
-try{
- for(let i=0;i<100;i++){try{if((await fetch(root+'/api/auth/status')).ok)break;}catch{}await delay(100);}
- const setup=await api('/api/auth/setup','POST',{username:'harness',displayName:'Harness QA',password:'HarnessLocal-20260908'});assert.equal(setup.status,201);cookie=setup.headers.get('set-cookie').split(';')[0];
- let config=await json('/api/config');
- const model={id:'base',sourceModel:'base',name:'Base model',isAlias:false,visible:true,connectionId:'test',reasoningSupported:true,reasoningEfforts:['off','on'],reasoningPresets:[],contextWindowTokens:4000};
- const large={...model,id:'large',sourceModel:'large',name:'Large summary model',contextWindowTokens:12000};
- config.connections=[{id:'test',name:'Mock',driver:'openai',baseUrl:`http://127.0.0.1:${mock.address().port}/v1`,apiKey:'',models:[model,large]}];
- config.models=[model,large,{...model,id:'alias',isAlias:true,name:'Alias'}];config.preferences.language='ko';
- config.harnessSettings={...config.harnessSettings,contextMode:'compacting',compactThreshold:50,compactModelId:'large',titlePrompt:'TITLE'};
- config=await json('/api/config','PUT',config);
- const old=msg('old','user','original searchable elephant '.repeat(400));const answer=msg('answer','assistant','prior answer');const latest=msg('latest','user','continue');
- let c=make('compact',[old,answer,latest]);c.branches.push({id:'other',name:'Other',messages:[msg('branch-only','user','branch-exclusive zebra')],createdAt:stamp,updatedAt:stamp});
- c=await runChat(c,c.branches[0].messages);
- assert.equal(c.branches[0].messages[0].content,old.content);assert.equal(c.branches[0].messages.at(-1).contextTokens,100);
- assert.equal(calls[0].model,'large');assert.equal(calls[0].reasoning_effort,'none');
- assert.ok(calls.at(-1).messages.some(m=>String(m.content).includes('Earlier facts retained')));assert.ok(!JSON.stringify(calls.at(-1).messages).includes('elephant'));
- let found=await json('/api/conversations?q=elephant');assert.equal(found.results[0].id,'compact');
- found=await json('/api/conversations?q=zebra');assert.equal(found.results[0].otherBranch,true);assert.equal(found.results[0].branchId,'other');
- await json('/api/conversations/compact','PATCH',{title:'Manual title'});await json('/api/conversations/compact','PUT',{...c,title:'Stale title'});assert.equal((await json('/api/conversations/compact')).title,'Manual title');
- const continuation=[...c.branches[0].messages,msg('next','user','another prompt')];calls.length=0;
- await runChat({...c,branches:c.branches.map(b=>b.id==='compact'?{...b,messages:continuation}:b)},continuation);
- assert.equal(calls.length,1,'Stored summary should be reused after reload');
- for(const timing of ['before','after']){
-  config.harnessSettings={...config.harnessSettings,titleEnabled:true,titleTiming:timing};config=await json('/api/config','PUT',config);calls.length=0;
-  const messages=[msg('title-'+timing,'user','hello')];const result=await runChat(make('title-'+timing,messages),messages);
-  assert.equal(result.title,'Generated title');assert.equal(calls.length,2);assert.equal(calls[timing==='before'?0:1].stream,false);assert.equal(calls[timing==='before'?0:1].model,'base');
- }
- config.harnessSettings={...config.harnessSettings,contextMode:'rolling',titleEnabled:false};config=await json('/api/config','PUT',config);calls.length=0;
- const rollingMessages=[msg('roll-old','user','rolling oldest '.repeat(1000)),msg('roll-answer','assistant','answer'),msg('roll-new','user','new')];
- await runChat(make('rolling',rollingMessages),rollingMessages);assert.equal(calls.length,1);assert.equal(calls[0].messages.at(-1).content,'new');assert.ok(!JSON.stringify(calls[0]).includes('rolling oldest'));
- const invalid=structuredClone(config);invalid.harnessSettings.compactThreshold=100;assert.equal((await api('/api/config','PUT',invalid)).status,400);
- console.log('PASS: compaction, summary reuse, original history, branch search, rename protection, title timing/base model/off, rolling, validation');
- if(process.env.HARNESS_QA_KEEP==='1'){console.log('QA server: '+root+' user=harness password=HarnessLocal-20260908');await writeFile(path.join(data,'qa-ready.txt'),root);await new Promise(()=>{});}
-}catch(e){console.error(logs);throw e;}finally{child.kill();mock.close();}
+const app = await startApp({ language: "ko" });
+const reasoning = { reasoningSupported: true, reasoningEfforts: ["off", "on"] };
+await app.connect([connection("test", server.url, [model("base", "test", { ...reasoning, contextWindowTokens: 4000 }), model("large", "test", { ...reasoning, contextWindowTokens: 12000 })])], value => {
+  value.models.push({ ...value.models[0], id: "alias", name: "Alias", isAlias: true });
+  Object.assign(value.harnessSettings, { contextMode: "compacting", compactThreshold: 50, compactKeepTurns: 0, compactModelId: "large", titlePrompt: "TITLE" });
+});
+const user = content => ({ role: "user", content }), sent = () => JSON.stringify(server.calls.at(-1).messages);
+
+// ---- compacting: the chosen model summarises, the chat itself keeps every word
+const old = "original searchable elephant ".repeat(400);
+const chat = await app.conversation("compact", "alias", [user(old), { role: "assistant", content: "prior answer" }, user("continue")]);
+chat.branches.push({ ...chat.branches[0], id: "other", name: "Other", messages: [{ ...chat.branches[0].messages[0], id: "branch-only", content: "branch-exclusive zebra" }] });
+const loadedRevision = async id => (await app.json(`/api/conversations/${id}`)).revision;
+await app.json("/api/conversations/compact", "PUT", { ...chat, revision: await loadedRevision("compact") });
+assert.equal((await (await app.reply(chat)).end).status, "completed");
+assert.equal(server.calls[0].model, "large"); assert.equal(server.calls[0].reasoning_effort, "none");
+assert.ok(sent().includes("Earlier facts retained")); assert.ok(!sent().includes("elephant"));
+let saved = await app.json("/api/conversations/compact");
+const main = value => value.branches.find(branch => branch.id === "compact-main").messages;
+assert.equal(main(saved)[0].content, old); assert.equal(main(saved).at(-1).contextTokens, 15, "the count the server reported");
+
+// ---- search finds the whole text, also in a branch that is not open
+assert.equal((await app.json("/api/conversations?q=elephant")).results[0].id, "compact");
+const [hit] = (await app.json("/api/conversations?q=zebra")).results;
+assert.equal(hit.otherBranch, true); assert.equal(hit.branchId, "other");
+
+// ---- a page that does not know the new title yet does not undo it
+await app.json("/api/conversations/compact", "PATCH", { title: "Manual title" });
+await app.json("/api/conversations/compact", "PUT", { ...saved, title: "Stale title" });
+saved = await app.json("/api/conversations/compact");
+assert.equal(saved.title, "Manual title");
+
+// ---- the next turn uses the stored summary
+server.calls.length = 0;
+main(saved).push({ id: "next", role: "user", content: "another prompt", createdAt: new Date().toISOString() });
+await app.json("/api/conversations/compact", "PUT", saved);
+assert.equal((await (await app.reply(saved)).end).status, "completed");
+assert.equal(server.calls.length, 1, "the summary is not written again"); assert.ok(sent().includes("Earlier facts retained"));
+
+// ---- titles
+for (const timing of ["before", "after"]) {
+  await app.config(value => { Object.assign(value.harnessSettings, { titleEnabled: true, titleTiming: timing }); });
+  server.calls.length = 0;
+  await app.ask(`title-${timing}`, "alias", "hello");
+  assert.equal((await app.json(`/api/conversations/title-${timing}`)).title, TITLE);
+  const title = server.calls[timing === "before" ? 0 : 1];
+  assert.equal(server.calls.length, 2); assert.equal(title.messages[0].content, "TITLE"); assert.equal(title.model, "base");
+}
+
+// ---- rolling: the oldest turns are left out, without a summary
+await app.config(value => { Object.assign(value.harnessSettings, { contextMode: "rolling", titleEnabled: false }); });
+server.calls.length = 0;
+await app.ask("rolling", "alias", [user("rolling oldest ".repeat(1000)), { role: "assistant", content: "answer" }, user("new")]);
+assert.equal(server.calls.length, 1); assert.equal(server.calls[0].messages.at(-1).content, "new"); assert.ok(!sent().includes("rolling oldest"));
+
+const invalid = await app.config(); invalid.harnessSettings.compactThreshold = 100;
+assert.equal(await app.status("/api/config", "PUT", invalid), 400);
+done("compaction and its reuse, full history and search, titles, rolling context, validation");
