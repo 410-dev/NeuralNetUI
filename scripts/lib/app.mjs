@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import Database from "better-sqlite3";
 
 export const PASSWORD = "Integration-Tests-2027";
-const SETUP_CODE = "INTEGRATION-TESTS";
+export const SETUP_CODE = "INTEGRATION-TESTS";
 const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 
 export const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -260,18 +260,18 @@ export async function modelServer({ models = ["model"], answer = () => "Answer",
 }
 
 // ---- the browser
-/**
- * A page signed in as `cookie`, or undefined where there is no Chromium (CHROMIUM=<path> names one). Errors that the
- * page throws or logs are collected in page.errors.
- */
 let browser;
+/** Chromium, or undefined where there is none (CHROMIUM=<path> names one). A script then leaves out its browser part. */
+export async function findBrowser() {
+  if (browser) return browser;
+  const { chromium } = await import("playwright-core").catch(() => ({}));
+  const executablePath = chromium && [process.env.CHROMIUM, "/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome", chromium.executablePath()].find(file => file && existsSync(file));
+  if (!executablePath) { skipped("the browser part: no Chromium here"); return undefined; }
+  return browser = await chromium.launch({ executablePath, headless: true, args: ["--no-sandbox"] });
+}
+/** An empty page signed in as `cookie`, or undefined without Chromium. Errors it throws or logs are in page.errors. */
 export async function openPage(app, { cookie = app.cookie, ...context } = {}) {
-  if (!browser) {
-    const { chromium } = await import("playwright-core").catch(() => ({}));
-    const executablePath = chromium && [process.env.CHROMIUM, "/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome", chromium.executablePath()].find(file => file && existsSync(file));
-    if (!executablePath) { skipped("the browser part: no Chromium here (CHROMIUM=<path>)"); return; }
-    browser = await chromium.launch({ executablePath, headless: true, args: ["--no-sandbox"] });
-  }
+  if (!await findBrowser()) return undefined;
   const opened = await browser.newContext({ viewport: { width: 1280, height: 860 }, ...context });
   await opened.addCookies([{ name: cookie.slice(0, cookie.indexOf("=")), value: cookie.slice(cookie.indexOf("=") + 1), url: app.root }]);
   const page = await opened.newPage();
