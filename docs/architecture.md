@@ -73,8 +73,12 @@
 | 15 | `storage_upload_sessions` (청크 업로드) |
 | 16 ~ 26 | 플랜, MCP, 대화 고정, 메시지 타이밍, 대화별 시스템 프롬프트 등 |
 | 27 | `context_states` (브랜치별 모델 컨텍스트: 요약, 버린 세부 내용, 컨텍스트 편집) |
+| 53 | `conversations.revision` (오래된 탭의 저장을 거절하는 번호), 브랜치 인덱스 |
+| 54 | `storage_upload_sessions.purpose` (나눠 올리는 백업 이미지) |
 | 55 | `custom_models` (커스텀 모델. 설정을 처음 읽을 때 `app_config`에서 옮기며, 이전 버전으로 되돌릴 때를 위해 `app_config`에도 마지막 전역 저장 시점의 사본이 남습니다) |
 | 56 | `model_context_windows` (응답 뒤에 확인한 컨텍스트 길이) |
+| 57 | `agent_runs.limits` (실행할 때의 도구·폴더 제한), `agent_inbox` (답변 중에 온 메시지) |
+| 59 | `messages.finish_reason` (답변이 일찍 끝난 이유) |
 
 파일 기반 구버전 데이터의 1회성 이관은 `storage_migrations`에 따로 기록되며 원본을 삭제하지 않습니다.
 
