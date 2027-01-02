@@ -21,7 +21,13 @@ const server = await modelServer({ models: ['base', 'other'], answer(body, { res
   const call = body.messages.at(-1).role !== 'tool' ? tools.shift() : undefined;
   return call ? [delta(toolCall(...call, `call-${calls.length}`), 'tool_calls')] : 'Done';
 } });
-const app = await startApp({ language: 'ko' }), { root, cookie } = app;
+let app, root, cookie;
+/** Each part begins on a server of its own. */
+async function begin() {
+  app = await startApp({ language: 'ko' }); ({ root, cookie } = app);
+  await app.connect([connection('test', server.url, [['base', 'Base model', 'Base prompt v1'], ['other', 'Other model', 'Other prompt']].map(([id, name, systemPrompt]) => model(id, 'test', { name, systemPrompt, agentEnabled: true, contextWindowTokens: 32000 })))], value => { value.preferences.defaultModelId = 'base'; });
+  await app.plan({ agentEnabled: true });
+}
 // `as` is another account's cookie.
 const api = (route, method, body, as = cookie) => app.request(route, method, body, { cookie: as }), json = (route, method, body, as = cookie) => app.json(route, method, body, { cookie: as });
 const stamp = new Date().toISOString();
@@ -43,6 +49,7 @@ const kept = async id => (await json(`/api/conversations/${id}/personal`)).promp
 async function changeModel(id, patch) { const config = await json('/api/config'); config.models = patch ? config.models.map(model => model.id === id ? { ...model, ...patch } : model) : config.models.filter(model => model.id !== id); config.connections = config.connections.map(connection => ({ ...connection, models: config.models.filter(model => !model.isAlias) })); await json('/api/config', 'PUT', config); }
 
 async function apiPart() {
+  await begin();
   // ---- nothing set: nothing is added, and older clients that send no switches work
   await settings({ memoryScope: 'off' }); await newChat('plain');
   let sent = await ask('plain'); assert.equal(sent.system, 'Base prompt v1'); assert.ok(!sent.names.includes('user_memory'));
@@ -150,6 +157,7 @@ async function apiPart() {
 
 async function uiPart() {
   if (!await findBrowser()) return;
+  await begin();
   const errors = [], open = async (viewport, extra = {}) => { const page = await openPage(app, { viewport, deviceScaleFactor: 1, locale: 'ko-KR', ...extra }); page.setDefaultTimeout(8000); page.on('pageerror', error => errors.push(String(error))); await page.goto(root); return page; };
   const shot = async (page, name) => { if (process.env.SHOTS) { await delay(350); await page.screenshot({ path: path.join(process.env.SHOTS, `${name}.png`) }); } };
   const until = (check, label) => waitUntil(label, check, { timeout: 4000 });
@@ -209,8 +217,6 @@ async function uiPart() {
   assert.deepEqual(errors, []);
 }
 
-await app.connect([connection('test', server.url, [['base', 'Base model', 'Base prompt v1'], ['other', 'Other model', 'Other prompt']].map(([id, name, systemPrompt]) => model(id, 'test', { name, systemPrompt, agentEnabled: true, contextWindowTokens: 32000 })))], value => { value.preferences.defaultModelId = 'base'; });
-await app.plan({ agentEnabled: true });
 if (part !== 'ui') await apiPart();
 if (part !== 'api') await uiPart();
 done('prompts, memories and earlier chats of every model, and their place in the page');

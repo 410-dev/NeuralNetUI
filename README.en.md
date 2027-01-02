@@ -90,12 +90,13 @@ The change history is in [`Changelogs.md`](Changelogs.md), and per-release verif
 ## Development
 
 ```bash
-npm test          # unit tests in lib/*.test.ts
-npx tsc --noEmit  # type check
-npm run build     # production build
+npm run typecheck         # type check
+npm test                  # unit tests in lib/
+npm run build             # production build
+npm run test:integration  # integration tests against that build
 ```
 
-After building, `node scripts/test-audit-integration.mjs` runs an integration check against a temporary database and mock servers. It does not touch your real connection settings or models. The full list is in the [operations guide](docs/operations.md#통합-검증-스크립트).
+The integration tests use a temporary database and mock servers and do not touch your real connection settings or models. `npm run test:integration -- --only chat` runs just some of them. The full list is in the [operations guide](docs/operations.md#통합-검증-스크립트).
 
 Frontend design rules follow [`design/MASTER.md`](design/MASTER.md).
 
@@ -116,4 +117,4 @@ A backup is an authenticated AES-256-GCM `.nnbak` image containing a highly comp
 
 Sign in on the destination, choose the backup scope and merge or replace mode, then enter the credentials the image was created with. Personal and per-user images are interchangeable, and their IDs and attachment links are migrated to the destination owner. Account restore requires a superadmin, matches existing usernames to local IDs, and keeps the superadmin running the restore. Restores still respect the destination's storage limits. Unencrypted `.7z` files from an earlier version (Beta 15) must be recreated as encrypted images on the source installation.
 
-Verification: `npm test`, `npx tsc --noEmit`, `npm run build`, and `node --experimental-strip-types scripts/test-beta16-backup-integration.mjs`. The integration check covers every scope and mode combination, ciphertext tampering, wrong credentials, rollback, and a separate fresh destination. Set `BACKUP_QA_APP_DIR` and `BACKUP_QA_NODE` to verify the packaged standalone runtime. This repository has no separate lint command.
+Verification: `npm run test:integration -- --only backup,backup-models,mcp,personalization`. It covers every scope and mode combination, ciphertext tampering, wrong credentials, rollback, and a separate fresh destination. This repository has no separate lint command.

@@ -1,0 +1,42 @@
+# Type check, unit tests, build, and the integration scripts against that build.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      NEXT_TELEMETRY_DISABLED: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      # The package does not mark its programs as executable; the server does that itself, some tests use them directly.
+      - run: chmod +x node_modules/7zip-bin/linux/x64/7za
+      - run: npm run typecheck
+      - run: npm test
+      # The build's workers open the database at the same time, so it exists before, as in the Dockerfile.
+      - name: Build
+        run: |
+          node --experimental-strip-types --input-type=module -e "await import('./lib/database.ts')"
+          npm run build
+        env:
+          NEURAL_CHAT_DATA_DIR: ${{ runner.temp }}/build-data
+      # The browser parts use the runner's Chrome; without one they are left out.
+      - run: npm run test:integration

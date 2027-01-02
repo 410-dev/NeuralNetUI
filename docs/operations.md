@@ -5,33 +5,52 @@
 코드를 바꾼 뒤에는 다음 순서로 실행합니다.
 
 ```bash
+npm run typecheck
 npm test
-npx tsc --noEmit
 npm run build
+npm run test:integration
 ```
 
-- `npm test` — `lib/*.test.ts`의 단위 테스트를 Node 내장 테스트 러너로 실행합니다.
-- `npx tsc --noEmit` — 타입 검사만 수행합니다.
+- `npm run typecheck` — 타입 검사만 수행합니다(`tsc --noEmit`).
+- `npm test` — `lib/**/*.test.ts`의 단위 테스트를 Node 내장 테스트 러너로 실행합니다.
 - `npm run build` — 프로덕션 standalone 빌드를 만듭니다.
+- `npm run test:integration` — 그 빌드를 실제로 띄워 아래 통합 검증을 실행합니다.
+
+GitHub에서는 push와 pull request마다 같은 네 단계가 실행됩니다(`.github/workflows/ci.yml`).
 
 ### 통합 검증 스크립트
 
-빌드 후 실행하는 시나리오 검증 스크립트입니다. 모두 임시 DB와 로컬 모의 서버를 쓰며, **실제 연결 설정과 모델에는 접근하지 않습니다.**
+`scripts/test-<이름>-integration.mjs`는 빌드한 서버를 임시 데이터 폴더와 빈 포트에서 띄우고 로컬 모의 모델 서버와 대화시킵니다. **실제 연결 설정과 모델에는 접근하지 않으며**, 끝나면 띄운 서버와 임시 파일이 남지 않습니다.
 
 ```bash
-node scripts/test-audit-integration.mjs
+npm run test:integration                            # 전부, 하나씩
+npm run test:integration -- --only chat,mcp         # 이름으로 고르기
+npm run test:integration -- --jobs 2 --timeout 600  # 동시에 둘, 스크립트마다 최대 600초(기본 300초)
+npm run test:integration -- --list                  # 이름 목록
 ```
 
-| 스크립트 | 검증 대상 |
+스크립트마다 걸린 시간과 함께 한 줄이 나오고, 실패한 것은 서버 로그까지 출력합니다. 하나라도 실패하면 종료 코드가 1입니다. 브라우저 부분은 Chromium 또는 Chrome이 없으면 건너뜁니다(`CHROMIUM=<경로>`로 지정). 하나만 직접 실행해도 됩니다: `node scripts/test-chat-integration.mjs`(Node 22.18 이상).
+
+| 이름 | 검증 대상 |
 | --- | --- |
-| `test-audit-integration.mjs` | 설정 권한, 모델 라우팅, 스트림 실패, 대화 삭제, 질문 복구, 작업 캐시 제한 |
-| `test-harness-integration.mjs` | 하네스 설정과 컨텍스트 처리 |
-| `test-progress-integration.mjs` | 모델 로드·프롬프트 진행률 (`--live`로 localhost:1234 사용, `--keep`으로 QA 서버 유지) |
-| `test-residency-integration.mjs` | 모델 상주 admission과 축출 |
-| `test-image-integration.mjs` | 이미지 첨부 파이프라인 |
-| `test-compaction-integration.mjs` | 컨텍스트 압축과 재개 |
-| `test-mcp-integration.mjs` | MCP Streamable HTTP 인증·도구 발견, 자격 증명 비노출, 플랜 한도·비활성화, 암호화 백업 복원 |
-| `test-beta*-integration.mjs` | 해당 베타 릴리스의 중점 변경 |
+| `chat` | 모델 라우팅과 키, 끊긴 스트림, 질문, 답변 중 삭제, 추론 템플릿, 관리자별 비공개 템플릿 |
+| `harness`, `compaction` | 요약과 재사용, 검색, 제목, 롤링 / 답변 도중의 압축과 재개, 컨텍스트 초과 복구 |
+| `residency` | 모델 상주 대기·축출·로드와 단계 표시 |
+| `connections` | 모델 서버의 상태와 감지 실패 이유, 사용 중지, 모델 선택 화면 |
+| `image-input` | 이미지 첨부의 원본 보존과 모델에 보내는 크기 |
+| `plans` | 플랜의 모델·가중치·토큰 한도, 진행 중 사용량, 리셋권, 도구 스위치 |
+| `storage`, `drive` | 업로드, 할당량, 휴지통, 참조 / 폴더, 폴더로 제한한 채팅, 탐색기 화면 |
+| `records` | 감사 권한, 잠금 해제와 알림, 다른 계정의 기록 열람·복원 |
+| `backup`, `backup-models` | 모든 범위의 병합·대체, 손상된 이미지, 다른 설치본으로 이전 / 이미지 속 모델 설정 |
+| `admin-settings`, `config-upgrade` | 전역·개인 설정, 정책, 가입, 디스크 이동 / 이전 버전 설정 읽기 |
+| `mcp`, `mcp-oauth` | MCP 인증·도구·플랜 한도 / 자동 등록 로그인과 갱신 |
+| `sso` | SSO 연결, 계정 연동, 로그인, 로그아웃 |
+| `personalization` | 개인화, 메모리, 이전 채팅 참조, 채팅별 프롬프트, 개인화 화면 |
+| `schedules`, `schedule-races` | 예약 작업의 실행과 관리 / 중복 실행과 재시작 |
+| `computer` | 컴퓨터 연결, 데스크톱, 다른 앱의 접근(Python 3 필요) |
+| `full-computer`, `lm-studio` | 실제 Full Computer와 LM Studio. `FULL_COMPUTER_URL`·`FULL_COMPUTER_KEY`, `LM_STUDIO_URL`을 지정할 때만 실행 |
+
+새 스크립트는 같은 이름 규칙으로 만들면 함께 실행됩니다. 서버, 계정, 모의 모델 서버, 브라우저는 `scripts/lib/app.mjs`가 준비합니다.
 
 ## 백업과 복원
 

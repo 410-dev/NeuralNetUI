@@ -81,16 +81,18 @@ function Memories({ ko, agentEnabled, scope }: { ko: boolean; agentEnabled: bool
 export function PersonalizationView({ ko, initial, agentEnabled, models, onSaved, onClose }: { ko: boolean; initial: PersonalizationSettings; agentEnabled: boolean; models: ModelConfig[]; onSaved: (settings: PersonalizationSettings) => void; onClose: () => void }) {
   const [settings, setSettings] = useState(initial), [status, setStatus] = useState<"" | "saving" | "saved" | "failed">(""), [problem, setProblem] = useState("");
   const pending = useRef<Partial<PersonalizationSettings>>({}), timer = useRef<number | undefined>(undefined), saved = useRef(onSaved); saved.current = onSaved;
-  const running = useRef<Promise<void>>(Promise.resolve());
+  const running = useRef<Promise<void>>(Promise.resolve()), shown = useRef(initial), stored = useRef(initial); shown.current = settings;
   const flush = useCallback((leaving = false) => {
     window.clearTimeout(timer.current);
     const patch = pending.current;
     if (!Object.keys(patch).length) return;
     pending.current = {};
+    // Opened again before the server has answered, the view starts with what was typed here.
+    if (leaving) saved.current(shown.current);
     // One save at a time and in order, so an older text never lands on a newer one.
     const send = async () => {
-      try { const body = await request<{ settings: PersonalizationSettings }>("/api/personalization", "PUT", { settings: patch }, leaving && JSON.stringify(patch).length < 15_000); saved.current(body.settings); if (!Object.keys(pending.current).length) { setStatus("saved"); setProblem(""); } }
-      catch (caught) { pending.current = { ...patch, ...pending.current }; setStatus("failed"); setProblem(caught instanceof Error ? caught.message : String(caught)); }
+      try { const body = await request<{ settings: PersonalizationSettings }>("/api/personalization", "PUT", { settings: patch }, leaving && JSON.stringify(patch).length < 15_000); stored.current = body.settings; saved.current(body.settings); if (!Object.keys(pending.current).length) { setStatus("saved"); setProblem(""); } }
+      catch (caught) { if (leaving) saved.current(stored.current); pending.current = { ...patch, ...pending.current }; setStatus("failed"); setProblem(caught instanceof Error ? caught.message : String(caught)); }
     };
     running.current = leaving ? send() : running.current.then(send);
   }, []);
