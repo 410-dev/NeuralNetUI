@@ -1,7 +1,7 @@
 import { AuthError, authErrorResponse, logAdminAudit, requireAdmin, sessionIdOf, type AuthUser } from "@/lib/auth";
 import { db } from "@/lib/database";
 import { flowCookie } from "@/lib/sso";
-import { identityOf } from "@/lib/sso-identity";
+import { endIssuerSessions, identityOf } from "@/lib/sso-identity";
 import { beginConnect, CALLBACK_PATH, checkProvider, connectTo, isBroken, isConnected, LOGOUT_PATH, NO_SSO, originList, readSso, reason, seal, SsoError, webAddress, writeSso, type SsoSettings } from "@/lib/sso-provider";
 import { publicOrigin } from "@/lib/vm-installer";
 
@@ -30,7 +30,7 @@ export async function POST(request: Request) {
   try {
     const actor = requireAdmin(request);
     if (actor.role !== "superadmin") throw new AuthError("최고 관리자만 SSO 연동을 바꿀 수 있습니다.", 403);
-    const body = await request.json() as Record<string, unknown>, headers = new Headers({ "Cache-Control": "no-store" });
+    const before = readSso().issuer, body = await request.json() as Record<string, unknown>, headers = new Headers({ "Cache-Control": "no-store" });
     const address = () => ({ issuer: webAddress(body.issuer, "SSO"), internalUrl: body.internalUrl ? webAddress(body.internalUrl, "SSO 내부", { anyHttp: true }) : "", origins: originList(body.origins) });
     if (body.action === "connect") {
       const origin = publicOrigin(request), input = address();
@@ -57,6 +57,7 @@ export async function POST(request: Request) {
       writeSso(patch);
     } else if (body.action === "disconnect") writeSso(NO_SSO);
     else throw new AuthError("지원하지 않는 작업입니다.", 400);
+    if (before && readSso().issuer !== before) endIssuerSessions(before, sessionIdOf(request));
     const { action, enabled, newcomers, adminGroup, issuer } = body;
     logAdminAudit(actor.id, actor.id, `sso.${String(action)}`, JSON.stringify({ enabled, newcomers, adminGroup, issuer }));
     return Response.json(view(actor, request), { headers });

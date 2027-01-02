@@ -8,7 +8,9 @@ import { db } from "./database.ts";
  * server (dynamic client registration, authorization code with PKCE, rotating refresh tokens) whose access tokens
  * open exactly one computer's MCP address, /userapi/vm/<computer>/mcp. Tokens and codes are stored as hashes only.
  */
-const CODE_SECONDS = 300, ACCESS_SECONDS = 3600, REFRESH_DAYS = 60, MAX_CLIENTS = 1000, CALLS_KEPT = 50;
+const CODE_SECONDS = 300, ACCESS_SECONDS = 3600, REFRESH_DAYS = 60;
+/** Apps register themselves without signing in: how many there may be, and how many one address may add in an hour. */
+const MAX_CLIENTS = 1000, CLIENTS_PER_ADDRESS = 20, HOUR_MS = 3_600_000;
 /** A client that lost our answer may repeat its last refresh for a moment; later reuse means the token leaked. */
 const REFRESH_GRACE_MS = 60_000;
 
@@ -66,14 +68,28 @@ function redirectMatches(registered: string, given: string) {
   } catch { return false; }
 }
 
-export function registerClient(input: Record<string, unknown>) {
+declare global { var neuralClientRegistrations: Map<string, number[]> | undefined; }
+function countRegistration(address: string) {
+  const store: Map<string, number[]> = globalThis.neuralClientRegistrations ??= new Map(), at = Date.now();
+  const recent = (store.get(address) || []).filter(time => at - time < HOUR_MS);
+  if (recent.length >= CLIENTS_PER_ADDRESS) throw new OAuthError("temporarily_unavailable", "Too many apps were registered from this address. Try again in an hour.", 429);
+  if (store.size > 10_000) store.clear();
+  store.set(address, [...recent, at]);
+}
+
+export function registerClient(input: Record<string, unknown>, address = "direct") {
   const uris = Array.isArray(input.redirect_uris) ? input.redirect_uris.map(String) : [];
   if (!uris.length || uris.length > 10 || uris.some(uri => uri.length > 1000 || !redirectAllowed(uri))) throw new OAuthError("invalid_redirect_uri", "redirect_uris must be 1 to 10 HTTPS, loopback or app-scheme addresses.");
   const method = String(input.token_endpoint_auth_method || "client_secret_basic");
   if (!["none", "client_secret_post", "client_secret_basic"].includes(method)) throw new OAuthError("invalid_client_metadata", "Unsupported token_endpoint_auth_method.");
-  // Anyone may register, so clients nobody ever approved are cleared away.
-  db.prepare("DELETE FROM oauth_clients WHERE created_at < ? AND id NOT IN (SELECT client_id FROM computer_grants)").run(later(-86_400));
-  if ((db.prepare("SELECT COUNT(*) AS count FROM oauth_clients").get() as { count: number }).count >= MAX_CLIENTS) throw new OAuthError("temporarily_unavailable", "Too many clients are registered. Try again tomorrow.", 503);
+  countRegistration(address);
+  // Anyone may register, so clients nobody ever approved are cleared away: after a day, and when there is no room left
+  // after an hour. Younger ones may belong to somebody who is on the approval page right now.
+  const clear = (seconds: number) => db.prepare("DELETE FROM oauth_clients WHERE created_at < ? AND id NOT IN (SELECT client_id FROM computer_grants) AND id NOT IN (SELECT client_id FROM oauth_codes)").run(later(-seconds));
+  const full = () => (db.prepare("SELECT COUNT(*) AS count FROM oauth_clients").get() as { count: number }).count >= MAX_CLIENTS;
+  clear(86_400);
+  if (full()) clear(3600);
+  if (full()) throw new OAuthError("temporarily_unavailable", "Too many clients are registered. Try again later.", 503);
   const id = `nnc_${randomBytes(12).toString("base64url")}`, secret = method === "none" ? undefined : randomBytes(32).toString("base64url");
   const name = String(input.client_name || "").replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, 80) || "MCP app";
   db.prepare("INSERT INTO oauth_clients(id, name, redirect_uris, auth_method, secret_hash, created_at) VALUES (?, ?, ?, ?, ?, ?)").run(id, name, JSON.stringify(uris), method, secret ? sha256(secret) : null, now());
@@ -144,6 +160,16 @@ function accessToken(grantId: string) {
   return token;
 }
 const tokenAnswer = (access: string, refresh: string) => ({ access_token: access, token_type: "Bearer", expires_in: ACCESS_SECONDS, refresh_token: refresh, scope: "computer" });
+/**
+ * The refresh token each grant got last, for the moment in which its previous one may be used again: two workers of one
+ * app that renew together then both hold the token that counts. In memory only; what is stored are hashes.
+ */
+declare global { var neuralRecentRefreshes: Map<string, { refresh: string; until: number }> | undefined; }
+const recentRefreshes = (): Map<string, { refresh: string; until: number }> => {
+  const store: Map<string, { refresh: string; until: number }> = globalThis.neuralRecentRefreshes ??= new Map();
+  for (const [id, item] of store) if (item.until < Date.now()) store.delete(id);
+  return store;
+};
 const newRefresh = () => `nnr_${randomBytes(32).toString("base64url")}`;
 
 export function exchangeToken(form: URLSearchParams, authorization: string | null) {
@@ -169,8 +195,12 @@ export function exchangeToken(form: URLSearchParams, authorization: string | nul
       // Temporary, so that the app keeps its token and goes on once the person may sign in again.
       if (accountPaused(grant.user_id)) throw new OAuthError("temporarily_unavailable", "This account cannot be used at the moment.", 503);
       if (grant.refresh_hash !== hash && Date.now() - Date.parse(grant.rotated_at || "") > REFRESH_GRACE_MS) { db.prepare("DELETE FROM computer_grants WHERE id = ?").run(grant.id); return undefined; }
+      const repeated = grant.refresh_hash !== hash, known = repeated ? recentRefreshes().get(grant.id)?.refresh : undefined;
+      if (known && sha256(known) === grant.refresh_hash) return tokenAnswer(accessToken(grant.id), known);
       const refresh = newRefresh();
-      db.prepare("UPDATE computer_grants SET previous_refresh_hash = ?, refresh_hash = ?, rotated_at = ?, refresh_expires_at = ? WHERE id = ?").run(hash, sha256(refresh), now(), later(REFRESH_DAYS * 86_400), grant.id);
+      // A repeat does not extend the moment it is allowed in, or an old token could be used forever.
+      db.prepare("UPDATE computer_grants SET previous_refresh_hash = ?, refresh_hash = ?, rotated_at = ?, refresh_expires_at = ? WHERE id = ?").run(hash, sha256(refresh), repeated ? grant.rotated_at : now(), later(REFRESH_DAYS * 86_400), grant.id);
+      recentRefreshes().set(grant.id, { refresh, until: Date.now() + REFRESH_GRACE_MS });
       return tokenAnswer(accessToken(grant.id), refresh);
     }
     throw new OAuthError("unsupported_grant_type", "Use authorization_code or refresh_token.");
@@ -184,6 +214,12 @@ export function revokeToken(form: URLSearchParams, authorization: string | null)
   db.prepare("DELETE FROM computer_grants WHERE client_id = ? AND (refresh_hash = ? OR id IN (SELECT grant_id FROM computer_grant_tokens WHERE token_hash = ?))").run(client.id, hash, hash);
 }
 
+/** Where the browser goes after the approval, as the person can check it: a website's host, or the program a scheme opens. */
+export function returnsTo(redirectUri: string) {
+  const url = new URL(redirectUri);
+  return /^https?:$/.test(url.protocol) ? { returnsTo: url.host, returnsToApp: false } : { returnsTo: url.protocol.slice(0, -1), returnsToApp: true };
+}
+
 /** The approval behind an access token, for exactly this computer. */
 export function grantFor(authorization: string | null, computerId: string) {
   const token = /^Bearer (\S+)$/i.exec(authorization || "")?.[1];
@@ -195,14 +231,13 @@ export function grantFor(authorization: string | null, computerId: string) {
 // ---- what the owner sees
 
 export const listComputerApps = (userId: string, computerId: string) => (db.prepare("SELECT * FROM computer_grants WHERE user_id = ? AND computer_id = ? ORDER BY created_at").all(userId, computerId) as GrantRow[]).map(row => ({ id: row.id, name: row.app_name, createdAt: row.created_at, lastUsedAt: row.last_used_at || undefined }));
-export const listComputerCalls = (computerId: string) => (db.prepare("SELECT app_name, tool, created_at FROM computer_app_calls WHERE computer_id = ? ORDER BY id DESC LIMIT 20").all(computerId) as Array<{ app_name: string; tool: string; created_at: string }>).map(row => ({ app: row.app_name, tool: row.tool, at: row.created_at }));
+/** The last requests of other apps, from the same log the computer's dashboard shows (lib/computer-calls.ts). */
+export const listComputerCalls = (computerId: string) => (db.prepare("SELECT l.source, l.tool, l.created_at FROM computer_calls l JOIN computers c ON c.connection_id = l.connection_id WHERE c.id = ? AND l.source <> '' ORDER BY l.id DESC LIMIT 20").all(computerId) as Array<{ source: string; tool: string; created_at: string }>).map(row => ({ app: row.source, tool: row.tool, at: row.created_at }));
 export function revokeComputerApp(userId: string, computerId: string, grantId: string) {
   if (!db.prepare("DELETE FROM computer_grants WHERE id = ? AND computer_id = ? AND user_id = ?").run(grantId, computerId, userId).changes) throw new ComputerError("연결된 앱을 찾을 수 없습니다.", 404);
 }
-/** Only when, which app and which tool: what was sent and returned is never kept. */
-export function recordCall(grant: { id: string; computer_id: string; app_name: string }, tool: string) {
-  const stamp = now();
-  db.prepare("UPDATE computer_grants SET last_used_at = ? WHERE id = ?").run(stamp, grant.id);
-  db.prepare("INSERT INTO computer_app_calls(computer_id, app_name, tool, created_at) VALUES (?, ?, ?, ?)").run(grant.computer_id, grant.app_name, tool.slice(0, 80), stamp);
-  db.prepare("DELETE FROM computer_app_calls WHERE computer_id = ? AND id NOT IN (SELECT id FROM computer_app_calls WHERE computer_id = ? ORDER BY id DESC LIMIT ?)").run(grant.computer_id, grant.computer_id, CALLS_KEPT);
+/** When an app last used its access. The request itself is in lib/computer-calls.ts; neither may fail the call. */
+export function noteAppUse(grantId: string) {
+  try { db.prepare("UPDATE computer_grants SET last_used_at = ? WHERE id = ?").run(now(), grantId); }
+  catch (error) { console.error("The use of a connected app could not be recorded", error); }
 }

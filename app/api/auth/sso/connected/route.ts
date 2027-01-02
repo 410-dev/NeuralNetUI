@@ -1,5 +1,6 @@
 import { logAdminAudit, sessionUser } from "@/lib/auth";
 import { failure, flowCookie, flowFrom, redirect, withResult } from "@/lib/sso";
+import { endIssuerSessions } from "@/lib/sso-identity";
 import { checkProvider, connectTo, finishConnect, readSso, SsoError, type ConnectRequest } from "@/lib/sso-provider";
 
 export const runtime = "nodejs";
@@ -15,7 +16,9 @@ export async function GET(request: Request) {
     if (actor?.role !== "superadmin") throw new SsoError("connect-expired");
     const connected = await finishConnect(flow, new URL(request.url).searchParams);
     await checkProvider({ ...readSso(), ...connected });
+    const before = readSso().issuer;
     connectTo(connected);
+    if (before && before !== connected.issuer) endIssuerSessions(before, flow.sessionId);
     logAdminAudit(actor.id, actor.id, "sso.connect", JSON.stringify({ issuer: connected.issuer, clientId: connected.clientId }));
     return redirect(withResult(flow.origin, "connected"), [clear]);
   } catch (error) { return redirect(withResult(flow.origin, failure(error, "connection")), [clear]); }

@@ -1,6 +1,6 @@
 import { authErrorResponse, requireUser, sessionIdOf, setupRequired } from "@/lib/auth";
 import { appPurpose, openHandoff, redirect, required, startSso, failure, withResult, type SsoKind } from "@/lib/sso";
-import { SsoError } from "@/lib/sso-provider";
+import { readSso, SsoError } from "@/lib/sso-provider";
 import { ssoMessage } from "@/lib/sso-messages";
 import { publicOrigin } from "@/lib/vm-installer";
 
@@ -38,7 +38,8 @@ export async function POST(request: Request) {
     for (const item of started.cookies) headers.append("Set-Cookie", item);
     return Response.json({ url: started.url }, { headers });
   } catch (error) {
-    if (error instanceof SsoError && error.code !== "address") return Response.json({ error: ssoMessage(failure(error, "sign-in"), true) }, { status: 400 });
+    // The code, for the page to say it in its own language; the text is for pages loaded before it was sent.
+    if (error instanceof SsoError) { const code = failure(error, "sign-in"); return Response.json({ code, error: code === "address" ? error.message : ssoMessage(code, true), ...(code === "address" ? { address: readSso().origins[0] } : {}) }, { status: 400 }); }
     return authErrorResponse(error);
   }
 }

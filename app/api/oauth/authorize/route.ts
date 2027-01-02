@@ -1,6 +1,6 @@
 import { limited } from "@/lib/login-limit";
 import { authenticate, authErrorResponse, getUser } from "@/lib/auth";
-import { approveAuthorization, readAuthorization, redirectBack, requestedComputer } from "@/lib/computer-apps";
+import { approveAuthorization, readAuthorization, redirectBack, requestedComputer, returnsTo } from "@/lib/computer-apps";
 import { appPurpose, clearProof, proofFor } from "@/lib/sso";
 import { identityOf } from "@/lib/sso-identity";
 import { usableSso } from "@/lib/sso-provider";
@@ -15,7 +15,7 @@ export const dynamic = "force-dynamic";
 export async function GET(request: Request) {
   try {
     const authorization = readAuthorization(new URL(request.url).searchParams), user = getUser(request);
-    const app = { name: authorization.client.name, returnsTo: new URL(authorization.redirectUri).host || authorization.redirectUri.split(":")[0] };
+    const app = { name: authorization.client.name, ...returnsTo(authorization.redirectUri) };
     const settings = usableSso();
     if (!user) return Response.json({ app, user: null, sso: Boolean(settings) });
     const account = { username: user.username, displayName: user.displayName, hasPassword: hasPassword(user.id) }, sso = Boolean(settings) && identityOf(user.id)?.issuer === settings?.issuer;

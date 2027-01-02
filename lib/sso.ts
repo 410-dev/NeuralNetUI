@@ -18,7 +18,7 @@ import { beginSignIn, finishSignIn, readLogoutNotice, readSso, reason, renew, se
 export type SsoKind = "login" | "link" | "confirm";
 type Flow = Handshake & { kind: SsoKind; back: string; sessionId: string; userId: string; purpose: string; app: string; expires: number };
 const FLOW_COOKIE = "nnui_sso_flow", APPROVE_COOKIE = "nnui_sso_approve", PROOF_COOKIE = "nnui_sso_proof";
-const FLOW_SECONDS = 15 * 60, PROOF_SECONDS = 10 * 60, UNCHECKED_SESSION_SECONDS = 12 * 3600;
+const COLLECT_AGAIN_MS = 60_000, FLOW_SECONDS = 15 * 60, PROOF_SECONDS = 10 * 60, UNCHECKED_SESSION_SECONDS = 12 * 3600;
 
 const cookie = (name: string, value: string, seconds: number, path: string, origin: string, sameSite: "Lax" | "Strict") => `${name}=${value}; Path=${path}; HttpOnly; SameSite=${sameSite}; Max-Age=${seconds}${origin.startsWith("https:") ? "; Secure" : ""}`;
 export const flowCookie = (value: object | undefined, origin: string) => cookie(FLOW_COOKIE, value ? seal({ ...value, expires: Date.now() + FLOW_SECONDS * 1000 }, "flow") : "", value ? FLOW_SECONDS : 0, "/api/auth/sso", origin, "Lax");
@@ -141,7 +141,7 @@ export const appPurpose = (query: string) => `app:${createHash("sha256").update(
 
 // ---- the mobile app
 
-type Handoff = { kind: SsoKind; purpose: string; address: string; expires: number; person?: SsoPerson; refreshToken?: string; approved?: boolean; failed?: string };
+type Handoff = { kind: SsoKind; purpose: string; address: string; expires: number; person?: SsoPerson; refreshToken?: string; approved?: boolean; failed?: string; done?: Promise<{ code: string; cookies: string[] }> };
 declare global { var neuralSsoHandoffs: Map<string, Handoff> | undefined; }
 function handoffs(): Map<string, Handoff> {
   const store: Map<string, Handoff> = globalThis.neuralSsoHandoffs ??= new Map();
@@ -154,17 +154,20 @@ export function openHandoff(request: Request, id: string, kind: SsoKind) {
   if (store.size >= 2000 || [...store.values()].filter(item => item.address === address).length >= 20) throw new SsoError("busy");
   store.set(id, { kind, purpose: kind === "confirm" ? "password" : "", address, expires: Date.now() + FLOW_SECONDS * 1000 });
 }
-const approving = (request: Request) => { const id = unseal<{ app: string }>(cookieValue(request, APPROVE_COOKIE), "approve")?.app; const handoff = id ? handoffs().get(id) : undefined; return id && handoff?.person ? { id, handoff, person: handoff.person } : undefined; };
+const approving = (request: Request) => { const id = unseal<{ app: string }>(cookieValue(request, APPROVE_COOKIE), "approve")?.app; const handoff = id ? handoffs().get(id) : undefined; return id && handoff?.person && !handoff.done ? { id, handoff, person: handoff.person } : undefined; };
 export function pendingApproval(request: Request) { const item = approving(request); if (!item) throw new SsoError("expired"); return { app: item.id, kind: item.handoff.kind, loginId: item.person.loginId }; }
 export function answerApproval(request: Request, allow: boolean) { const item = approving(request); if (!item) throw new SsoError("expired"); if (allow) item.handoff.approved = true; else item.handoff.failed = "denied"; }
 /** The app asks whether its sign-in is ready. What it came for is then done for the app's own session. */
 export async function collectHandoff(request: Request, secret: string, origin: string) {
   const id = createHash("sha256").update(secret).digest("base64url"), handoff = handoffs().get(id);
-  if (!handoff || !handoff.failed && !handoff.approved) return undefined;
-  handoffs().delete(id);
-  if (handoff.failed) throw new SsoError(handoff.failed);
-  const sessionId = sessionIdOf(request);
-  return complete(request, { kind: handoff.kind, purpose: handoff.purpose, sessionId, userId: sessionId && sessionUser(sessionId)?.id || "" }, handoff.person!, handoff.refreshToken || "", origin);
+  if (!handoff || !handoff.failed && !handoff.approved) return { waiting: true as const, known: Boolean(handoff) };
+  // The answer may get lost on a phone that is just switching back to the app, so it can be fetched again for a while.
+  if (!handoff.done) {
+    handoff.expires = Date.now() + COLLECT_AGAIN_MS;
+    const sessionId = sessionIdOf(request);
+    handoff.done = handoff.failed ? Promise.reject(new SsoError(handoff.failed)) : complete(request, { kind: handoff.kind, purpose: handoff.purpose, sessionId, userId: sessionId && sessionUser(sessionId)?.id || "" }, handoff.person!, handoff.refreshToken || "", origin);
+  }
+  return handoff.done;
 }
 
 // ---- people the SSO server shuts out
