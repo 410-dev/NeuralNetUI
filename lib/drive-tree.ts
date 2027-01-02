@@ -90,7 +90,6 @@ export function chatFolder(conversationId: string): FolderScope | undefined {
 }
 export function setChatFolder(userId: string, conversationId: string, scope: FolderScope | undefined) {
   if (!db.prepare("SELECT 1 FROM conversations WHERE id = ? AND user_id = ?").get(conversationId, userId)) throw new DriveError("not_found", "Conversation not found.", 404);
-  db.prepare("DELETE FROM conversation_folders WHERE conversation_id NOT IN (SELECT id FROM conversations)").run();
   if (!scope) { db.prepare("DELETE FROM conversation_folders WHERE conversation_id = ?").run(conversationId); return; }
   db.prepare("INSERT INTO conversation_folders(conversation_id, folder_id, access) VALUES (?, ?, ?) ON CONFLICT(conversation_id) DO UPDATE SET folder_id = excluded.folder_id, access = excluded.access").run(conversationId, scope.id, scope.access);
 }
@@ -168,6 +167,9 @@ export function moveItems(userId: string, input: { fileIds?: string[]; folderIds
     return { moved };
   })();
 }
+
+/** Rows of chats that are gone; part of the hourly maintenance. */
+export const removeOrphanedChatFolders = () => db.prepare("DELETE FROM conversation_folders WHERE conversation_id NOT IN (SELECT id FROM conversations)").run().changes;
 
 // ---- backup images
 

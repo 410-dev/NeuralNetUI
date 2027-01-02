@@ -11,8 +11,8 @@ const LEFTOVERS_EVERY_MS = 3600_000;
 async function removeLeftovers() {
   if (Date.now() - (globalThis.neuralLeftoversAt ?? 0) < LEFTOVERS_EVERY_MS) return;
   globalThis.neuralLeftoversAt = Date.now();
-  const [{ cleanupWorkFolders }, { cleanupLostUploads }, { cleanupStorageUploadSessions }, { removeOrphanedPersonal }] = await Promise.all([import("./document-processing"), import("./upload-cleanup"), import("./storage-chunk-upload"), import("./personal-store")]);
-  await cleanupWorkFolders(); await cleanupStorageUploadSessions(); await cleanupLostUploads(); removeOrphanedPersonal();
+  const [{ cleanupWorkFolders }, { cleanupLostUploads }, { cleanupStorageUploadSessions }, { removeOrphanedPersonal }, { removeOrphanedChatFolders }] = await Promise.all([import("./document-processing"), import("./upload-cleanup"), import("./storage-chunk-upload"), import("./personal-store"), import("./drive-tree")]);
+  await cleanupWorkFolders(); await cleanupStorageUploadSessions(); await cleanupLostUploads(); removeOrphanedPersonal(); removeOrphanedChatFolders();
 }
 
 export function runRetentionMaintenance() {

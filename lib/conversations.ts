@@ -545,7 +545,7 @@ export async function permanentlyDeleteConversation(id:string,userId:string,allo
     `).all(id, userId) as Array<{ id: string }>;
     const result = db.prepare("DELETE FROM conversations WHERE id = ? AND user_id = ?").run(id, userId);
     if (!result.changes) throw Object.assign(new Error("Conversation not found."), { code: "ENOENT" });
-    db.prepare("DELETE FROM conversation_personal WHERE conversation_id = ?").run(id);
+    for (const table of ["conversation_personal", "conversation_folders"]) db.prepare(`DELETE FROM ${table} WHERE conversation_id = ?`).run(id);
     const orphaned = candidates.filter(({ id: uploadId }) => {
       const row = db.prepare("SELECT retained, EXISTS(SELECT 1 FROM message_attachments WHERE upload_id = ?) AS referenced FROM uploads WHERE id = ?").get(uploadId, uploadId) as { retained:number; referenced:number } | undefined;
       return row?.retained !== 1 && row?.referenced !== 1;
